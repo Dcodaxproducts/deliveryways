@@ -2041,7 +2041,10 @@ export class PaymentsService {
         where,
         skip: (query.page - 1) * query.limit,
         take: query.limit,
-        orderBy: { createdAt: 'desc' },
+        // Offset pagination is retained for compatibility. The unique ID
+        // tie-breaker keeps page boundaries deterministic for equal timestamps;
+        // concurrent inserts can still shift later offset pages.
+        orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
       }),
       this.prisma.restaurantPayoutRequest.count({ where }),
     ]);

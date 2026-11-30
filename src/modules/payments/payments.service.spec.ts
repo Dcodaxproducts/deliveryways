@@ -2952,6 +2952,35 @@ describe('PaymentsService', () => {
     );
   });
 
+  it('lists payout requests with deterministic offset ordering', async () => {
+    const { service, prisma } = makeService();
+    prisma.restaurant.findFirst.mockResolvedValue({
+      id: 'restaurant-1',
+      tenantId: 'tenant-1',
+      settings: {},
+    });
+    prisma.restaurantPayoutRequest.findMany.mockResolvedValue([]);
+    prisma.restaurantPayoutRequest.count.mockResolvedValue(0);
+
+    await service.listRestaurantPayoutRequests(
+      {
+        uid: 'admin-1',
+        role: UserRoleEnum.BUSINESS_ADMIN,
+        tid: 'tenant-1',
+      } as never,
+      'restaurant-1',
+      { page: 2, limit: 10 } as never,
+    );
+
+    expect(prisma.restaurantPayoutRequest.findMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        skip: 10,
+        take: 10,
+        orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+      }),
+    );
+  });
+
   it('rejects restaurant payout request above wallet balance', async () => {
     const { service, prisma } = makeService();
     prisma.restaurant.findFirst.mockResolvedValue({
