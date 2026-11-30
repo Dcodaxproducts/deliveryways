@@ -1914,7 +1914,7 @@ export class PaymentsService {
     ] = await Promise.all([
       this.prisma.restaurantWalletTransaction.findMany({
         where: { walletAccountId: wallet.id },
-        orderBy: { createdAt: 'desc' },
+        orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
         take: 20,
       }),
       this.resolveRestaurantWalletBalanceSummary(restaurant.id, wallet.balance),

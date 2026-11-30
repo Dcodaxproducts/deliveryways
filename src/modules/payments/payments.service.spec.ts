@@ -2270,6 +2270,11 @@ describe('PaymentsService', () => {
         outstandingAmount: 119.25,
       },
     });
+    expect(prisma.restaurantWalletTransaction.findMany).toHaveBeenCalledWith({
+      where: { walletAccountId: 'wallet-1' },
+      orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+      take: 20,
+    });
     expect(prisma.walletAccount.aggregate).toHaveBeenCalledTimes(1);
     expect(prisma.automaticPayoutTransfer.findFirst).toHaveBeenCalledTimes(1);
   });
@@ -2952,7 +2957,7 @@ describe('PaymentsService', () => {
     );
   });
 
-  it('lists payout requests with deterministic offset ordering', async () => {
+  it('uses the payout request ID as a descending tie-breaker for equal timestamps', async () => {
     const { service, prisma } = makeService();
     prisma.restaurant.findFirst.mockResolvedValue({
       id: 'restaurant-1',
