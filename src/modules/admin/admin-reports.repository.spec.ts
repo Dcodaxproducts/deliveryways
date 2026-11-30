@@ -150,12 +150,78 @@ describe('AdminReportsRepository', () => {
     expect(orderItem.groupBy).toHaveBeenCalledWith(
       expect.objectContaining({
         where: { order: reportableWhere },
+        orderBy: [{ _sum: { quantity: 'desc' } }, { menuItemId: 'asc' }],
         take: 10,
       }),
     );
     const payoutCalls = restaurantPayoutRequest.findMany.mock
       .calls as unknown as Array<[{ where: { createdAt: unknown } }]>;
     expect(payoutCalls[0][0].where.createdAt).toEqual(expectedWhere.createdAt);
+  });
+
+  it('uses ID tie-breakers for equal-timestamp payout and bounded report rows', async () => {
+    const equalTimestamp = new Date('2026-11-30T08:00:00.000Z');
+    const order = {
+      aggregate: jest
+        .fn()
+        .mockResolvedValueOnce({
+          _count: { id: 0 },
+          _sum: { deliveryFee: 0, discountAmount: 0 },
+        })
+        .mockResolvedValueOnce({
+          _count: { id: 0 },
+          _sum: { totalAmount: 0 },
+          _avg: { totalAmount: 0 },
+        }),
+      groupBy: jest.fn().mockResolvedValue([]),
+      findMany: jest.fn().mockResolvedValue([]),
+    };
+    const restaurantPayoutRequest = {
+      findMany: jest.fn().mockResolvedValue([
+        {
+          id: 'payout-a',
+          createdAt: equalTimestamp,
+          status: 'REQUESTED',
+          amount: 10,
+          currency: 'EUR',
+          paidAt: null,
+          paymentReference: null,
+        },
+        {
+          id: 'payout-b',
+          createdAt: equalTimestamp,
+          status: 'REQUESTED',
+          amount: 20,
+          currency: 'EUR',
+          paidAt: null,
+          paymentReference: null,
+        },
+      ]),
+    };
+    const repository = new AdminReportsRepository({
+      order,
+      orderItem: { groupBy: jest.fn().mockResolvedValue([]) },
+      restaurantPayoutRequest,
+      $transaction: jest.fn((queries: Array<Promise<unknown>>) =>
+        Promise.all(queries),
+      ),
+    } as never);
+
+    await repository.getOrdersReport(
+      { tenantId: 'tenant-1', restaurantId: 'restaurant-1' },
+      {},
+    );
+
+    expect(restaurantPayoutRequest.findMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+      }),
+    );
+    expect(order.findMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+      }),
+    );
   });
 
   it('uses the same reportable orders for totals, breakdowns, and history', async () => {
@@ -346,7 +412,7 @@ describe('AdminReportsRepository', () => {
     expect(breakdownCall.where.status.in).toContain(OrderStatus.CONFIRMED);
     expect(reportRowsCall.where.status.in).toContain(OrderStatus.CONFIRMED);
     expect(reportRowsCall).toMatchObject({
-      orderBy: [{ createdAt: 'asc' }],
+      orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
     });
   });
 

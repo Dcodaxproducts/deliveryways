@@ -874,7 +874,7 @@ export class AdminReportsRepository {
       }),
       this.prisma.order.findMany({
         where: recognizedWhere,
-        orderBy: [{ createdAt: 'asc' }],
+        orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
         take: ORDER_HISTORY_LIMIT,
         select: {
           id: true,
@@ -896,7 +896,7 @@ export class AdminReportsRepository {
         },
         _sum: { quantity: true, lineTotal: true },
         _max: { menuItemName: true },
-        orderBy: { _sum: { quantity: 'desc' } },
+        orderBy: [{ _sum: { quantity: 'desc' } }, { menuItemId: 'asc' }],
         take: 10,
       }),
       this.prisma.restaurantPayoutRequest.findMany({
@@ -907,7 +907,7 @@ export class AdminReportsRepository {
           ...(this.buildDateRange(query.fromDate, query.toDate, 'createdAt') ??
             {}),
         },
-        orderBy: [{ createdAt: 'asc' }],
+        orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
         select: {
           id: true,
           createdAt: true,
