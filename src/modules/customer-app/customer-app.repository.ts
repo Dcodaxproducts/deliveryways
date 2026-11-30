@@ -70,6 +70,19 @@ const publicMenuItemDetailModifierGroupSelect = {
 export class CustomerAppRepository {
   constructor(private readonly prisma: PrismaService) {}
 
+  findPublicLoyaltyProgram(restaurantId: string) {
+    return this.prisma.loyaltyProgram.findFirst({
+      where: { restaurantId, isActive: true },
+      select: {
+        isActive: true,
+        pointsPerCurrencyUnit: true,
+        currencyAmountPerPoint: true,
+        minimumRedeemPoints: true,
+        pointsExpiryDays: true,
+      },
+    });
+  }
+
   private groupBy<T>(rows: T[], key: (row: T) => string) {
     const grouped = new Map<string, T[]>();
     for (const row of rows) {

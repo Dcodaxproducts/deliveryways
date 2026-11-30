@@ -215,6 +215,7 @@ describe('CustomerAppService', () => {
       findRestaurantDomainContext: jest.fn(),
       listPublicBranches: jest.fn(),
       countActiveBranches: jest.fn().mockResolvedValue(1),
+      findPublicLoyaltyProgram: jest.fn().mockResolvedValue(null),
       upsertCustomerProfile: jest.fn(),
       findFavoriteMenuItems: jest.fn(),
       findRestaurantPublicContent: jest.fn(),

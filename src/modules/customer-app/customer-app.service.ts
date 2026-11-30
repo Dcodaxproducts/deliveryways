@@ -1331,14 +1331,19 @@ export class CustomerAppService {
           restaurantContactInfo,
         )
       : null;
-    const [currency, timezone, activePlatformMethods, activeBranchCount] =
-      await Promise.all([
-        this.resolveHomeCurrency(restaurant.settings),
-        this.resolveHomeTimezone(),
-        this.globalSettingsService?.getEffectiveCheckoutPaymentMethods() ??
-          null,
-        this.customerAppRepository.countActiveBranches(restaurant.id),
-      ]);
+    const [
+      currency,
+      timezone,
+      activePlatformMethods,
+      activeBranchCount,
+      loyaltyProgram,
+    ] = await Promise.all([
+      this.resolveHomeCurrency(restaurant.settings),
+      this.resolveHomeTimezone(),
+      this.globalSettingsService?.getEffectiveCheckoutPaymentMethods() ?? null,
+      this.customerAppRepository.countActiveBranches(restaurant.id),
+      this.customerAppRepository.findPublicLoyaltyProgram(restaurant.id),
+    ]);
     const [
       restaurantLogoUrl,
       restaurantCoverImage,
@@ -1407,6 +1412,19 @@ export class CustomerAppService {
         },
         contactInfo: storefrontContactInfo,
         contacts: storefrontContactInfo,
+        loyaltyProgram: loyaltyProgram
+          ? {
+              isActive: loyaltyProgram.isActive,
+              pointsPerCurrencyUnit: Number(
+                loyaltyProgram.pointsPerCurrencyUnit,
+              ),
+              currencyAmountPerPoint: Number(
+                loyaltyProgram.currencyAmountPerPoint,
+              ),
+              minimumRedeemPoints: loyaltyProgram.minimumRedeemPoints,
+              pointsExpiryDays: loyaltyProgram.pointsExpiryDays,
+            }
+          : null,
         footer,
         logoUrl: storefrontLogoUrl,
         restaurantLogoUrl,
