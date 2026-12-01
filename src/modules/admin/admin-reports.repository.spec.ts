@@ -54,7 +54,38 @@ describe('AdminReportsRepository', () => {
       OR: [{ branchId: 'branch-1' }, { branchId: null }],
       kind: 'SUBSCRIPTION',
     });
-    expect(findManyCall.select).not.toHaveProperty('snapshot');
+    expect(findManyCall.select).toMatchObject({
+      snapshot: true,
+      generatedById: true,
+      events: {
+        orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+        take: 5,
+        select: {
+          id: true,
+          eventType: true,
+          actorId: true,
+          createdAt: true,
+        },
+      },
+    });
+  });
+
+  it('batches generated invoice actor identities with a minimal safe select', async () => {
+    const findMany = jest.fn().mockResolvedValue([]);
+    const repository = new AdminReportsRepository({
+      user: { findMany },
+    } as never);
+
+    await repository.listGeneratedInvoiceActors(['actor-1', 'actor-2']);
+
+    expect(findMany).toHaveBeenCalledWith({
+      where: { id: { in: ['actor-1', 'actor-2'] } },
+      select: {
+        id: true,
+        email: true,
+        profile: { select: { firstName: true, lastName: true } },
+      },
+    });
   });
 
   it('allows an authorized branch to view a restaurant-level billing PDF', async () => {
