@@ -4,6 +4,7 @@ import {
   Delete,
   Get,
   Header,
+  Headers,
   Param,
   Patch,
   Post,
@@ -30,6 +31,8 @@ import {
   AssignTenantSubscriptionDto,
   CreateSubscriptionDeductionDto,
   CreatePackagePlanDto,
+  GenerateManualPayoutInvoiceDto,
+  GeneratePayoutInvoiceDto,
   ListPackagePlansDto,
   ListSubscriptionDeductionsDto,
   ListTenantSubscriptionsDto,
@@ -161,6 +164,17 @@ export class PackagePlansController {
     return this.packagePlansService.getWeeklyPayoutInvoice(user, query);
   }
 
+  @Get('payouts/invoice/preview')
+  @ApiOperation({
+    summary: 'Preview a restaurant payout invoice without persisting it',
+  })
+  previewPayoutInvoice(
+    @CurrentUser() user: AuthUserContext,
+    @Query() query: WeeklyRestaurantPayoutInvoiceQueryDto,
+  ) {
+    return this.packagePlansService.getWeeklyPayoutInvoice(user, query);
+  }
+
   @Get('payouts/weekly-invoice/pdf')
   @ApiOperation({ summary: 'Download weekly restaurant payout invoice PDF' })
   async downloadWeeklyPayoutInvoicePdf(
@@ -217,6 +231,33 @@ export class PackagePlansController {
     @Body() dto: SendWeeklyRestaurantPayoutInvoiceDto,
   ) {
     return this.packagePlansService.sendWeeklyPayoutInvoiceEmail(user, dto);
+  }
+
+  @Post('payouts/invoices/manual')
+  @ApiOperation({
+    summary: 'Preview or finalize an audited manual restaurant payout invoice',
+  })
+  generateManualPayoutInvoice(
+    @CurrentUser() user: AuthUserContext,
+    @Body() dto: GenerateManualPayoutInvoiceDto,
+  ) {
+    return this.packagePlansService.generateManualPayoutInvoice(user, dto);
+  }
+
+  @Post('payouts/invoice/generate')
+  @ApiOperation({
+    summary: 'Generate an idempotent manual restaurant payout invoice',
+  })
+  generatePayoutInvoice(
+    @CurrentUser() user: AuthUserContext,
+    @Headers('idempotency-key') idempotencyKey: string | undefined,
+    @Body() dto: GeneratePayoutInvoiceDto,
+  ) {
+    return this.packagePlansService.generatePayoutInvoice(
+      user,
+      dto,
+      idempotencyKey,
+    );
   }
 
   @Get('payouts/email-deliveries/reconciliation')

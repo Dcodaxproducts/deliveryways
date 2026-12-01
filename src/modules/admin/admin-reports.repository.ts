@@ -41,10 +41,11 @@ export interface GeneratedInvoiceListBoundaries {
   toExclusive?: Date;
 }
 
-const REPORTABLE_ORDER_STATUSES: readonly OrderStatus[] = [
-  OrderStatus.PLACED,
-  ...SUCCESSFUL_ORDER_STATUSES,
-];
+// PLACED means the restaurant has not accepted the order yet. It remains
+// visible in ordinary order history, but cannot contribute to revenue or any
+// other accounting surface until it reaches CONFIRMED.
+const REPORTABLE_ORDER_STATUSES: readonly OrderStatus[] =
+  SUCCESSFUL_ORDER_STATUSES;
 
 const ORDER_HISTORY_LIMIT = 5_000;
 

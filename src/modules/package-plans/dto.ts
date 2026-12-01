@@ -24,6 +24,7 @@ import {
   IsString,
   Max,
   MaxLength,
+  Matches,
   Min,
 } from 'class-validator';
 import { AdminListQueryDto } from '../../common/dto';
@@ -409,6 +410,11 @@ export class SendTenantSubscriptionInvoiceDto {
   email?: string;
 }
 
+export enum PayoutInvoiceLocale {
+  EN = 'en',
+  DE = 'de',
+}
+
 export class WeeklyRestaurantPayoutInvoiceQueryDto {
   @ApiProperty()
   @IsString()
@@ -427,6 +433,11 @@ export class WeeklyRestaurantPayoutInvoiceQueryDto {
   @IsOptional()
   @IsDateString()
   toDate?: string;
+
+  @ApiPropertyOptional({ enum: ['en', 'de'], default: 'en' })
+  @IsOptional()
+  @IsEnum(PayoutInvoiceLocale)
+  locale?: PayoutInvoiceLocale;
 }
 
 export class SendWeeklyRestaurantPayoutInvoiceDto extends WeeklyRestaurantPayoutInvoiceQueryDto {
@@ -438,6 +449,80 @@ export class SendWeeklyRestaurantPayoutInvoiceDto extends WeeklyRestaurantPayout
   @IsOptional()
   @IsEmail()
   email?: string;
+}
+
+export class GenerateManualPayoutInvoiceDto {
+  @ApiProperty()
+  @IsString()
+  restaurantId!: string;
+
+  @ApiProperty({ description: 'Inclusive payout boundary.' })
+  @IsDateString()
+  periodStart!: string;
+
+  @ApiProperty({ description: 'Exclusive payout boundary.' })
+  @IsDateString()
+  periodEnd!: string;
+
+  @ApiProperty({ enum: PayoutInvoiceLocale })
+  @IsEnum(PayoutInvoiceLocale)
+  locale!: PayoutInvoiceLocale;
+
+  @ApiProperty({ minLength: 8, maxLength: 100 })
+  @IsString()
+  @MaxLength(100)
+  @Matches(/^[A-Za-z0-9][A-Za-z0-9._:-]{7,99}$/)
+  idempotencyKey!: string;
+
+  @ApiProperty({ maxLength: 500 })
+  @IsString()
+  @MaxLength(500)
+  reason!: string;
+
+  @ApiPropertyOptional({ default: false })
+  @IsOptional()
+  @IsBoolean()
+  dryRun?: boolean;
+
+  @ApiPropertyOptional({
+    default: false,
+    description:
+      'Overlap override is preview-only. Finalized payout windows cannot be overridden.',
+  })
+  @IsOptional()
+  @IsBoolean()
+  overrideDuplicateWindow?: boolean;
+
+  @ApiPropertyOptional({ maxLength: 500 })
+  @IsOptional()
+  @IsString()
+  @MaxLength(500)
+  overrideReason?: string;
+}
+
+export class GeneratePayoutInvoiceDto {
+  @ApiProperty()
+  @IsString()
+  restaurantId!: string;
+
+  @ApiProperty({
+    example: {
+      from: '2026-11-01T00:00:00.000Z',
+      to: '2026-12-01T00:00:00.000Z',
+    },
+  })
+  @IsObject()
+  period!: { from: string; to: string };
+
+  @ApiProperty({ enum: PayoutInvoiceLocale })
+  @IsEnum(PayoutInvoiceLocale)
+  locale!: PayoutInvoiceLocale;
+
+  @ApiProperty({ minLength: 8, maxLength: 100 })
+  @IsString()
+  @MaxLength(100)
+  @Matches(/^[A-Za-z0-9][A-Za-z0-9._:-]{7,99}$/)
+  idempotencyKey!: string;
 }
 
 export enum PayoutInvoiceEmailReconciliationAction {

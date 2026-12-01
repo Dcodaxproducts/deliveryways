@@ -5,7 +5,6 @@ import {
   GeneratedInvoiceEventType,
   GeneratedInvoiceKind,
   GeneratedInvoiceStatus,
-  OrderStatus,
   PaymentStatus,
   PaymentTransactionType,
   PackageBillingModel,
@@ -715,17 +714,8 @@ export class PackagePlansRepository {
         restaurantId,
         ...(recognizeConfirmedOrders
           ? {
-              OR: [
-                {
-                  status: { in: SUCCESSFUL_ORDER_STATUSES },
-                  createdAt: { gte: fromDate, lt: toDate },
-                },
-                {
-                  status: OrderStatus.PLACED,
-                  paymentStatus: PaymentStatus.PAID,
-                  paidAt: { gte: fromDate, lt: toDate },
-                },
-              ],
+              status: { in: SUCCESSFUL_ORDER_STATUSES },
+              createdAt: { gte: fromDate, lt: toDate },
             }
           : {
               paymentStatus: PaymentStatus.PAID,
@@ -998,7 +988,39 @@ export class PackagePlansRepository {
       select: {
         id: true,
         invoiceNumber: true,
+        status: true,
+        createdAt: true,
+        periodFrom: true,
+        periodTo: true,
         snapshot: true,
+      },
+    });
+  }
+
+  findOverlappingFinalizedPayoutInvoice(input: {
+    restaurantId: string;
+    periodFrom: Date;
+    periodTo: Date;
+    excludeSourceKey?: string;
+  }) {
+    return this.prisma.generatedInvoice.findFirst({
+      where: {
+        kind: GeneratedInvoiceKind.WEEKLY_PAYOUT,
+        status: GeneratedInvoiceStatus.SENT,
+        restaurantId: input.restaurantId,
+        periodFrom: { lt: input.periodTo },
+        periodTo: { gt: input.periodFrom },
+        ...(input.excludeSourceKey
+          ? { sourceKey: { not: input.excludeSourceKey } }
+          : {}),
+      },
+      orderBy: [{ periodFrom: 'asc' }, { createdAt: 'asc' }, { id: 'asc' }],
+      select: {
+        id: true,
+        invoiceNumber: true,
+        sourceKey: true,
+        periodFrom: true,
+        periodTo: true,
       },
     });
   }
@@ -1285,6 +1307,7 @@ export class PackagePlansRepository {
     recipientEmail?: string;
     automaticPayoutEligible: boolean;
     allocations: MonthlyPayoutAllocationInput[];
+    auditMetadata?: Prisma.InputJsonObject;
   }) {
     for (let attempt = 0; attempt < 3; attempt += 1) {
       try {
@@ -1356,6 +1379,7 @@ export class PackagePlansRepository {
                   sourceKey: input.sourceKey,
                   invoiceNumber: input.invoiceNumber,
                   finalized: true,
+                  ...(input.auditMetadata ?? {}),
                 },
               },
             });

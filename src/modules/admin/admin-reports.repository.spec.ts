@@ -7,6 +7,23 @@ import {
 import { AdminReportsRepository } from './admin-reports.repository';
 
 describe('AdminReportsRepository', () => {
+  it('preserves explicit PLACED status in normal order exports', async () => {
+    const findMany = jest
+      .fn<Promise<unknown[]>, [{ where?: { status?: OrderStatus } }]>()
+      .mockResolvedValue([]);
+    const repository = new AdminReportsRepository({
+      order: { findMany },
+    } as never);
+
+    await repository.exportOrders({ tenantId: 'tenant-1' }, {
+      status: OrderStatus.PLACED,
+    } as never);
+
+    const call = findMany.mock.calls[0]?.[0] as unknown as {
+      where?: { status?: OrderStatus };
+    };
+    expect(call.where?.status).toBe(OrderStatus.PLACED);
+  });
   it('includes restaurant-level billing invoices for an authorized branch scope', async () => {
     const findMany = jest.fn().mockResolvedValue([]);
     const repository = new AdminReportsRepository({
@@ -140,7 +157,7 @@ describe('AdminReportsRepository', () => {
     void _excludedStatus;
     expect(firstAggregate?.where).toMatchObject(sharedWhere);
     expect(firstAggregate?.where?.status?.in).toEqual(
-      expect.arrayContaining([OrderStatus.PLACED, OrderStatus.DELIVERED]),
+      expect.arrayContaining([OrderStatus.CONFIRMED, OrderStatus.DELIVERED]),
     );
     expect(secondAggregate?.where).toEqual(firstAggregate?.where);
     const reportableWhere = firstAggregate?.where;
@@ -474,7 +491,8 @@ describe('AdminReportsRepository', () => {
     >;
     const reportStatuses = aggregateCalls[1][0].where.status.in;
     expect(aggregateCalls[0][0].where.status.in).toEqual(reportStatuses);
-    expect(reportStatuses).toContain(OrderStatus.PLACED);
+    expect(reportStatuses).not.toContain(OrderStatus.PLACED);
+    expect(reportStatuses).toContain(OrderStatus.CONFIRMED);
     expect(reportStatuses).toContain(OrderStatus.DELIVERED);
     expect(reportStatuses).not.toContain(OrderStatus.CANCELLED);
     expect(reportStatuses).not.toContain(OrderStatus.REJECTED);

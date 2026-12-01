@@ -679,6 +679,7 @@ export class AdminReportsService {
       const content = await this.packagePlansService.generateStoredInvoicePdf(
         invoice.kind,
         invoice.snapshot,
+        query.locale,
       );
       await this.invoiceRecordsService?.recordDownload(invoice.id, user.uid);
 

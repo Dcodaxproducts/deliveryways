@@ -640,6 +640,11 @@ export class AdminGeneratedInvoicePdfQueryDto extends AdminReportsScopedQueryDto
   @IsOptional()
   @IsEnum(GeneratedInvoiceKind)
   kind?: GeneratedInvoiceKind;
+
+  @ApiPropertyOptional({ enum: ['en', 'de'], default: 'en' })
+  @IsOptional()
+  @IsIn(['en', 'de'])
+  locale?: 'en' | 'de';
 }
 
 export class AdminOrderInvoicePdfQueryDto extends AdminReportsScopedQueryDto {

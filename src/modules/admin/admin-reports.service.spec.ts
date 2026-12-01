@@ -963,6 +963,7 @@ describe('AdminReportsService', () => {
     expect(packagePlansService.generateStoredInvoicePdf).toHaveBeenCalledWith(
       'SUBSCRIPTION',
       expect.objectContaining({ totals: { subscriptionFee: 125 } }),
+      undefined,
     );
     expect(invoiceRecordsService.recordDownload).toHaveBeenCalledWith(
       'generated-1',

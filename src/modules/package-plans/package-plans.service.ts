@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import {
   BadRequestException,
+  ConflictException,
   ForbiddenException,
   Injectable,
   InternalServerErrorException,
@@ -38,6 +39,8 @@ import {
   AssignTenantSubscriptionDto,
   CreateSubscriptionDeductionDto,
   CreatePackagePlanDto,
+  GenerateManualPayoutInvoiceDto,
+  GeneratePayoutInvoiceDto,
   ListPackagePlansDto,
   ListSubscriptionDeductionsDto,
   ListTenantSubscriptionsDto,
@@ -1124,7 +1127,15 @@ export class PackagePlansService {
     if (stored) {
       invoice = await this.enrichStoredPayoutInvoiceForRendering(invoice);
     }
-    const content = this.generateWeeklyPayoutInvoicePdf(invoice);
+    const content = this.generateWeeklyPayoutInvoicePdf(
+      invoice,
+      query.locale ??
+        (('locale' in invoice ? invoice.locale : undefined) as
+          | 'en'
+          | 'de'
+          | undefined) ??
+        'en',
+    );
     if (stored) {
       await this.invoiceRecordsService?.recordDownload(stored.id, user.uid);
     }
@@ -1150,6 +1161,7 @@ export class PackagePlansService {
   async generateStoredInvoicePdf(
     kind: GeneratedInvoiceKind,
     snapshot: Prisma.JsonValue,
+    requestedLocale?: 'en' | 'de',
   ) {
     if (kind === GeneratedInvoiceKind.SUBSCRIPTION) {
       const invoice = snapshot as unknown as Awaited<
@@ -1210,10 +1222,291 @@ export class PackagePlansService {
       const enrichedInvoice =
         await this.enrichStoredPayoutInvoiceForRendering(hydratedInvoice);
 
-      return this.generateWeeklyPayoutInvoicePdf(enrichedInvoice);
+      const persistedLocale =
+        'locale' in hydratedInvoice &&
+        (hydratedInvoice.locale === 'en' || hydratedInvoice.locale === 'de')
+          ? hydratedInvoice.locale
+          : undefined;
+      return this.generateWeeklyPayoutInvoicePdf(
+        enrichedInvoice,
+        requestedLocale ?? persistedLocale ?? 'en',
+      );
     }
 
     throw new BadRequestException('Stored invoice kind is not supported');
+  }
+
+  async generateManualPayoutInvoice(
+    user: AuthUserContext,
+    dto: GenerateManualPayoutInvoiceDto,
+  ) {
+    this.ensureSuperAdmin(user);
+    const periodFrom = new Date(dto.periodStart);
+    const periodTo = new Date(dto.periodEnd);
+    if (
+      Number.isNaN(periodFrom.getTime()) ||
+      Number.isNaN(periodTo.getTime()) ||
+      periodFrom >= periodTo
+    ) {
+      throw new BadRequestException(
+        'MANUAL_PAYOUT_PERIOD_INVALID: periodStart must precede periodEnd',
+      );
+    }
+    if (periodTo.getTime() - periodFrom.getTime() > 31 * 24 * 60 * 60 * 1000) {
+      throw new BadRequestException(
+        'MANUAL_PAYOUT_PERIOD_TOO_LARGE: maximum period is 31 days',
+      );
+    }
+    if (!dto.reason.trim()) {
+      throw new BadRequestException('MANUAL_PAYOUT_REASON_REQUIRED');
+    }
+    if (dto.overrideDuplicateWindow && !dto.overrideReason?.trim()) {
+      throw new BadRequestException('MANUAL_PAYOUT_OVERRIDE_REASON_REQUIRED');
+    }
+
+    const sourceKey = [
+      'payout',
+      'manual',
+      dto.restaurantId,
+      dto.idempotencyKey,
+    ].join(':');
+    const existing =
+      await this.packagePlansRepository.findFinalizedPayoutInvoice(sourceKey);
+    if (existing) {
+      this.assertManualPayoutReplayMatches(
+        existing,
+        periodFrom,
+        periodTo,
+        dto.locale,
+      );
+      return {
+        data: {
+          invoiceId: existing.id,
+          id: existing.id,
+          invoiceNumber: existing.invoiceNumber,
+          status: existing.status,
+          createdAt: existing.createdAt.toISOString(),
+          replayed: true,
+          dryRun: false,
+        },
+        message: 'Manual payout invoice idempotent replay',
+      };
+    }
+
+    const overlap =
+      await this.packagePlansRepository.findOverlappingFinalizedPayoutInvoice({
+        restaurantId: dto.restaurantId,
+        periodFrom,
+        periodTo,
+        excludeSourceKey: sourceKey,
+      });
+    if (overlap && !(dto.dryRun && dto.overrideDuplicateWindow)) {
+      throw new ConflictException(
+        'MANUAL_PAYOUT_WINDOW_CONFLICT: finalized payout window overlaps existing invoice',
+      );
+    }
+    if (dto.overrideDuplicateWindow && !dto.dryRun) {
+      throw new ConflictException(
+        'MANUAL_PAYOUT_OVERRIDE_PREVIEW_ONLY: finalized payout windows are immutable',
+      );
+    }
+
+    const buildSnapshot = async () => {
+      const invoice = await this.buildWeeklyPayoutInvoice({
+        restaurantId: dto.restaurantId,
+        fromDate: periodFrom.toISOString(),
+        toDate: periodTo.toISOString(),
+      });
+      return {
+        ...invoice,
+        sourceKey,
+        locale: dto.locale,
+        generation: {
+          source: 'MANUAL' as const,
+          actorId: user.uid,
+          idempotencyKey: dto.idempotencyKey,
+          reason: dto.reason.trim(),
+          overrideDuplicateWindow: Boolean(dto.overrideDuplicateWindow),
+          overrideReason: dto.overrideReason?.trim() ?? null,
+        },
+      };
+    };
+
+    if (dto.dryRun) {
+      const invoice = await buildSnapshot();
+      return {
+        data: {
+          dryRun: true,
+          replayed: false,
+          overlap: overlap ?? null,
+          invoice,
+        },
+        message: 'Manual payout invoice preview generated',
+      };
+    }
+
+    const lockToken = randomUUID();
+    const schedule =
+      await this.packagePlansRepository.acquireRestaurantPayoutSchedule({
+        restaurantId: dto.restaurantId,
+        lockToken,
+        now: new Date(),
+        lockExpiresAt: new Date(Date.now() + 15 * 60 * 1000),
+      });
+    if (!schedule) {
+      throw new ConflictException(
+        'MANUAL_PAYOUT_FINALIZATION_CONFLICT: restaurant payout is locked',
+      );
+    }
+
+    try {
+      const replay =
+        await this.packagePlansRepository.findFinalizedPayoutInvoice(sourceKey);
+      if (replay) {
+        this.assertManualPayoutReplayMatches(
+          replay,
+          periodFrom,
+          periodTo,
+          dto.locale,
+        );
+        await this.packagePlansRepository.releaseRestaurantPayoutSchedule(
+          dto.restaurantId,
+          lockToken,
+        );
+        return {
+          data: {
+            invoiceId: replay.id,
+            id: replay.id,
+            invoiceNumber: replay.invoiceNumber,
+            status: replay.status,
+            createdAt: replay.createdAt.toISOString(),
+            replayed: true,
+            dryRun: false,
+          },
+          message: 'Manual payout invoice idempotent replay',
+        };
+      }
+      if (
+        schedule.lastFinalizedAt &&
+        schedule.lastFinalizedAt.getTime() !== periodFrom.getTime()
+      ) {
+        throw new ConflictException(
+          'MANUAL_PAYOUT_NON_CONTIGUOUS_PERIOD: periodStart must equal the last finalized payout boundary',
+        );
+      }
+      const lockedOverlap =
+        await this.packagePlansRepository.findOverlappingFinalizedPayoutInvoice(
+          {
+            restaurantId: dto.restaurantId,
+            periodFrom,
+            periodTo,
+            excludeSourceKey: sourceKey,
+          },
+        );
+      if (lockedOverlap) {
+        throw new ConflictException(
+          'MANUAL_PAYOUT_WINDOW_CONFLICT: finalized payout window overlaps existing invoice',
+        );
+      }
+
+      const invoice = await buildSnapshot();
+      const finalized = await this.persistWeeklyPayoutInvoice(user, invoice, {
+        status: GeneratedInvoiceStatus.SENT,
+        lockToken,
+        finalizedAt: periodTo,
+        automaticPayoutEligible: false,
+        auditMetadata: invoice.generation,
+      });
+      if (!finalized) {
+        throw new InternalServerErrorException(
+          'Payout invoice persistence is not configured',
+        );
+      }
+      return {
+        data: {
+          invoiceId: finalized.invoice.id,
+          id: finalized.invoice.id,
+          invoiceNumber: invoice.invoiceNumber,
+          status: finalized.invoice.status,
+          createdAt: finalized.invoice.createdAt.toISOString(),
+          replayed: !finalized.created,
+          dryRun: false,
+          locale: dto.locale,
+        },
+        message: 'Manual payout invoice finalized',
+      };
+    } catch (error) {
+      await this.packagePlansRepository.releaseRestaurantPayoutSchedule(
+        dto.restaurantId,
+        lockToken,
+      );
+      throw error;
+    }
+  }
+
+  async generatePayoutInvoice(
+    user: AuthUserContext,
+    dto: GeneratePayoutInvoiceDto,
+    headerIdempotencyKey?: string,
+  ) {
+    this.ensureSuperAdmin(user);
+    if (!headerIdempotencyKey) {
+      throw new BadRequestException('IDEMPOTENCY_KEY_HEADER_REQUIRED');
+    }
+    if (headerIdempotencyKey !== dto.idempotencyKey) {
+      throw new BadRequestException('IDEMPOTENCY_KEY_MISMATCH');
+    }
+    if (
+      !dto.period ||
+      typeof dto.period.from !== 'string' ||
+      typeof dto.period.to !== 'string'
+    ) {
+      throw new BadRequestException('MANUAL_PAYOUT_PERIOD_INVALID');
+    }
+
+    const result = await this.generateManualPayoutInvoice(user, {
+      restaurantId: dto.restaurantId,
+      periodStart: dto.period.from,
+      periodEnd: dto.period.to,
+      locale: dto.locale,
+      idempotencyKey: dto.idempotencyKey,
+      reason: 'Superadmin manual invoice generation',
+    });
+    return {
+      data: {
+        id: result.data.id,
+        invoiceNumber: result.data.invoiceNumber,
+        status: result.data.status,
+        createdAt: result.data.createdAt,
+      },
+    };
+  }
+
+  private assertManualPayoutReplayMatches(
+    invoice: {
+      periodFrom: Date | null;
+      periodTo: Date | null;
+      snapshot: Prisma.JsonValue;
+    },
+    periodFrom: Date,
+    periodTo: Date,
+    locale: 'en' | 'de',
+  ) {
+    const snapshot = invoice.snapshot;
+    const persistedLocale =
+      snapshot &&
+      typeof snapshot === 'object' &&
+      !Array.isArray(snapshot) &&
+      'locale' in snapshot
+        ? snapshot.locale
+        : undefined;
+    if (
+      invoice.periodFrom?.getTime() !== periodFrom.getTime() ||
+      invoice.periodTo?.getTime() !== periodTo.getTime() ||
+      (persistedLocale !== undefined && persistedLocale !== locale)
+    ) {
+      throw new ConflictException('IDEMPOTENCY_KEY_PAYLOAD_CONFLICT');
+    }
   }
 
   async sendWeeklyPayoutInvoiceEmail(
@@ -1245,6 +1538,33 @@ export class PackagePlansService {
         dto.restaurantId,
         boundaryTo,
       ));
+    const legacySourceKey = this.buildRegularPayoutSourceKey(
+      dto.restaurantId,
+      periodFrom,
+      boundaryTo,
+    );
+    const overlap =
+      await this.packagePlansRepository.findOverlappingFinalizedPayoutInvoice({
+        restaurantId: dto.restaurantId,
+        periodFrom,
+        periodTo: boundaryTo,
+        excludeSourceKey: legacySourceKey,
+      });
+    if (
+      overlap ||
+      (schedule?.lastFinalizedAt &&
+        schedule.lastFinalizedAt.getTime() !== periodFrom.getTime())
+    ) {
+      if (supportsScheduleLock) {
+        await this.packagePlansRepository.releaseRestaurantPayoutSchedule(
+          dto.restaurantId,
+          lockToken,
+        );
+      }
+      throw new ConflictException(
+        'MANUAL_PAYOUT_WINDOW_CONFLICT: payout periods must be contiguous and non-overlapping',
+      );
+    }
     const invoice = await this.buildWeeklyPayoutInvoice({
       ...dto,
       fromDate: periodFrom.toISOString(),
@@ -3861,26 +4181,36 @@ export class PackagePlansService {
     invoice: Awaited<
       ReturnType<PackagePlansService['buildWeeklyPayoutInvoice']>
     >,
+    locale: 'en' | 'de' = 'en',
   ): InvoicePdfSection {
+    const t = (en: string, de: string) => (locale === 'de' ? de : en);
     if (!invoice.lineItems.length) {
       return {
-        title: 'Order Payout Details',
+        title: t('Order Payout Details', 'Details zur Bestellauszahlung'),
         pageBreakBefore: true,
-        rows: ['No paid orders found for this payout period.'],
+        rows: [
+          t(
+            'No paid orders found for this payout period.',
+            'Keine bezahlten Bestellungen in diesem Auszahlungszeitraum gefunden.',
+          ),
+        ],
       };
     }
 
     return {
-      title: 'Order Payout Details',
+      title: t('Order Payout Details', 'Details zur Bestellauszahlung'),
       pageBreakBefore: true,
       tables: [
         {
           columns: [
-            { header: 'Order Number', width: 150 },
-            { header: 'Order Date and Time', width: 140 },
-            { header: 'Paid With', width: 100 },
+            { header: t('Order Number', 'Bestellnummer'), width: 150 },
             {
-              header: `Total (${invoice.totals.currency})`,
+              header: t('Order Date and Time', 'Bestelldatum und -zeit'),
+              width: 140,
+            },
+            { header: t('Paid With', 'Bezahlt mit'), width: 100 },
+            {
+              header: `${t('Total', 'Gesamt')} (${invoice.totals.currency})`,
               width: 109,
               align: 'right',
             },
@@ -3890,6 +4220,7 @@ export class PackagePlansService {
             this.formatInvoiceDateTime(
               item.occurredAt,
               invoice.restaurant.timezone,
+              locale,
             ),
             this.formatInvoiceLabel(item.paymentMethod ?? 'N/A'),
             this.formatInvoiceMoney(item.totalOrderAmount),
@@ -3912,14 +4243,14 @@ export class PackagePlansService {
                   .join(' · '),
               ]),
           ).values(),
-        ].map((branch) => `Branch: ${branch}`),
-        `Total Orders: ${invoice.totals.ordersCount}`,
-        `Total Successful Order Amount: ${this.formatInvoiceMoney(invoice.totals.totalOrderAmount)} ${invoice.totals.currency}`,
-        `Gross Collected: ${this.formatInvoiceMoney(invoice.totals.grossAmount)} ${invoice.totals.currency}`,
-        `Platform Commission: ${this.formatInvoiceMoney(invoice.totals.platformCommissionAmount)} ${invoice.totals.currency}`,
-        `Restaurant-paid Transaction Fees: ${this.formatInvoiceMoney(invoice.totals.restaurantTransactionFeeAmount)} ${invoice.totals.currency}`,
-        `VAT (${invoice.totals.vatPercentage}%): ${this.formatInvoiceMoney(invoice.totals.vatAmount)} ${invoice.totals.currency}`,
-        `Restaurant Payout Due: ${this.formatInvoiceMoney(invoice.totals.restaurantPayoutAmount)} ${invoice.totals.currency}`,
+        ].map((branch) => `${t('Branch', 'Filiale')}: ${branch}`),
+        `${t('Total Orders', 'Bestellungen gesamt')}: ${invoice.totals.ordersCount}`,
+        `${t('Total Successful Order Amount', 'Gesamtbetrag erfolgreicher Bestellungen')}: ${this.formatInvoiceMoney(invoice.totals.totalOrderAmount, locale)} ${invoice.totals.currency}`,
+        `${t('Gross Collected', 'Brutto vereinnahmt')}: ${this.formatInvoiceMoney(invoice.totals.grossAmount, locale)} ${invoice.totals.currency}`,
+        `${t('Platform Commission', 'Plattformprovision')}: ${this.formatInvoiceMoney(invoice.totals.platformCommissionAmount, locale)} ${invoice.totals.currency}`,
+        `${t('Restaurant-paid Transaction Fees', 'Vom Restaurant getragene Transaktionsgebühren')}: ${this.formatInvoiceMoney(invoice.totals.restaurantTransactionFeeAmount, locale)} ${invoice.totals.currency}`,
+        `${t('VAT', 'MwSt.')} (${invoice.totals.vatPercentage}%): ${this.formatInvoiceMoney(invoice.totals.vatAmount, locale)} ${invoice.totals.currency}`,
+        `${t('Restaurant Payout Due', 'Auszahlung an Restaurant')}: ${this.formatInvoiceMoney(invoice.totals.restaurantPayoutAmount, locale)} ${invoice.totals.currency}`,
       ],
     };
   }
@@ -4005,159 +4336,242 @@ export class PackagePlansService {
     invoice: Awaited<
       ReturnType<PackagePlansService['buildWeeklyPayoutInvoice']>
     >,
+    locale: 'en' | 'de' = 'en',
   ) {
+    const t = (en: string, de: string) => (locale === 'de' ? de : en);
+    const payoutCycle =
+      invoice.subscription?.payoutCycle ?? PackagePayoutCycle.WEEKLY;
+    const payoutCycleLabel =
+      locale === 'de'
+        ? {
+            [PackagePayoutCycle.DAILY]: 'Täglich',
+            [PackagePayoutCycle.WEEKLY]: 'Wöchentlich',
+            [PackagePayoutCycle.BIWEEKLY]: 'Zweiwöchentlich',
+            [PackagePayoutCycle.MONTHLY]: 'Monatlich',
+          }[payoutCycle]
+        : this.formatInvoiceLabel(payoutCycle);
     return InvoicePdfBuilder.build({
-      title: `DeliveryWay ${this.formatInvoiceLabel(invoice.subscription?.payoutCycle ?? PackagePayoutCycle.WEEKLY)} Payout`,
-      subtitle: invoice.restaurant.name,
+      title:
+        locale === 'de'
+          ? 'DeliveryWay Auszahlung'
+          : `DeliveryWay ${this.formatInvoiceLabel(invoice.subscription?.payoutCycle ?? PackagePayoutCycle.WEEKLY)} Payout`,
+      subtitle: t('Payout Statement', 'Auszahlungsabrechnung'),
       invoiceNumber: invoice.invoiceNumber,
       issuedAt: invoice.issuedAt,
-      brandName: invoice.restaurant.name,
+      brandName: 'Restaurant Commerce Platform',
       headerLines: this.deliveryWaysCompanyHeaderLines(
         invoice.platformLegalAddress,
       ),
+      labels:
+        locale === 'de'
+          ? {
+              invoiceNumber: 'Rechnungsnummer',
+              issued: 'Ausgestellt',
+              footer: 'Erstellt von DeliveryWay',
+              page: 'Seite',
+              of: 'von',
+            }
+          : undefined,
       meta: [
-        { label: 'Shop ID', value: invoice.shopId ?? invoice.restaurant.id },
         {
-          label: 'Payout Cycle',
-          value: this.formatInvoiceLabel(
-            invoice.subscription?.payoutCycle ?? PackagePayoutCycle.WEEKLY,
-          ),
+          label: t('Shop ID', 'Shop-ID'),
+          value: invoice.shopId ?? invoice.restaurant.id,
         },
         {
-          label: 'Payout From',
+          label: t('Payout Cycle', 'Auszahlungszyklus'),
+          value: payoutCycleLabel,
+        },
+        {
+          label: t('Payout From', 'Auszahlung von'),
           value: this.formatInvoiceDate(
             invoice.period.from,
             invoice.restaurant.timezone,
+            locale,
           ),
         },
         {
-          label: 'Payout To',
+          label: t('Payout To', 'Auszahlung bis'),
           value: this.formatPayoutPeriodEnd(
             invoice.period.to,
             invoice.restaurant.timezone,
+            locale,
           ),
         },
-        { label: 'Orders Count', value: invoice.totals.ordersCount },
-        { label: 'Currency', value: invoice.totals.currency },
+        {
+          label: t('Orders Count', 'Anzahl Bestellungen'),
+          value: invoice.totals.ordersCount,
+        },
+        { label: t('Currency', 'Währung'), value: invoice.totals.currency },
       ],
       sections: [
         {
-          title: 'Restaurant',
+          title: t('Restaurant', 'Restaurant'),
           rows: [
             `Restaurant: ${invoice.restaurant.name}`,
-            `Tenant: ${invoice.tenant.name}`,
-            `Email: ${invoice.restaurant.billingEmail ?? 'N/A'}`,
-            `Branch Owner: ${
+            `${t('Tenant', 'Mandant')}: ${invoice.tenant.name}`,
+            `E-Mail: ${invoice.restaurant.billingEmail ?? t('N/A', 'k. A.')}`,
+            `${t('Branch Owner', 'Filialinhaber')}: ${
               invoice.lineItems.find((item) => item.branch?.ownerName)?.branch
-                ?.ownerName ?? 'N/A'
+                ?.ownerName ?? t('N/A', 'k. A.')
             }`,
-            `Address: ${invoice.restaurant.address ?? 'N/A'}`,
-            `Tax ID: ${invoice.restaurant.taxNumber ?? 'N/A'}`,
+            `${t('Address', 'Adresse')}: ${invoice.restaurant.address ?? t('N/A', 'k. A.')}`,
+            `${t('Tax ID', 'Steuernummer')}: ${invoice.restaurant.taxNumber ?? t('N/A', 'k. A.')}`,
           ],
         },
         {
-          title: 'Settlement',
+          title: t('Settlement', 'Abrechnung'),
           tables: [
             {
               columns: [
-                { header: 'Description', width: 320 },
-                { header: `Amount (${invoice.totals.currency})`, width: 140 },
+                { header: t('Description', 'Beschreibung'), width: 320 },
+                {
+                  header: `${t('Amount', 'Betrag')} (${invoice.totals.currency})`,
+                  width: 140,
+                },
               ],
               rows: [
                 [
-                  'Total Successful Order Amount',
-                  this.formatInvoiceMoney(invoice.totals.totalOrderAmount),
+                  t(
+                    'Total Successful Order Amount',
+                    'Gesamtbetrag erfolgreicher Bestellungen',
+                  ),
+                  this.formatInvoiceMoney(
+                    invoice.totals.totalOrderAmount,
+                    locale,
+                  ),
                 ],
                 [
-                  'Gross Collected By Super Admin',
-                  this.formatInvoiceMoney(invoice.totals.grossAmount),
+                  t(
+                    'Gross Collected By Super Admin',
+                    'Vom Superadmin brutto vereinnahmt',
+                  ),
+                  this.formatInvoiceMoney(invoice.totals.grossAmount, locale),
                 ],
                 [
-                  'Platform Commission',
+                  t('Platform Commission', 'Plattformprovision'),
                   this.formatInvoiceMoney(
                     invoice.totals.platformCommissionAmount,
+                    locale,
                   ),
                 ],
                 [
-                  'Restaurant-paid Transaction Fees',
+                  t(
+                    'Restaurant-paid Transaction Fees',
+                    'Vom Restaurant getragene Transaktionsgebühren',
+                  ),
                   this.formatInvoiceMoney(
                     invoice.totals.restaurantTransactionFeeAmount,
+                    locale,
                   ),
                 ],
                 [
-                  'Monthly Fee Deducted',
+                  t('Monthly Fee Deducted', 'Abgezogene Monatsgebühr'),
                   this.formatInvoiceMoney(
                     invoice.totals.monthlyFeeDeductedAmount,
+                    locale,
                   ),
                 ],
                 [
-                  'Monthly Fee Outstanding',
+                  t('Monthly Fee Outstanding', 'Offene Monatsgebühr'),
                   this.formatInvoiceMoney(
                     invoice.totals.monthlyFeeOutstandingAmount,
+                    locale,
                   ),
                 ],
                 [
-                  `VAT (${invoice.totals.vatPercentage}%)`,
-                  this.formatInvoiceMoney(invoice.totals.vatAmount),
+                  `${t('VAT', 'MwSt.')} (${invoice.totals.vatPercentage}%)`,
+                  this.formatInvoiceMoney(invoice.totals.vatAmount, locale),
                 ],
                 [
-                  'Restaurant Payout Due',
+                  t('Restaurant Payout Due', 'Auszahlung an Restaurant'),
                   this.formatInvoiceMoney(
                     invoice.totals.restaurantPayoutAmount,
+                    locale,
                   ),
                 ],
               ],
             },
           ],
           rows: [
-            invoice.note,
-            'Accounting invariant: payout due equals gross collected minus commission, VAT, restaurant-paid transaction fees, monthly fees, and prior payouts.',
+            locale === 'de'
+              ? 'Diese Abrechnung fasst die Nettoauszahlung an das Restaurant zusammen.'
+              : invoice.note,
+            t(
+              'Accounting invariant: payout due equals gross collected minus commission, VAT, restaurant-paid transaction fees, monthly fees, and prior payouts.',
+              'Abrechnungsregel: Die Auszahlung entspricht den Bruttoeinnahmen abzüglich Provision, MwSt., vom Restaurant getragener Transaktionsgebühren, Monatsgebühren und vorheriger Auszahlungen.',
+            ),
           ],
         },
         {
-          title: 'Monthly Billing Status',
+          title: t('Monthly Billing Status', 'Monatlicher Abrechnungsstatus'),
           tables: [
             {
               columns: [
-                { header: 'Month', width: 60 },
-                { header: 'Commission This Payout', width: 150 },
-                { header: 'Commission Month Total', width: 150 },
-                { header: 'Commission Cap Left', width: 139 },
+                { header: t('Month', 'Monat'), width: 60 },
+                {
+                  header: t(
+                    'Commission This Payout',
+                    'Provision dieser Auszahlung',
+                  ),
+                  width: 150,
+                },
+                {
+                  header: t('Commission Month Total', 'Provision im Monat'),
+                  width: 150,
+                },
+                {
+                  header: t(
+                    'Commission Cap Left',
+                    'Verbleibendes Provisionslimit',
+                  ),
+                  width: 139,
+                },
               ],
               rows: invoice.monthlyBilling.months.map((month) => [
                 String(month.month),
                 this.formatInvoiceMoney(
                   Number(month.commissionDeductedThisPayout),
+                  locale,
                 ),
                 this.formatInvoiceMoney(
                   Number(month.commissionDeductedThisMonth),
+                  locale,
                 ),
                 month.commissionCapRemaining === null
-                  ? 'N/A'
+                  ? t('N/A', 'k. A.')
                   : this.formatInvoiceMoney(
                       Number(month.commissionCapRemaining),
+                      locale,
                     ),
               ]),
             },
             {
               columns: [
-                { header: 'Month', width: 60 },
-                { header: 'Monthly Fee Deducted', width: 210 },
-                { header: 'Monthly Fee Outstanding', width: 229 },
+                { header: t('Month', 'Monat'), width: 60 },
+                {
+                  header: t('Monthly Fee Deducted', 'Abgezogene Monatsgebühr'),
+                  width: 210,
+                },
+                {
+                  header: t('Monthly Fee Outstanding', 'Offene Monatsgebühr'),
+                  width: 229,
+                },
               ],
               rows: invoice.monthlyBilling.months.map((month) => [
                 String(month.month),
                 this.formatInvoiceMoney(
                   Number(month.monthlyFeeDeductedThisMonth),
+                  locale,
                 ),
                 this.formatInvoiceMoney(
                   Number(month.monthlyFeeOutstandingAmount),
+                  locale,
                 ),
               ]),
             },
           ],
         },
-        this.buildWeeklyPayoutOrderBreakdownSection(invoice),
+        this.buildWeeklyPayoutOrderBreakdownSection(invoice, locale),
       ],
     });
   }
@@ -4553,53 +4967,12 @@ export class PackagePlansService {
       lockToken?: string;
       finalizedAt?: Date;
       automaticPayoutEligible?: boolean;
+      auditMetadata?: Prisma.InputJsonObject;
     } = {},
   ) {
     if (!this.invoiceRecordsService) return;
 
     if (options.status === GeneratedInvoiceStatus.SENT) {
-      if (
-        typeof this.packagePlansRepository.finalizePayoutInvoice !== 'function'
-      ) {
-        for (const allocation of this.buildWeeklyPayoutAllocations(invoice)) {
-          await this.packagePlansRepository.allocateMonthlyPayout?.(allocation);
-        }
-        const persisted = await this.invoiceRecordsService.persist({
-          invoiceNumber: invoice.invoiceNumber,
-          kind: GeneratedInvoiceKind.WEEKLY_PAYOUT,
-          status: options.status,
-          sourceKey: this.buildWeeklyPayoutInvoiceSourceKey(invoice),
-          tenantId: invoice.tenant.id,
-          restaurantId: invoice.restaurant.id,
-          periodFrom: invoice.period.from,
-          periodTo: invoice.period.to,
-          currency: invoice.totals.currency,
-          totalAmount: invoice.totals.restaurantPayoutAmount,
-          snapshot: invoice as unknown as Prisma.InputJsonValue,
-          actorId: user.uid,
-          recipientEmail: options.recipientEmail,
-        });
-        if (
-          options.lockToken &&
-          options.finalizedAt &&
-          typeof this.packagePlansRepository
-            .finalizeRestaurantPayoutSchedule === 'function'
-        ) {
-          await this.packagePlansRepository.finalizeRestaurantPayoutSchedule({
-            restaurantId: invoice.restaurant.id,
-            lockToken: options.lockToken,
-            finalizedAt: options.finalizedAt,
-          });
-        }
-        return {
-          invoice: {
-            id: persisted?.id ?? invoice.invoiceNumber,
-            snapshot: invoice as unknown as Prisma.JsonValue,
-          },
-          outbox: null,
-          created: true,
-        };
-      }
       return this.packagePlansRepository.finalizePayoutInvoice({
         invoiceNumber: invoice.invoiceNumber,
         sourceKey: this.buildWeeklyPayoutInvoiceSourceKey(invoice),
@@ -4617,6 +4990,7 @@ export class PackagePlansService {
         recipientEmail: options.recipientEmail,
         automaticPayoutEligible: options.automaticPayoutEligible ?? false,
         allocations: this.buildWeeklyPayoutAllocations(invoice),
+        auditMetadata: options.auditMetadata,
       });
     }
 
@@ -4856,8 +5230,16 @@ export class PackagePlansService {
     return [street, city].filter(Boolean).join(', ') || null;
   }
 
-  private formatPayoutPeriodEnd(value: Date, timeZone = 'UTC') {
-    return this.formatInvoiceDate(new Date(value.getTime() - 1), timeZone);
+  private formatPayoutPeriodEnd(
+    value: Date,
+    timeZone = 'UTC',
+    locale: 'en' | 'de' = 'en',
+  ) {
+    return this.formatInvoiceDate(
+      new Date(value.getTime() - 1),
+      timeZone,
+      locale,
+    );
   }
 
   private buildPayoutExportFileName(
@@ -4967,8 +5349,15 @@ export class PackagePlansService {
     return documentType === 'CREDIT_NOTE' ? 'Credit Note' : 'Invoice';
   }
 
-  private formatInvoiceMoney(value: number | string | null | undefined) {
-    return Number(value ?? 0).toFixed(2);
+  private formatInvoiceMoney(
+    value: number | string | null | undefined,
+    locale: 'en' | 'de' = 'en',
+  ) {
+    if (locale === 'en') return Number(value ?? 0).toFixed(2);
+    return new Intl.NumberFormat('de-DE', {
+      minimumFractionDigits: 2,
+      maximumFractionDigits: 2,
+    }).format(Number(value ?? 0));
   }
 
   private formatInvoiceLabel(value: string) {
@@ -4979,8 +5368,12 @@ export class PackagePlansService {
       .join(' ');
   }
 
-  private formatInvoiceDate(value: Date | null | undefined, timeZone = 'UTC') {
-    if (!value) return 'N/A';
+  private formatInvoiceDate(
+    value: Date | null | undefined,
+    timeZone = 'UTC',
+    locale: 'en' | 'de' = 'en',
+  ) {
+    if (!value) return locale === 'de' ? 'k. A.' : 'N/A';
     return new Intl.DateTimeFormat('de-DE', {
       timeZone,
       day: '2-digit',
@@ -5004,8 +5397,9 @@ export class PackagePlansService {
   private formatInvoiceDateTime(
     value: Date | null | undefined,
     timeZone: string,
+    locale: 'en' | 'de' = 'en',
   ) {
-    if (!value) return 'N/A';
+    if (!value) return locale === 'de' ? 'k. A.' : 'N/A';
     return new Intl.DateTimeFormat('de-DE', {
       timeZone,
       day: '2-digit',
