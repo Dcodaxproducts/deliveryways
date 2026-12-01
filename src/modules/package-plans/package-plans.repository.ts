@@ -581,7 +581,17 @@ export class PackagePlansRepository {
             id: true,
             name: true,
             slug: true,
-            owner: { select: { email: true } },
+            owner: {
+              select: {
+                id: true,
+                email: true,
+                role: true,
+                tenantId: true,
+                isApproved: true,
+                isActive: true,
+                deletedAt: true,
+              },
+            },
           },
         },
       },
@@ -2034,7 +2044,17 @@ export class PackagePlansRepository {
         id: true,
         name: true,
         slug: true,
-        owner: { select: { email: true } },
+        owner: {
+          select: {
+            id: true,
+            email: true,
+            role: true,
+            tenantId: true,
+            isApproved: true,
+            isActive: true,
+            deletedAt: true,
+          },
+        },
       },
     },
     restaurant: {

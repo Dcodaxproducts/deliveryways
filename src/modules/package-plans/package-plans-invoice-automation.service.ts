@@ -1,4 +1,5 @@
-import { Injectable, Logger } from '@nestjs/common';
+import { Injectable, Logger, Optional } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
 import { Cron, CronExpression } from '@nestjs/schedule';
 import { PackagePlansService } from './package-plans.service';
 
@@ -8,10 +9,20 @@ export class PackagePlansInvoiceAutomationService {
     PackagePlansInvoiceAutomationService.name,
   );
 
-  constructor(private readonly packagePlansService: PackagePlansService) {}
+  constructor(
+    private readonly packagePlansService: PackagePlansService,
+    @Optional() private readonly configService?: ConfigService,
+  ) {}
 
   @Cron(CronExpression.EVERY_HOUR)
   async processInvoiceAutomation() {
+    if (!this.isAutomaticDeliveryEnabled()) {
+      this.logger.log(
+        'Automatic invoice delivery is held (AUTOMATIC_INVOICE_DELIVERY_ENABLED is not true)',
+      );
+      return { deliveryState: 'HELD', automaticDeliveryEnabled: false };
+    }
+
     const now = new Date();
     const retries =
       await this.packagePlansService.retryDuePayoutInvoiceEmails(now);
@@ -37,5 +48,16 @@ export class PackagePlansInvoiceAutomationService {
         `Auto subscription invoice emails sent: ${subscriptions.sent}`,
       );
     }
+
+    return { deliveryState: 'PROCESSED', automaticDeliveryEnabled: true };
+  }
+
+  private isAutomaticDeliveryEnabled() {
+    return (
+      this.configService
+        ?.get<string>('AUTOMATIC_INVOICE_DELIVERY_ENABLED')
+        ?.trim()
+        .toLowerCase() === 'true'
+    );
   }
 }

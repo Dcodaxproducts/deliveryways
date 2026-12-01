@@ -402,8 +402,8 @@ export class UpdateTenantSubscriptionDto {
 export class SendTenantSubscriptionInvoiceDto {
   @ApiPropertyOptional({
     description:
-      'Optional override recipient. Defaults to restaurant billing/support email.',
-    example: 'billing@restaurant.test',
+      'Optional confirmation of the canonical approved Business Owner info email. Other recipients are rejected.',
+    example: 'owner@restaurant.test',
   })
   @IsOptional()
   @IsEmail()
@@ -443,8 +443,8 @@ export class WeeklyRestaurantPayoutInvoiceQueryDto {
 export class SendWeeklyRestaurantPayoutInvoiceDto extends WeeklyRestaurantPayoutInvoiceQueryDto {
   @ApiPropertyOptional({
     description:
-      'Optional override recipient. Defaults to restaurant billing/support email.',
-    example: 'billing@restaurant.test',
+      'Optional confirmation of the canonical approved Business Owner info email. Other recipients are rejected.',
+    example: 'owner@restaurant.test',
   })
   @IsOptional()
   @IsEmail()

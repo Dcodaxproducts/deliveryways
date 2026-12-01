@@ -204,7 +204,20 @@ describe('PackagePlansService', () => {
     updatedBy: 'admin-1',
     createdAt: new Date('2026-06-01T00:00:00.000Z'),
     updatedAt: new Date('2026-06-01T00:00:00.000Z'),
-    tenant: { id: 'tenant-1', name: 'Tenant One', slug: 'tenant-one' },
+    tenant: {
+      id: 'tenant-1',
+      name: 'Tenant One',
+      slug: 'tenant-one',
+      owner: {
+        id: 'owner-1',
+        email: 'owner@pizza.test',
+        role: 'BUSINESS_ADMIN',
+        tenantId: 'tenant-1',
+        isApproved: true,
+        isActive: true,
+        deletedAt: null,
+      },
+    },
     restaurant: {
       id: 'restaurant-1',
       name: 'Pizza House',
@@ -212,7 +225,7 @@ describe('PackagePlansService', () => {
       supportContact: { email: 'support@pizza.test' },
       settings: {
         billing: {
-          email: 'billing@pizza.test',
+          email: 'owner@pizza.test',
         },
       },
     },
@@ -710,7 +723,7 @@ describe('PackagePlansService', () => {
       subscriptionId: 'subscription-12345678',
       restaurant: {
         id: 'restaurant-1',
-        billingEmail: 'billing@pizza.test',
+        billingEmail: 'owner@pizza.test',
       },
       totals: {
         subscriptionFeeAmount: 5000,
@@ -795,8 +808,21 @@ describe('PackagePlansService', () => {
         name: 'Pizza House',
         slug: 'pizza-house',
         supportContact: { email: 'support@pizza.test' },
-        settings: { billing: { email: 'billing@pizza.test' } },
-        tenant: { id: 'tenant-1', name: 'Tenant One', slug: 'tenant-one' },
+        settings: { billing: { email: 'owner@pizza.test' } },
+        tenant: {
+          id: 'tenant-1',
+          name: 'Tenant One',
+          slug: 'tenant-one',
+          owner: {
+            id: 'owner-1',
+            email: 'owner@pizza.test',
+            role: 'BUSINESS_ADMIN',
+            tenantId: 'tenant-1',
+            isApproved: true,
+            isActive: true,
+            deletedAt: null,
+          },
+        },
       }),
       findActiveRestaurantSubscription: jest
         .fn()
@@ -903,7 +929,20 @@ describe('PackagePlansService', () => {
         slug: 'pizza-house',
         supportContact: null,
         settings: null,
-        tenant: { id: 'tenant-1', name: 'Tenant One', slug: 'tenant-one' },
+        tenant: {
+          id: 'tenant-1',
+          name: 'Tenant One',
+          slug: 'tenant-one',
+          owner: {
+            id: 'owner-1',
+            email: 'owner@pizza.test',
+            role: 'BUSINESS_ADMIN',
+            tenantId: 'tenant-1',
+            isApproved: true,
+            isActive: true,
+            deletedAt: null,
+          },
+        },
       }),
       findActiveRestaurantSubscription: jest
         .fn()
@@ -940,7 +979,20 @@ describe('PackagePlansService', () => {
         slug: 'pizza-house',
         supportContact: null,
         settings: null,
-        tenant: { id: 'tenant-1', name: 'Tenant One', slug: 'tenant-one' },
+        tenant: {
+          id: 'tenant-1',
+          name: 'Tenant One',
+          slug: 'tenant-one',
+          owner: {
+            id: 'owner-1',
+            email: 'owner@pizza.test',
+            role: 'BUSINESS_ADMIN',
+            tenantId: 'tenant-1',
+            isApproved: true,
+            isActive: true,
+            deletedAt: null,
+          },
+        },
       }),
       findActiveRestaurantSubscription: jest.fn().mockResolvedValue(null),
       findRestaurantPayoutSchedule: jest.fn().mockResolvedValue({
@@ -1037,7 +1089,20 @@ describe('PackagePlansService', () => {
         slug: 'pizza-house',
         supportContact: null,
         settings: null,
-        tenant: { id: 'tenant-1', name: 'Tenant One', slug: 'tenant-one' },
+        tenant: {
+          id: 'tenant-1',
+          name: 'Tenant One',
+          slug: 'tenant-one',
+          owner: {
+            id: 'owner-1',
+            email: 'owner@pizza.test',
+            role: 'BUSINESS_ADMIN',
+            tenantId: 'tenant-1',
+            isApproved: true,
+            isActive: true,
+            deletedAt: null,
+          },
+        },
       }),
       findActiveRestaurantSubscription: jest
         .fn()
@@ -1125,7 +1190,20 @@ describe('PackagePlansService', () => {
         slug: 'pizza-house',
         supportContact: null,
         settings: null,
-        tenant: { id: 'tenant-1', name: 'Tenant One', slug: 'tenant-one' },
+        tenant: {
+          id: 'tenant-1',
+          name: 'Tenant One',
+          slug: 'tenant-one',
+          owner: {
+            id: 'owner-1',
+            email: 'owner@pizza.test',
+            role: 'BUSINESS_ADMIN',
+            tenantId: 'tenant-1',
+            isApproved: true,
+            isActive: true,
+            deletedAt: null,
+          },
+        },
       }),
       findActiveRestaurantSubscription: jest
         .fn()
@@ -1527,7 +1605,7 @@ describe('PackagePlansService', () => {
     );
 
     expect(mailerService.sendEmail).toHaveBeenCalledWith(
-      'billing@pizza.test',
+      'owner@pizza.test',
       'DeliveryWay invoice SUB-INV-12345678-20260701',
       expect.stringContaining('Please find attached DeliveryWay invoice'),
       expect.objectContaining({
@@ -1539,12 +1617,12 @@ describe('PackagePlansService', () => {
         ],
       }),
     );
-    expect(result.data.sentTo).toBe('billing@pizza.test');
+    expect(result.data.sentTo).toBe('owner@pizza.test');
     expect(invoiceRecordsService.persist).toHaveBeenCalledWith(
       expect.objectContaining({
         invoiceNumber: 'SUB-INV-12345678-20260701',
         eventType: 'EMAILED',
-        recipientEmail: 'billing@pizza.test',
+        recipientEmail: 'owner@pizza.test',
         status: 'SENT',
       }),
     );
@@ -1554,10 +1632,16 @@ describe('PackagePlansService', () => {
     );
   });
 
-  it('requires a restaurant billing email before sending invoice', async () => {
+  it('requires an approved primary Business Owner info email before sending invoice', async () => {
     const repository = {
       findSubscriptionById: jest.fn().mockResolvedValue(
         makeSubscription({
+          tenant: {
+            id: 'tenant-1',
+            name: 'Tenant One',
+            slug: 'tenant-one',
+            owner: null,
+          },
           restaurant: {
             id: 'restaurant-1',
             name: 'Pizza House',
@@ -1593,8 +1677,21 @@ describe('PackagePlansService', () => {
         name: 'Pizza House',
         slug: 'pizza-house',
         supportContact: { email: 'support@pizza.test' },
-        settings: { billing: { email: 'billing@pizza.test' } },
-        tenant: { id: 'tenant-1', name: 'Tenant One', slug: 'tenant-one' },
+        settings: { billing: { email: 'owner@pizza.test' } },
+        tenant: {
+          id: 'tenant-1',
+          name: 'Tenant One',
+          slug: 'tenant-one',
+          owner: {
+            id: 'owner-1',
+            email: 'owner@pizza.test',
+            role: 'BUSINESS_ADMIN',
+            tenantId: 'tenant-1',
+            isApproved: true,
+            isActive: true,
+            deletedAt: null,
+          },
+        },
       }),
       findActiveRestaurantSubscription: jest.fn().mockResolvedValue(
         makeSubscription({
@@ -1623,7 +1720,7 @@ describe('PackagePlansService', () => {
     expect(result.data).toMatchObject({
       restaurant: {
         id: 'restaurant-1',
-        billingEmail: 'billing@pizza.test',
+        billingEmail: 'owner@pizza.test',
       },
       subscription: {
         billingInterval: BillingInterval.MONTHLY,
@@ -1662,8 +1759,21 @@ describe('PackagePlansService', () => {
         name: 'Pizza House',
         slug: 'pizza-house',
         supportContact: { email: 'support@pizza.test' },
-        settings: { billing: { email: 'billing@pizza.test' } },
-        tenant: { id: 'tenant-1', name: 'Tenant One', slug: 'tenant-one' },
+        settings: { billing: { email: 'owner@pizza.test' } },
+        tenant: {
+          id: 'tenant-1',
+          name: 'Tenant One',
+          slug: 'tenant-one',
+          owner: {
+            id: 'owner-1',
+            email: 'owner@pizza.test',
+            role: 'BUSINESS_ADMIN',
+            tenantId: 'tenant-1',
+            isApproved: true,
+            isActive: true,
+            deletedAt: null,
+          },
+        },
       }),
       findActiveRestaurantSubscription: jest
         .fn()
@@ -1722,8 +1832,21 @@ describe('PackagePlansService', () => {
         name: 'Pizza House',
         slug: 'pizza-house',
         supportContact: { email: 'support@pizza.test' },
-        settings: { billing: { email: 'billing@pizza.test' } },
-        tenant: { id: 'tenant-1', name: 'Tenant One', slug: 'tenant-one' },
+        settings: { billing: { email: 'owner@pizza.test' } },
+        tenant: {
+          id: 'tenant-1',
+          name: 'Tenant One',
+          slug: 'tenant-one',
+          owner: {
+            id: 'owner-1',
+            email: 'owner@pizza.test',
+            role: 'BUSINESS_ADMIN',
+            tenantId: 'tenant-1',
+            isApproved: true,
+            isActive: true,
+            deletedAt: null,
+          },
+        },
       }),
       findActiveRestaurantSubscription: jest.fn().mockResolvedValue(
         makeSubscription({
@@ -1814,8 +1937,21 @@ describe('PackagePlansService', () => {
         name: 'Pizza House',
         slug: 'pizza-house',
         supportContact: { email: 'support@pizza.test' },
-        settings: { billing: { email: 'billing@pizza.test' } },
-        tenant: { id: 'tenant-1', name: 'Tenant One', slug: 'tenant-one' },
+        settings: { billing: { email: 'owner@pizza.test' } },
+        tenant: {
+          id: 'tenant-1',
+          name: 'Tenant One',
+          slug: 'tenant-one',
+          owner: {
+            id: 'owner-1',
+            email: 'owner@pizza.test',
+            role: 'BUSINESS_ADMIN',
+            tenantId: 'tenant-1',
+            isApproved: true,
+            isActive: true,
+            deletedAt: null,
+          },
+        },
       }),
       findActiveRestaurantSubscription: jest.fn().mockResolvedValue(
         makeSubscription({
@@ -1877,8 +2013,21 @@ describe('PackagePlansService', () => {
         name: 'Pizza House',
         slug: 'pizza-house',
         supportContact: { email: 'support@pizza.test' },
-        settings: { billing: { email: 'billing@pizza.test' } },
-        tenant: { id: 'tenant-1', name: 'Tenant One', slug: 'tenant-one' },
+        settings: { billing: { email: 'owner@pizza.test' } },
+        tenant: {
+          id: 'tenant-1',
+          name: 'Tenant One',
+          slug: 'tenant-one',
+          owner: {
+            id: 'owner-1',
+            email: 'owner@pizza.test',
+            role: 'BUSINESS_ADMIN',
+            tenantId: 'tenant-1',
+            isApproved: true,
+            isActive: true,
+            deletedAt: null,
+          },
+        },
       }),
       findActiveRestaurantSubscription: jest.fn().mockResolvedValue(
         makeSubscription({
@@ -1974,8 +2123,21 @@ describe('PackagePlansService', () => {
         name: 'Pizza House',
         slug: 'pizza-house',
         supportContact: { email: 'support@pizza.test' },
-        settings: { billing: { email: 'billing@pizza.test' } },
-        tenant: { id: 'tenant-1', name: 'Tenant One', slug: 'tenant-one' },
+        settings: { billing: { email: 'owner@pizza.test' } },
+        tenant: {
+          id: 'tenant-1',
+          name: 'Tenant One',
+          slug: 'tenant-one',
+          owner: {
+            id: 'owner-1',
+            email: 'owner@pizza.test',
+            role: 'BUSINESS_ADMIN',
+            tenantId: 'tenant-1',
+            isApproved: true,
+            isActive: true,
+            deletedAt: null,
+          },
+        },
       }),
       findActiveRestaurantSubscription: jest.fn().mockResolvedValue(
         makeSubscription({
@@ -2032,8 +2194,21 @@ describe('PackagePlansService', () => {
         name: 'Pizza House',
         slug: 'pizza-house',
         supportContact: { email: 'support@pizza.test' },
-        settings: { billing: { email: 'billing@pizza.test' } },
-        tenant: { id: 'tenant-1', name: 'Tenant One', slug: 'tenant-one' },
+        settings: { billing: { email: 'owner@pizza.test' } },
+        tenant: {
+          id: 'tenant-1',
+          name: 'Tenant One',
+          slug: 'tenant-one',
+          owner: {
+            id: 'owner-1',
+            email: 'owner@pizza.test',
+            role: 'BUSINESS_ADMIN',
+            tenantId: 'tenant-1',
+            isApproved: true,
+            isActive: true,
+            deletedAt: null,
+          },
+        },
       }),
       findActiveRestaurantSubscription: jest
         .fn()
@@ -2126,8 +2301,21 @@ describe('PackagePlansService', () => {
         name: 'Pizza House',
         slug: 'pizza-house',
         supportContact: { email: 'support@pizza.test' },
-        settings: { billing: { email: 'billing@pizza.test' } },
-        tenant: { id: 'tenant-1', name: 'Tenant One', slug: 'tenant-one' },
+        settings: { billing: { email: 'owner@pizza.test' } },
+        tenant: {
+          id: 'tenant-1',
+          name: 'Tenant One',
+          slug: 'tenant-one',
+          owner: {
+            id: 'owner-1',
+            email: 'owner@pizza.test',
+            role: 'BUSINESS_ADMIN',
+            tenantId: 'tenant-1',
+            isApproved: true,
+            isActive: true,
+            deletedAt: null,
+          },
+        },
       }),
       findActiveRestaurantSubscription: jest
         .fn()
@@ -2180,8 +2368,21 @@ describe('PackagePlansService', () => {
         name: 'Pizza House',
         slug: 'pizza-house',
         supportContact: { email: 'support@pizza.test' },
-        settings: { billing: { email: 'billing@pizza.test' } },
-        tenant: { id: 'tenant-1', name: 'Tenant One', slug: 'tenant-one' },
+        settings: { billing: { email: 'owner@pizza.test' } },
+        tenant: {
+          id: 'tenant-1',
+          name: 'Tenant One',
+          slug: 'tenant-one',
+          owner: {
+            id: 'owner-1',
+            email: 'owner@pizza.test',
+            role: 'BUSINESS_ADMIN',
+            tenantId: 'tenant-1',
+            isApproved: true,
+            isActive: true,
+            deletedAt: null,
+          },
+        },
       }),
       findActiveRestaurantSubscription: jest
         .fn()
@@ -2481,7 +2682,7 @@ describe('PackagePlansService', () => {
 
     expect(result).toEqual({ sent: 1, skipped: 0 });
     expect(mailerService.sendEmail).toHaveBeenCalledWith(
-      'billing@pizza.test',
+      'owner@pizza.test',
       'DeliveryWay invoice SUB-INV-12345678-20260701',
       expect.any(String),
       expect.any(Object),
@@ -2665,7 +2866,7 @@ describe('PackagePlansService', () => {
 
     expect(result).toEqual({ sent: 1, skipped: 0 });
     expect(mailerService.sendEmail).toHaveBeenCalledWith(
-      'billing@pizza.test',
+      'owner@pizza.test',
       expect.any(String),
       expect.stringContaining('Invoice Amount Due: 3750.00 PKR'),
       expect.any(Object),
@@ -2863,8 +3064,21 @@ describe('PackagePlansService', () => {
         name: 'Pizza House',
         slug: 'pizza-house',
         supportContact: { email: 'support@pizza.test' },
-        settings: { billing: { email: 'billing@pizza.test' } },
-        tenant: { id: 'tenant-1', name: 'Tenant One', slug: 'tenant-one' },
+        settings: { billing: { email: 'owner@pizza.test' } },
+        tenant: {
+          id: 'tenant-1',
+          name: 'Tenant One',
+          slug: 'tenant-one',
+          owner: {
+            id: 'owner-1',
+            email: 'owner@pizza.test',
+            role: 'BUSINESS_ADMIN',
+            tenantId: 'tenant-1',
+            isApproved: true,
+            isActive: true,
+            deletedAt: null,
+          },
+        },
       }),
       findActiveRestaurantSubscription: jest
         .fn()
@@ -2904,7 +3118,7 @@ describe('PackagePlansService', () => {
       'payout:regular:restaurant-1:2026-06-28T22:00:00.000Z:2026-07-05T22:00:00.000Z',
     );
     expect(mailerService.sendEmail).toHaveBeenCalledWith(
-      'billing@pizza.test',
+      'owner@pizza.test',
       expect.stringContaining('payout invoice'),
       expect.any(String),
       expect.any(Object),
@@ -2947,9 +3161,22 @@ describe('PackagePlansService', () => {
         supportContact: { email: 'support@pizza.test' },
         settings: {
           timezone: 'Europe/Berlin',
-          billing: { email: 'billing@pizza.test' },
+          billing: { email: 'owner@pizza.test' },
         },
-        tenant: { id: 'tenant-1', name: 'Tenant One', slug: 'tenant-one' },
+        tenant: {
+          id: 'tenant-1',
+          name: 'Tenant One',
+          slug: 'tenant-one',
+          owner: {
+            id: 'owner-1',
+            email: 'owner@pizza.test',
+            role: 'BUSINESS_ADMIN',
+            tenantId: 'tenant-1',
+            isApproved: true,
+            isActive: true,
+            deletedAt: null,
+          },
+        },
       }),
       findActiveRestaurantSubscription: jest
         .fn()
@@ -3057,8 +3284,21 @@ describe('PackagePlansService', () => {
         name: 'Pizza House',
         slug: 'pizza-house',
         supportContact: { email: 'support@pizza.test' },
-        settings: { billing: { email: 'billing@pizza.test' } },
-        tenant: { id: 'tenant-1', name: 'Tenant One', slug: 'tenant-one' },
+        settings: { billing: { email: 'owner@pizza.test' } },
+        tenant: {
+          id: 'tenant-1',
+          name: 'Tenant One',
+          slug: 'tenant-one',
+          owner: {
+            id: 'owner-1',
+            email: 'owner@pizza.test',
+            role: 'BUSINESS_ADMIN',
+            tenantId: 'tenant-1',
+            isApproved: true,
+            isActive: true,
+            deletedAt: null,
+          },
+        },
       }),
       findActiveRestaurantSubscription: jest
         .fn()
@@ -3106,8 +3346,21 @@ describe('PackagePlansService', () => {
         name: 'Pizza House',
         slug: 'pizza-house',
         supportContact: { email: 'support@pizza.test' },
-        settings: { billing: { email: 'billing@pizza.test' } },
-        tenant: { id: 'tenant-1', name: 'Tenant One', slug: 'tenant-one' },
+        settings: { billing: { email: 'owner@pizza.test' } },
+        tenant: {
+          id: 'tenant-1',
+          name: 'Tenant One',
+          slug: 'tenant-one',
+          owner: {
+            id: 'owner-1',
+            email: 'owner@pizza.test',
+            role: 'BUSINESS_ADMIN',
+            tenantId: 'tenant-1',
+            isApproved: true,
+            isActive: true,
+            deletedAt: null,
+          },
+        },
       }),
       findActiveRestaurantSubscription: jest
         .fn()
@@ -3171,7 +3424,20 @@ describe('PackagePlansService', () => {
         address: null,
         taxNumber: null,
       },
-      tenant: { id: 'tenant-1', name: 'Tenant One', slug: 'tenant-one' },
+      tenant: {
+        id: 'tenant-1',
+        name: 'Tenant One',
+        slug: 'tenant-one',
+        owner: {
+          id: 'owner-1',
+          email: 'owner@pizza.test',
+          role: 'BUSINESS_ADMIN',
+          tenantId: 'tenant-1',
+          isApproved: true,
+          isActive: true,
+          deletedAt: null,
+        },
+      },
       subscription: null,
       issuedAt: '2026-07-01T10:00:00.000Z',
       period: {
@@ -3259,6 +3525,20 @@ describe('PackagePlansService', () => {
   it('requires explicit operator reconciliation before resending with the stable provider key', async () => {
     const providerMessageKey = 'payout-invoice-invoice-1@deliveryways.app';
     const repository = {
+      findRestaurantPayoutScope: jest.fn().mockResolvedValue({
+        id: 'restaurant-1',
+        tenant: {
+          id: 'tenant-1',
+          owner: {
+            email: 'owner@example.test',
+            role: 'BUSINESS_ADMIN',
+            tenantId: 'tenant-1',
+            isApproved: true,
+            isActive: true,
+            deletedAt: null,
+          },
+        },
+      }),
       reconcilePayoutInvoiceEmail: jest.fn().mockResolvedValue({
         id: 'outbox-1',
         generatedInvoiceId: 'invoice-1',
@@ -3280,7 +3560,10 @@ describe('PackagePlansService', () => {
     };
     jest
       .spyOn(internals, 'hydrateStoredPayoutInvoiceSnapshot')
-      .mockReturnValue({ invoiceNumber: 'PAYOUT-1' });
+      .mockReturnValue({
+        invoiceNumber: 'PAYOUT-1',
+        restaurant: { id: 'restaurant-1' },
+      });
     const deliver = jest
       .spyOn(internals, 'deliverWeeklyPayoutInvoice')
       .mockResolvedValue(true);
@@ -3307,8 +3590,11 @@ describe('PackagePlansService', () => {
     );
     expect(deliver).toHaveBeenCalledWith(
       superAdmin,
-      { invoiceNumber: 'PAYOUT-1' },
-      'billing@example.test',
+      {
+        invoiceNumber: 'PAYOUT-1',
+        restaurant: { id: 'restaurant-1' },
+      },
+      'owner@example.test',
       'invoice-1',
     );
   });

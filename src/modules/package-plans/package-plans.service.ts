@@ -67,6 +67,7 @@ import {
   previousRestaurantPayoutAt,
   restaurantLocalMonthPeriod,
 } from './payout-accounting';
+import { formatInvoiceAddress } from './invoice-address';
 
 type TenantSubscriptionDetails = NonNullable<
   Awaited<ReturnType<PackagePlansRepository['findSubscriptionById']>>
@@ -649,12 +650,34 @@ export class PackagePlansService {
     this.ensureSuperAdmin(user);
     const invoice = await this.buildSubscriptionInvoice(id);
     this.assertSubscriptionInvoicePeriodClosed(invoice);
-    const recipientEmail = dto.email ?? invoice.restaurant?.billingEmail;
+    const recipientEmail = invoice.restaurant?.billingEmail;
 
     if (!recipientEmail) {
       throw new BadRequestException(
-        'Restaurant billing email is required to send invoice',
+        'Approved primary Business Owner info email is required to send invoice',
       );
+    }
+    this.assertCanonicalRecipientOverride(dto.email, recipientEmail);
+
+    const sourceKey = this.buildSubscriptionInvoiceSourceKey(invoice);
+    if (
+      await this.invoiceRecordsService?.hasEmailed?.(
+        GeneratedInvoiceKind.SUBSCRIPTION,
+        sourceKey,
+      )
+    ) {
+      return {
+        data: {
+          invoiceNumber: invoice.invoiceNumber,
+          subscriptionId: invoice.subscriptionId,
+          restaurantId: invoice.restaurant?.id ?? null,
+          sentTo: recipientEmail,
+          fileName: `${invoice.invoiceNumber}.pdf`,
+          mimeType: 'application/pdf',
+          emailDeliveryState: 'ALREADY_SENT',
+        },
+        message: 'Subscription invoice was already sent',
+      };
     }
 
     if (!this.mailerService) {
@@ -678,6 +701,12 @@ export class PackagePlansService {
       },
       message: 'Subscription invoice generated and sent successfully',
     };
+  }
+
+  async resolveRestaurantInvoiceRecipient(restaurantId: string) {
+    const restaurant =
+      await this.packagePlansRepository.findRestaurantPayoutScope(restaurantId);
+    return restaurant ? this.resolveRestaurantPayoutEmail(restaurant) : null;
   }
 
   async getWeeklyPayoutInvoice(
@@ -1570,7 +1599,7 @@ export class PackagePlansService {
       fromDate: periodFrom.toISOString(),
       toDate: boundaryTo.toISOString(),
     });
-    const recipientEmail = dto.email ?? invoice.restaurant.billingEmail;
+    const recipientEmail = invoice.restaurant.billingEmail;
 
     if (!recipientEmail) {
       if (supportsScheduleLock) {
@@ -1580,9 +1609,10 @@ export class PackagePlansService {
         );
       }
       throw new BadRequestException(
-        'Restaurant billing email is required to send payout invoice',
+        'Approved primary Business Owner info email is required to send payout invoice',
       );
     }
+    this.assertCanonicalRecipientOverride(dto.email, recipientEmail);
 
     const fileName = `${invoice.invoiceNumber}.pdf`;
     let finalized: Awaited<
@@ -2009,10 +2039,22 @@ export class PackagePlansService {
       const invoice = this.hydrateStoredPayoutInvoiceSnapshot(
         reconciled.generatedInvoice.snapshot,
       );
+      const restaurant =
+        await this.packagePlansRepository.findRestaurantPayoutScope(
+          invoice.restaurant.id,
+        );
+      const recipientEmail = restaurant
+        ? this.resolveRestaurantPayoutEmail(restaurant)
+        : null;
+      if (!recipientEmail) {
+        throw new BadRequestException(
+          'Approved primary Business Owner info email is required to resend payout invoice',
+        );
+      }
       const sent = await this.deliverWeeklyPayoutInvoice(
         user,
         invoice,
-        reconciled.recipientEmail,
+        recipientEmail,
         generatedInvoiceId,
       );
       if (!sent) {
@@ -3228,15 +3270,7 @@ export class PackagePlansService {
   }
 
   private resolveRestaurantPayoutEmail(restaurant: RestaurantPayoutScope) {
-    const settings = this.asJsonObject(restaurant.settings);
-    const supportContact = this.asJsonObject(restaurant.supportContact);
-
-    return (
-      this.readNestedString(settings, ['invoice', 'email']) ??
-      this.readNestedString(settings, ['billing', 'email']) ??
-      this.readNestedString(settings, ['email']) ??
-      this.readNestedString(supportContact, ['email'])
-    );
+    return this.resolveApprovedBusinessOwnerEmail(restaurant.tenant);
   }
 
   private async resolveDefaultCurrency() {
@@ -3870,23 +3904,7 @@ export class PackagePlansService {
   private resolveRestaurantBillingEmail(
     subscription: TenantSubscriptionDetails,
   ) {
-    if (!subscription.restaurant) {
-      return subscription.tenant.owner?.email?.trim() || null;
-    }
-
-    const settings = this.asJsonObject(subscription.restaurant.settings);
-    const supportContact = this.asJsonObject(
-      subscription.restaurant.supportContact,
-    );
-
-    return (
-      this.readNestedString(settings, ['invoice', 'email']) ??
-      this.readNestedString(settings, ['billing', 'email']) ??
-      this.readNestedString(settings, ['email']) ??
-      this.readNestedString(supportContact, ['email']) ??
-      subscription.tenant.owner?.email?.trim() ??
-      null
-    );
+    return this.resolveApprovedBusinessOwnerEmail(subscription.tenant);
   }
 
   private resolveRestaurantBillingAddress(
@@ -3928,18 +3946,7 @@ export class PackagePlansService {
         ['address'],
       ]),
     );
-    const parts = [
-      address.street,
-      address.area,
-      address.postalCode,
-      address.city,
-      address.state,
-      address.country,
-    ]
-      .map((value) => this.readStringValue(value))
-      .filter((value): value is string => Boolean(value));
-
-    return parts.length ? parts.join(', ') : null;
+    return formatInvoiceAddress(address);
   }
 
   private resolveRestaurantTaxNumberFromSettings(
@@ -5205,29 +5212,46 @@ export class PackagePlansService {
         ['address'],
       ]),
     );
-    const street = [
-      address.street,
-      address.shopNumber ?? address.houseNumber ?? address.house_number,
-    ]
-      .map((value) => this.readStringValue(value))
-      .filter(Boolean)
-      .join(' ');
-    const city = [
-      address.postalCode ??
-        address.postCode ??
-        address.postal_code ??
-        address.post_code ??
-        address.postcode ??
-        address.zipCode ??
-        address.zip_code ??
-        address.zipcode ??
-        address.zip,
-      address.city,
-    ]
-      .map((value) => this.readStringValue(value))
-      .filter(Boolean)
-      .join(' ');
-    return [street, city].filter(Boolean).join(', ') || null;
+    return formatInvoiceAddress(address);
+  }
+
+  private resolveApprovedBusinessOwnerEmail(tenant: {
+    id: string;
+    owner?: {
+      email?: string | null;
+      role?: string;
+      tenantId?: string | null;
+      isApproved?: boolean;
+      isActive?: boolean;
+      deletedAt?: Date | null;
+    } | null;
+  }) {
+    const owner = tenant.owner;
+    if (
+      !owner ||
+      owner.role !== UserRoleEnum.BUSINESS_ADMIN ||
+      owner.tenantId !== tenant.id ||
+      owner.isApproved !== true ||
+      owner.isActive !== true ||
+      owner.deletedAt
+    ) {
+      return null;
+    }
+    return owner.email?.trim().toLowerCase() || null;
+  }
+
+  private assertCanonicalRecipientOverride(
+    requestedEmail: string | undefined,
+    canonicalEmail: string,
+  ) {
+    if (
+      requestedEmail &&
+      requestedEmail.trim().toLowerCase() !== canonicalEmail.toLowerCase()
+    ) {
+      throw new BadRequestException(
+        'Invoice delivery recipient must match the approved primary Business Owner info email',
+      );
+    }
   }
 
   private formatPayoutPeriodEnd(

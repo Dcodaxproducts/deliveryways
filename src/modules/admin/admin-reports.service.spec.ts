@@ -691,6 +691,9 @@ describe('AdminReportsService', () => {
         .mockResolvedValue({ ...invoice, status: 'SENT', sentCount: 1 }),
     };
     const packagePlans = {
+      resolveRestaurantInvoiceRecipient: jest
+        .fn()
+        .mockResolvedValue('owner@pizza.de'),
       generateStoredInvoicePdf: jest.fn().mockReturnValue(Buffer.from('pdf')),
     };
     const service = new AdminReportsService(
@@ -711,14 +714,14 @@ describe('AdminReportsService', () => {
       invoice.snapshot,
     );
     expect(mailer.sendEmail).toHaveBeenCalledWith(
-      'billing@pizza.de',
+      'owner@pizza.de',
       expect.stringContaining(invoice.invoiceNumber),
       expect.any(String),
       expect.objectContaining({ attachments: [expect.any(Object)] }),
     );
     expect(invoiceRecords.recordEmail).toHaveBeenCalledWith(
       invoice.id,
-      'billing@pizza.de',
+      'owner@pizza.de',
       'super-1',
     );
     expect(result.data.status).toBe('SENT');

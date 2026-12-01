@@ -596,16 +596,19 @@ export class AdminReportsService {
       );
     }
 
-    const snapshot = this.asObject(invoice.snapshot);
-    const restaurant = this.asObject(snapshot.restaurant);
+    if (!invoice.restaurantId) {
+      throw new BadRequestException(
+        'Restaurant context is required to resend invoice',
+      );
+    }
     const recipientEmail =
-      typeof restaurant.billingEmail === 'string'
-        ? restaurant.billingEmail.trim()
-        : invoice.lastSentTo?.trim();
+      await this.packagePlansService.resolveRestaurantInvoiceRecipient(
+        invoice.restaurantId,
+      );
 
     if (!recipientEmail) {
       throw new BadRequestException(
-        'Restaurant billing email is required to resend invoice',
+        'Approved primary Business Owner info email is required to resend invoice',
       );
     }
 
