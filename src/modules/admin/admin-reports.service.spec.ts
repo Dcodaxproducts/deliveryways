@@ -484,7 +484,7 @@ describe('AdminReportsService', () => {
     );
   });
 
-  it('lists persisted generated invoice history for business admin scope', async () => {
+  it('lists safe generated invoice audit metadata for business admin scope', async () => {
     const repository = {
       listGeneratedInvoices: jest.fn().mockResolvedValue([
         {
@@ -502,12 +502,36 @@ describe('AdminReportsService', () => {
           periodTo: new Date('2026-07-01T00:00:00.000Z'),
           currency: 'PKR',
           totalAmount: 1250,
+          snapshot: {
+            locale: 'de',
+            generation: {
+              source: 'MANUAL',
+              reason: 'Corrected payout period',
+              idempotencyKey: 'must-not-leak',
+            },
+          },
+          generatedById: 'actor-1',
+          events: [
+            {
+              id: 'event-1',
+              eventType: 'GENERATED',
+              actorId: 'actor-1',
+              createdAt: new Date('2026-07-01T00:30:00.000Z'),
+            },
+          ],
           sentCount: 1,
           downloadedCount: 0,
           lastSentAt: new Date('2026-07-01T01:00:00.000Z'),
           lastSentTo: 'billing@restaurant.test',
           createdAt: new Date('2026-07-01T00:30:00.000Z'),
           updatedAt: new Date('2026-07-01T01:00:00.000Z'),
+        },
+      ]),
+      listGeneratedInvoiceActors: jest.fn().mockResolvedValue([
+        {
+          id: 'actor-1',
+          email: 'auditor@example.test',
+          profile: { firstName: 'Ada', lastName: 'Lovelace' },
         },
       ]),
       listGeneratedInvoiceRestaurants: jest.fn().mockResolvedValue([
@@ -538,6 +562,9 @@ describe('AdminReportsService', () => {
         kind: 'SUBSCRIPTION',
       }),
     );
+    expect(repository.listGeneratedInvoiceActors).toHaveBeenCalledWith([
+      'actor-1',
+    ]);
     expect(result.data[0]).toEqual(
       expect.objectContaining({
         invoiceNumber: 'SUB-INV-12345678-20260701',
@@ -546,8 +573,32 @@ describe('AdminReportsService', () => {
         documentType: 'INVOICE',
         restaurant: { id: 'restaurant-1', name: 'Pizza House' },
         tenant: { id: 'tenant-1', name: 'Tenant One' },
+        generationSource: 'MANUAL',
+        generatedBy: {
+          id: 'actor-1',
+          displayName: 'Ada Lovelace',
+          email: 'auditor@example.test',
+        },
+        generationReason: 'Corrected payout period',
+        locale: 'de',
+        generatedAt: new Date('2026-07-01T00:30:00.000Z'),
+        auditEvents: [
+          {
+            id: 'event-1',
+            type: 'GENERATED',
+            occurredAt: new Date('2026-07-01T00:30:00.000Z'),
+            actor: {
+              id: 'actor-1',
+              displayName: 'Ada Lovelace',
+              email: 'auditor@example.test',
+            },
+          },
+        ],
       }),
     );
+    expect(result.data[0]).not.toHaveProperty('snapshot');
+    expect(result.data[0]).not.toHaveProperty('sourceKey');
+    expect(JSON.stringify(result.data[0])).not.toContain('must-not-leak');
   });
 
   it('lets a super admin cancel an issued generated invoice', async () => {

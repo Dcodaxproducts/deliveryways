@@ -25,6 +25,7 @@ import {
   CouponDiscountType,
   CouponStatus,
   DeliverymanStatus,
+  GeneratedInvoiceEventType,
   GeneratedInvoiceKind,
   GeneratedInvoiceStatus,
   OrderStatus,
@@ -567,6 +568,31 @@ export class AdminFinancialReportQueryDto extends AdminReportsScopedQueryDto {
   @IsOptional()
   @IsDateString()
   toDate?: string;
+}
+
+export class AdminGeneratedInvoiceAuditActorDto {
+  @ApiPropertyOptional({ nullable: true })
+  id!: string | null;
+
+  @ApiPropertyOptional({ nullable: true })
+  displayName!: string | null;
+
+  @ApiPropertyOptional({ nullable: true, format: 'email' })
+  email!: string | null;
+}
+
+export class AdminGeneratedInvoiceAuditEventDto {
+  @ApiProperty()
+  id!: string;
+
+  @ApiProperty({ enum: GeneratedInvoiceEventType })
+  type!: GeneratedInvoiceEventType;
+
+  @ApiProperty({ type: String, format: 'date-time' })
+  occurredAt!: Date;
+
+  @ApiProperty({ type: AdminGeneratedInvoiceAuditActorDto })
+  actor!: AdminGeneratedInvoiceAuditActorDto;
 }
 
 export class AdminGeneratedInvoicesQueryDto extends AdminReportsScopedQueryDto {

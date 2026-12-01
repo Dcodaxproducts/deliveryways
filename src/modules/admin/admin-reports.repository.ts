@@ -489,12 +489,35 @@ export class AdminReportsRepository {
         periodTo: true,
         currency: true,
         totalAmount: true,
+        snapshot: true,
+        generatedById: true,
         sentCount: true,
         downloadedCount: true,
         lastSentAt: true,
         lastSentTo: true,
         createdAt: true,
         updatedAt: true,
+        events: {
+          orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+          take: 5,
+          select: {
+            id: true,
+            eventType: true,
+            actorId: true,
+            createdAt: true,
+          },
+        },
+      },
+    });
+  }
+
+  listGeneratedInvoiceActors(actorIds: string[]) {
+    return this.prisma.user.findMany({
+      where: { id: { in: actorIds } },
+      select: {
+        id: true,
+        email: true,
+        profile: { select: { firstName: true, lastName: true } },
       },
     });
   }

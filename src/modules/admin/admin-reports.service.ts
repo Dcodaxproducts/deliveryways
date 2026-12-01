@@ -32,6 +32,8 @@ import {
   AdminExportMenuCsvQueryDto,
   AdminExportOrdersCsvQueryDto,
   AdminFinancialReportQueryDto,
+  AdminGeneratedInvoiceAuditActorDto,
+  AdminGeneratedInvoiceAuditEventDto,
   AdminGeneratedInvoicePdfQueryDto,
   AdminGeneratedInvoicesQueryDto,
   AdminInvoicesQueryDto,
@@ -43,6 +45,15 @@ import {
 type InvoiceOrder = NonNullable<
   Awaited<ReturnType<AdminReportsRepository['findInvoiceOrder']>>
 >;
+type GeneratedInvoiceHistoryRecord = Awaited<
+  ReturnType<AdminReportsRepository['listGeneratedInvoices']>
+>[number];
+type GeneratedInvoiceSummaryInput = Omit<
+  GeneratedInvoiceHistoryRecord,
+  'events'
+> & {
+  events?: GeneratedInvoiceHistoryRecord['events'];
+};
 
 @Injectable()
 export class AdminReportsService {
@@ -439,7 +450,17 @@ export class AdminReportsService {
           .filter((id): id is string => Boolean(id)),
       ),
     ];
-    const [restaurants, branches] = await Promise.all([
+    const actorIds = [
+      ...new Set(
+        invoices
+          .flatMap((invoice) => [
+            invoice.generatedById,
+            ...(invoice.events ?? []).map((event) => event.actorId),
+          ])
+          .filter((id): id is string => Boolean(id)),
+      ),
+    ];
+    const [restaurants, branches, actors] = await Promise.all([
       restaurantIds.length
         ? this.adminReportsRepository.listGeneratedInvoiceRestaurants(
             scope,
@@ -451,6 +472,9 @@ export class AdminReportsService {
             scope,
             branchIds,
           )
+        : [],
+      actorIds.length
+        ? this.adminReportsRepository.listGeneratedInvoiceActors(actorIds)
         : [],
     ]);
     const restaurantNames = new Map(
@@ -486,6 +510,22 @@ export class AdminReportsService {
     const branchNames = new Map(
       branches.map((branch) => [branch.id, branch.name] as const),
     );
+    const auditActors = new Map(
+      actors.map(
+        (actor) =>
+          [
+            actor.id,
+            {
+              id: actor.id,
+              displayName:
+                [actor.profile?.firstName, actor.profile?.lastName]
+                  .filter(Boolean)
+                  .join(' ') || null,
+              email: actor.email,
+            },
+          ] as const,
+      ),
+    );
 
     return {
       data: invoices.map((invoice) =>
@@ -499,6 +539,7 @@ export class AdminReportsService {
           tenantName: invoice.tenantId
             ? tenantNames.get(invoice.tenantId)
             : undefined,
+          auditActors,
         }),
       ),
       meta: {
@@ -1291,13 +1332,12 @@ export class AdminReportsService {
   }
 
   private toGeneratedInvoiceSummary(
-    invoice: Awaited<
-      ReturnType<AdminReportsRepository['listGeneratedInvoices']>
-    >[number],
+    invoice: GeneratedInvoiceSummaryInput,
     names: {
       restaurantName?: string;
       branchName?: string;
       tenantName?: string;
+      auditActors?: Map<string, AdminGeneratedInvoiceAuditActorDto>;
     } = {},
   ) {
     const invoiceWithSnapshot = invoice as typeof invoice & {
@@ -1322,6 +1362,21 @@ export class AdminReportsService {
       (typeof snapshotTenant.name === 'string'
         ? snapshotTenant.name
         : undefined);
+    const generation = this.asObject(snapshot.generation);
+    const generationSource =
+      generation.source === 'MANUAL' ? 'MANUAL' : 'AUTOMATIC';
+    const generatedBy = invoice.generatedById
+      ? (names.auditActors?.get(invoice.generatedById) ?? {
+          id: invoice.generatedById,
+          displayName: null,
+          email: null,
+        })
+      : null;
+    const systemActor: AdminGeneratedInvoiceAuditActorDto = {
+      id: null,
+      displayName: 'System',
+      email: null,
+    };
 
     return {
       id: invoice.id,
@@ -1344,6 +1399,26 @@ export class AdminReportsService {
       lastSentTo: invoice.lastSentTo,
       createdAt: invoice.createdAt,
       updatedAt: invoice.updatedAt,
+      generationSource,
+      generatedBy: generatedBy ?? systemActor,
+      generationReason:
+        typeof generation.reason === 'string' ? generation.reason : null,
+      locale: typeof snapshot.locale === 'string' ? snapshot.locale : null,
+      generatedAt: invoice.createdAt,
+      auditEvents: (invoice.events ?? []).map(
+        (event): AdminGeneratedInvoiceAuditEventDto => ({
+          id: event.id,
+          type: event.eventType,
+          occurredAt: event.createdAt,
+          actor: event.actorId
+            ? (names.auditActors?.get(event.actorId) ?? {
+                id: event.actorId,
+                displayName: null,
+                email: null,
+              })
+            : systemActor,
+        }),
+      ),
       documentType:
         typeof snapshot.documentType === 'string'
           ? snapshot.documentType
