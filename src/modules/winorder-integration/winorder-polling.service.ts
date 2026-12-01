@@ -7,6 +7,7 @@ import { PaymentMethod, WinOrderCatalogMappingType } from '@prisma/client';
 import { randomBytes } from 'node:crypto';
 import {
   IntegrationOrder,
+  IntegrationOrderItem,
   ORDERS_INTEGRATION_PORT,
   OrdersIntegrationPort,
 } from '../orders';
@@ -111,7 +112,18 @@ export class WinOrderPollingService {
     paymentMappings: Map<string, string>,
   ) {
     const paymentType = this.resolvePaymentType(order, paymentMappings);
-    const articles = order.items.map((item) => {
+    const firstDealItemIndexes = new Map<string, number>();
+    const dealItemsById = new Map<string, IntegrationOrderItem[]>();
+    order.items.forEach((item, index) => {
+      if (!item.dealId) return;
+      if (!firstDealItemIndexes.has(item.dealId)) {
+        firstDealItemIndexes.set(item.dealId, index);
+      }
+      const dealItems = dealItemsById.get(item.dealId) ?? [];
+      dealItems.push(item);
+      dealItemsById.set(item.dealId, dealItems);
+    });
+    const articles = order.items.flatMap((item, itemIndex) => {
       const localKey = item.variationId
         ? `item:${item.menuItemId}:variation:${item.variationId}`
         : `item:${item.menuItemId}:base`;
@@ -140,30 +152,26 @@ export class WinOrderPollingService {
           ArticleName: modifierMapping?.externalArticleName || modifier.name,
           Count: modifier.quantity,
           Price: 0,
+          Comment:
+            (modifier.chargedQuantity ?? modifier.quantity) > 0 &&
+            modifier.unitPrice > 0
+              ? `Aufpreis ${(
+                  modifier.unitPrice *
+                  (modifier.chargedQuantity ?? modifier.quantity)
+                ).toFixed(2)}`
+              : item.dealId
+                ? 'Im Deal enthalten'
+                : undefined,
         };
       });
-      if (item.dealId) {
-        const dealMapping =
-          catalogMappings.get(
-            `${WinOrderCatalogMappingType.ITEM}:deal:${item.dealId}`,
-          ) ??
-          catalogMappings.get(
-            `${WinOrderCatalogMappingType.ITEM}:package:${item.dealId}`,
-          );
-        const dealName = item.dealName ?? `Deal ${item.dealId}`;
-        subArticles.unshift({
-          ArticleNo: dealMapping?.externalArticleNo ?? undefined,
-          ArticleName: dealMapping?.externalArticleName || dealName,
-          Comment: `Deal-Artikel: ${dealName}`,
-          Count: 1,
-        });
-      }
       if (item.note) {
         subArticles.push({ Comment: item.note, Count: 1 });
       }
-      return {
+      const article = {
         ArticleNo: mapping?.externalArticleNo ?? undefined,
-        ArticleName: mapping?.externalArticleName || item.menuItemName,
+        ArticleName: item.dealId
+          ? `↳ ${mapping?.externalArticleName || item.menuItemName} (Preisanteil)`
+          : mapping?.externalArticleName || item.menuItemName,
         ArticleSize: item.variationName ?? undefined,
         Count: item.quantity,
         Price: item.unitPrice,
@@ -173,6 +181,47 @@ export class WinOrderPollingService {
           ? { SubArticle: subArticles }
           : undefined,
       };
+      if (!item.dealId) {
+        return [article];
+      }
+
+      const firstDealItemIndex = firstDealItemIndexes.get(item.dealId);
+      if (firstDealItemIndex !== itemIndex) {
+        return [article];
+      }
+
+      const dealItems = dealItemsById.get(item.dealId) ?? [];
+      const completeSnapshot = dealItems.every(
+        (candidate) => candidate.dealSnapshotComplete,
+      );
+      const dealMapping =
+        catalogMappings.get(
+          `${WinOrderCatalogMappingType.ITEM}:deal:${item.dealId}`,
+        ) ??
+        catalogMappings.get(
+          `${WinOrderCatalogMappingType.ITEM}:package:${item.dealId}`,
+        );
+      const dealName =
+        dealMapping?.externalArticleName ||
+        item.dealName ||
+        `Deal ${item.dealId}`;
+      const quantity = completeSnapshot ? item.dealQuantity : null;
+      const total = completeSnapshot ? item.dealTotal : null;
+      const hierarchyHeader = {
+        ArticleNo: undefined,
+        ArticleName: `DEAL: ${dealName}${quantity ? ` × ${quantity}` : ''}`,
+        ArticleSize: undefined,
+        Count: 1,
+        Price: 0,
+        Tax: undefined,
+        Deposit: undefined,
+        Comment:
+          total !== null && total !== undefined
+            ? `Deal-Gesamtpreis: ${total.toFixed(2)}; folgende Preise sind MwSt.-Buchungsanteile`
+            : 'Legacy-Bestellung: Deal-Zuordnung vorhanden, Gesamtpreis-Snapshot fehlt',
+        SubArticleList: undefined,
+      };
+      return [hierarchyHeader, article];
     });
     if (order.serviceChargeAmount > 0) {
       const mapping = this.requireMapping(

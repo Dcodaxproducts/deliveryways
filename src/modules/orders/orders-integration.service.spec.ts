@@ -114,6 +114,8 @@ describe('OrdersIntegrationService', () => {
             name: 'Olives',
             quantity: 1,
             unitPrice: 2,
+            includedQuantity: 0,
+            chargedQuantity: 1,
           },
         ],
       }),

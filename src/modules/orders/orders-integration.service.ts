@@ -87,6 +87,19 @@ export class OrdersIntegrationService implements OrdersIntegrationPort {
         note: item.note,
         dealId: this.readDealId(item.snapshotModifiers),
         dealName: this.readDealName(item.snapshotModifiers),
+        dealQuantity: this.readDealNumber(
+          item.snapshotModifiers,
+          'dealQuantity',
+        ),
+        dealUnitPrice: this.readDealNumber(
+          item.snapshotModifiers,
+          'dealUnitPrice',
+        ),
+        dealTotal: this.readDealNumber(item.snapshotModifiers, 'dealTotal'),
+        dealSnapshotComplete:
+          this.readDealNumber(item.snapshotModifiers, 'dealQuantity') !==
+            null &&
+          this.readDealNumber(item.snapshotModifiers, 'dealTotal') !== null,
         modifiers: this.readModifiers(item.snapshotModifiers),
         sections: this.readSections(item.snapshotModifiers),
       })),
@@ -262,6 +275,16 @@ export class OrdersIntegrationService implements OrdersIntegrationPort {
       : `Deal ${dealId}`;
   }
 
+  private readDealNumber(
+    input: Prisma.JsonValue | null,
+    key: 'dealQuantity' | 'dealUnitPrice' | 'dealTotal',
+  ): number | null {
+    const value = this.asRecord(input)?.[key];
+    return typeof value === 'number' && Number.isFinite(value) && value >= 0
+      ? value
+      : null;
+  }
+
   private readModifiers(
     input: Prisma.JsonValue | null,
   ): IntegrationOrderModifier[] {
@@ -290,6 +313,14 @@ export class OrdersIntegrationService implements OrdersIntegrationPort {
           name: record.name,
           quantity: record.quantity,
           unitPrice: record.unitPrice,
+          includedQuantity:
+            typeof record.includedQuantity === 'number'
+              ? record.includedQuantity
+              : 0,
+          chargedQuantity:
+            typeof record.chargedQuantity === 'number'
+              ? record.chargedQuantity
+              : record.quantity,
         },
       ];
     });

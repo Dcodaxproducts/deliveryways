@@ -605,7 +605,21 @@ describe('NotificationsService', () => {
           lineTotal: 400,
           note: 'Ohne Zwiebeln',
           snapshotModifiers: {
-            modifiers: [{ name: 'Extra Käse', quantity: 2 }],
+            dealId: 'deal-1',
+            dealName: 'Familienmenü',
+            dealSnapshotVersion: 1,
+            dealQuantity: 2,
+            dealUnitPrice: 200,
+            dealTotal: 400,
+            modifiers: [
+              {
+                name: 'Extra Käse',
+                quantity: 2,
+                unitPrice: 0,
+                includedQuantity: 2,
+                chargedQuantity: 0,
+              },
+            ],
           },
         },
       ],
@@ -684,6 +698,11 @@ describe('NotificationsService', () => {
       ([input]) => (input as { body?: string }).body ?? '',
     );
     expect(emailBodies.join('\n')).not.toMatch(/^(Steuern|Steuer|Tax):/im);
+    expect(emailBodies.join('\n')).toContain(
+      '[ANGEBOT] 2 × Familienmenü — 400,00 PKR',
+    );
+    expect(emailBodies.join('\n')).toContain('↳ 2 × Pizza (Groß) (inklusive)');
+    expect(emailBodies.join('\n')).toContain('Extra Käse × 2 (included)');
     expect(mailerService.renderTransactionalEmail).toHaveBeenCalledWith(
       expect.objectContaining({
         template: 'orderConfirmation',

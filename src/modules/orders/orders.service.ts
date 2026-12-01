@@ -150,6 +150,9 @@ type QuoteLine = {
   menuItemName: string;
   dealId?: string;
   dealName?: string;
+  dealQuantity?: number;
+  dealUnitPrice?: Prisma.Decimal;
+  dealTotal?: Prisma.Decimal;
   variationId?: string;
   variationName?: string;
   quantity: number;
@@ -489,6 +492,9 @@ export class OrdersService {
                 line.snapshotSections,
                 line.dealId,
                 line.dealName,
+                line.dealQuantity,
+                line.dealUnitPrice,
+                line.dealTotal,
               ) as unknown as Prisma.InputJsonValue,
             })),
           },
@@ -2104,6 +2110,13 @@ export class OrdersService {
 
     const groupedQuantityByIndex = new Map<number, number>();
     const allocatedMerchandiseByIndex = new Map<number, Prisma.Decimal>();
+    const totalDealQuantity = dealGroups.reduce(
+      (sum, group) => sum + group.quantity,
+      0,
+    );
+    const dealTotal = pricing.fixedPrice
+      .mul(totalDealQuantity)
+      .toDecimalPlaces(2);
 
     for (const dealGroup of dealGroups) {
       const fixedTotal = pricing.fixedPrice.mul(dealGroup.quantity);
@@ -2164,6 +2177,9 @@ export class OrdersService {
 
       return {
         ...line,
+        dealQuantity: totalDealQuantity,
+        dealUnitPrice: pricing.fixedPrice.toDecimalPlaces(2),
+        dealTotal,
         unitPrice,
         lineTotal,
       };
@@ -3358,7 +3374,7 @@ export class OrdersService {
         depositAmount: Number(item.depositAmount),
         lineTotal: Number(item.lineTotal),
         note: item.note,
-        dealId: this.readSnapshotDealId(item.snapshotModifiers),
+        ...this.readSnapshotDealMetadata(item.snapshotModifiers),
         itemType: this.readSnapshotDealId(item.snapshotModifiers)
           ? 'DEAL'
           : 'ITEM',
@@ -3613,7 +3629,7 @@ export class OrdersService {
         depositAmount: Number(item.depositAmount),
         lineTotal: Number(item.lineTotal),
         note: item.note,
-        dealId: this.readSnapshotDealId(item.snapshotModifiers),
+        ...this.readSnapshotDealMetadata(item.snapshotModifiers),
         itemType: this.readSnapshotDealId(item.snapshotModifiers)
           ? 'DEAL'
           : 'ITEM',
@@ -3640,7 +3656,7 @@ export class OrdersService {
         quantity: item.quantity,
         lineTotal: Number(item.lineTotal),
         note: item.note,
-        dealId: this.readSnapshotDealId(item.snapshotModifiers),
+        ...this.readSnapshotDealMetadata(item.snapshotModifiers),
         itemType: this.readSnapshotDealId(item.snapshotModifiers)
           ? 'DEAL'
           : 'ITEM',
@@ -5303,6 +5319,9 @@ export class OrdersService {
     sections?: QuoteLine['snapshotSections'],
     dealId?: string,
     dealName?: string,
+    dealQuantity?: number,
+    dealUnitPrice?: Prisma.Decimal,
+    dealTotal?: Prisma.Decimal,
   ) {
     if (!sections?.length && !dealId) {
       return modifiers?.length ? modifiers : [];
@@ -5313,6 +5332,14 @@ export class OrdersService {
         ? {
             dealId,
             dealName: dealName ?? `Deal ${dealId}`,
+            ...(dealQuantity && dealUnitPrice && dealTotal
+              ? {
+                  dealSnapshotVersion: 1,
+                  dealQuantity,
+                  dealUnitPrice: Number(dealUnitPrice),
+                  dealTotal: Number(dealTotal),
+                }
+              : {}),
           }
         : {}),
       modifiers: modifiers?.length ? modifiers : [],
@@ -5343,6 +5370,33 @@ export class OrdersService {
     return this.legacyDealDisplayName(dealId);
   }
 
+  private readSnapshotDealNumber(
+    input: Prisma.JsonValue | null,
+    key: 'dealQuantity' | 'dealUnitPrice' | 'dealTotal',
+  ) {
+    if (!input || typeof input !== 'object' || Array.isArray(input)) {
+      return null;
+    }
+    const value = (input as Record<string, unknown>)[key];
+    return typeof value === 'number' && Number.isFinite(value) && value >= 0
+      ? value
+      : null;
+  }
+
+  private readSnapshotDealMetadata(input: Prisma.JsonValue | null) {
+    const dealId = this.readSnapshotDealId(input);
+    if (!dealId) {
+      return { dealId: null };
+    }
+    return {
+      dealId,
+      dealName: this.readSnapshotDealName(input),
+      dealQuantity: this.readSnapshotDealNumber(input, 'dealQuantity'),
+      dealUnitPrice: this.readSnapshotDealNumber(input, 'dealUnitPrice'),
+      dealTotal: this.readSnapshotDealNumber(input, 'dealTotal'),
+    };
+  }
+
   private legacyDealDisplayName(dealId: string) {
     return `Deal ${dealId}`;
   }
@@ -5353,7 +5407,10 @@ export class OrdersService {
           type: 'DEAL';
           dealId: string;
           dealName: string;
-          quantity: number;
+          quantity: number | null;
+          dealUnitPrice: number | null;
+          dealTotal: number | null;
+          dealSnapshotComplete: boolean;
           lineTotal: number;
           items: OrderDisplayItemResponse[];
         }
@@ -5375,7 +5432,6 @@ export class OrdersService {
         const existing = displayItems[existingIndex];
         if (existing.type === 'DEAL') {
           existing.items.push(displayItem);
-          existing.quantity += displayItem.quantity;
           existing.lineTotal = Number(
             (existing.lineTotal + displayItem.lineTotal).toFixed(2),
           );
@@ -5390,7 +5446,25 @@ export class OrdersService {
         dealName:
           this.readSnapshotDealName(item.snapshotModifiers) ??
           this.legacyDealDisplayName(dealId),
-        quantity: displayItem.quantity,
+        quantity: this.readSnapshotDealNumber(
+          item.snapshotModifiers,
+          'dealQuantity',
+        ),
+        dealUnitPrice: this.readSnapshotDealNumber(
+          item.snapshotModifiers,
+          'dealUnitPrice',
+        ),
+        dealTotal: this.readSnapshotDealNumber(
+          item.snapshotModifiers,
+          'dealTotal',
+        ),
+        dealSnapshotComplete:
+          this.readSnapshotDealNumber(
+            item.snapshotModifiers,
+            'dealQuantity',
+          ) !== null &&
+          this.readSnapshotDealNumber(item.snapshotModifiers, 'dealTotal') !==
+            null,
         lineTotal: displayItem.lineTotal,
         items: [displayItem],
       });

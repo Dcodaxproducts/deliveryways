@@ -24,6 +24,8 @@ export interface IntegrationOrderModifier {
   name: string;
   quantity: number;
   unitPrice: number;
+  includedQuantity?: number;
+  chargedQuantity?: number;
 }
 
 export interface IntegrationOrderSection {
@@ -47,6 +49,10 @@ export interface IntegrationOrderItem {
   note: string | null;
   dealId: string | null;
   dealName?: string | null;
+  dealQuantity?: number | null;
+  dealUnitPrice?: number | null;
+  dealTotal?: number | null;
+  dealSnapshotComplete?: boolean;
   modifiers: IntegrationOrderModifier[];
   sections: IntegrationOrderSection[];
 }

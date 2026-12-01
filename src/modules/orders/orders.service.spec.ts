@@ -5565,6 +5565,10 @@ describe('OrdersService - response mapping', () => {
           snapshotModifiers: {
             dealId: 'deal-1',
             dealName: 'Family Feast',
+            dealSnapshotVersion: 1,
+            dealQuantity: 1,
+            dealUnitPrice: 700,
+            dealTotal: 700,
             modifiers: [
               {
                 modifierId: 'modifier-cola',
@@ -5629,6 +5633,9 @@ describe('OrdersService - response mapping', () => {
         dealId: 'deal-1',
         dealName: 'Family Feast',
         quantity: 1,
+        dealUnitPrice: 700,
+        dealTotal: 700,
+        dealSnapshotComplete: true,
         lineTotal: 800,
         items: [expect.objectContaining({ id: 'deal-item-1' })],
       }),
@@ -7759,7 +7766,14 @@ describe('OrdersService - wallet payment', () => {
           }>,
           restaurantId: string,
           branchId: string,
-        ) => Promise<Array<{ lineTotal: Prisma.Decimal }>>;
+        ) => Promise<
+          Array<{
+            lineTotal: Prisma.Decimal;
+            dealQuantity: number;
+            dealUnitPrice: Prisma.Decimal;
+            dealTotal: Prisma.Decimal;
+          }>
+        >;
       }
     ).applyFixedDealPricingToQuoteLines(
       [
@@ -7810,6 +7824,15 @@ describe('OrdersService - wallet payment', () => {
         new Prisma.Decimal(0),
       ),
     ).toEqual(new Prisma.Decimal(40));
+    expect(priced).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          dealQuantity: 2,
+          dealUnitPrice: new Prisma.Decimal(20),
+          dealTotal: new Prisma.Decimal(40),
+        }),
+      ]),
+    );
   });
 
   it('allows quoted coupon validation without delivery coordinates on the main quote path', async () => {

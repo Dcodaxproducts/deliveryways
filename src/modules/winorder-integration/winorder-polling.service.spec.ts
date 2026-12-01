@@ -383,6 +383,7 @@ describe('WinOrderPollingService', () => {
               ArticleName: 'Extra Cheese',
               Count: 2,
               Price: 0,
+              Comment: 'Aufpreis 3.00',
             },
             {
               Comment: 'ohne Mais',
@@ -529,7 +530,11 @@ describe('WinOrderPollingService', () => {
         Price: 0,
       }),
     ]);
-    expect(subArticles.filter((subArticle) => subArticle.Comment)).toEqual([
+    expect(
+      subArticles.filter(
+        (subArticle) => subArticle.Comment && !subArticle.ArticleName,
+      ),
+    ).toEqual([
       { Comment: 'Pizza schneiden', Count: 1 },
       { Comment: 'ohne Mais', Count: 1 },
     ]);
@@ -568,77 +573,95 @@ describe('WinOrderPollingService', () => {
     );
   });
 
-  it('exports a resolved package container without changing component matching', async () => {
-    const dealOrder: IntegrationOrder = {
-      ...order,
-      serviceChargeAmount: 0,
-      items: [
-        {
-          ...order.items[0],
-          dealId: 'deal-1',
-          dealName: 'Family Feast',
-          note: 'Well done',
-        },
-      ],
-    };
-    const orders = {
-      listExportCandidates: jest.fn().mockResolvedValue([dealOrder]),
-    };
-    const connections = { findByBranch: jest.fn().mockResolvedValue({}) };
-    const mappings = {
-      list: jest.fn().mockResolvedValue({
-        catalogMappings: [
+  it.each(['v9', 'v11'])(
+    'exports a version-safe %s deal hierarchy without changing financial totals',
+    async () => {
+      const dealOrder: IntegrationOrder = {
+        ...order,
+        serviceChargeAmount: 0,
+        items: [
           {
-            mappingType: WinOrderCatalogMappingType.ITEM,
-            localKey: 'package:deal-1',
-            externalArticleNo: 'PKG-1',
-            externalArticleName: 'Familienpaket',
+            ...order.items[0],
+            dealId: 'deal-1',
+            dealName: 'Family Feast',
+            dealQuantity: 1,
+            dealUnitPrice: 10,
+            dealTotal: 10,
+            dealSnapshotComplete: true,
+            note: 'Well done',
           },
         ],
-        paymentMappings: [],
-      }),
-    };
-    const exports = {
-      lease: jest.fn().mockResolvedValue(new Set(['order-1'])),
-      markFailed: jest.fn(),
-    };
-    const service = new WinOrderPollingService(
-      orders as never,
-      connections as never,
-      mappings as never,
-      exports as never,
-    );
-
-    const result = await service.getNewOrders(machine);
-    const payload = result.OrderList.Order[0] as {
-      ArticleList: {
-        Article: Array<{
-          ArticleName: string;
-          SubArticleList?: {
-            SubArticle: Array<{
-              ArticleNo?: string;
-              ArticleName?: string;
-              Comment?: string;
-              Count: number;
-            }>;
-          };
-        }>;
       };
-    };
-    const article = payload.ArticleList.Article[0];
+      const orders = {
+        listExportCandidates: jest.fn().mockResolvedValue([dealOrder]),
+      };
+      const connections = { findByBranch: jest.fn().mockResolvedValue({}) };
+      const mappings = {
+        list: jest.fn().mockResolvedValue({
+          catalogMappings: [
+            {
+              mappingType: WinOrderCatalogMappingType.ITEM,
+              localKey: 'package:deal-1',
+              externalArticleNo: 'PKG-1',
+              externalArticleName: 'Familienpaket',
+            },
+          ],
+          paymentMappings: [],
+        }),
+      };
+      const exports = {
+        lease: jest.fn().mockResolvedValue(new Set(['order-1'])),
+        markFailed: jest.fn(),
+      };
+      const service = new WinOrderPollingService(
+        orders as never,
+        connections as never,
+        mappings as never,
+        exports as never,
+      );
 
-    expect(article.ArticleName).toBe('Pizza');
-    expect(article.SubArticleList?.SubArticle).toEqual([
-      {
-        ArticleNo: 'PKG-1',
-        ArticleName: 'Familienpaket',
-        Comment: 'Deal-Artikel: Family Feast',
-        Count: 1,
-      },
-      { Comment: 'Well done', Count: 1 },
-    ]);
-    expect(exports.markFailed).not.toHaveBeenCalled();
-  });
+      const result = await service.getNewOrders(machine);
+      const payload = result.OrderList.Order[0] as {
+        ArticleList: {
+          Article: Array<{
+            ArticleName: string;
+            SubArticleList?: {
+              SubArticle: Array<{
+                ArticleNo?: string;
+                ArticleName?: string;
+                Comment?: string;
+                Count: number;
+              }>;
+            };
+          }>;
+        };
+      };
+      const [header, component] = payload.ArticleList.Article;
+
+      expect(header).toEqual(
+        expect.objectContaining({
+          ArticleName: 'DEAL: Familienpaket × 1',
+          Price: 0,
+          Comment:
+            'Deal-Gesamtpreis: 10.00; folgende Preise sind MwSt.-Buchungsanteile',
+        }),
+      );
+      expect(component.ArticleName).toBe('↳ Pizza (Preisanteil)');
+      expect(component.SubArticleList?.SubArticle).toEqual([
+        { Comment: 'Well done', Count: 1 },
+      ]);
+      expect(
+        payload.ArticleList.Article.reduce(
+          (sum, entry) =>
+            sum +
+            Number((entry as { Price?: number }).Price ?? 0) *
+              Number((entry as { Count?: number }).Count ?? 0),
+          0,
+        ),
+      ).toBe(10);
+      expect(exports.markFailed).not.toHaveBeenCalled();
+    },
+  );
 
   it('keeps unsupported unmapped payments retryable', async () => {
     const orders = {

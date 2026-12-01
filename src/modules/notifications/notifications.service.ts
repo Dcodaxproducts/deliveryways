@@ -1327,12 +1327,74 @@ export class NotificationsService {
           .filter(Boolean)
           .join(', ')
       : label('Not provided', 'Nicht angegeben');
+    const printedDealIds = new Set<string>();
+    const dealItemsById = new Map<string, NonNullable<typeof order.items>>();
+    for (const candidate of order.items ?? []) {
+      const value = candidate.snapshotModifiers;
+      const candidateDealId =
+        value !== null && typeof value === 'object' && !Array.isArray(value)
+          ? (value as Record<string, Prisma.JsonValue>).dealId
+          : null;
+      const dealId =
+        typeof candidateDealId === 'string' ? candidateDealId : null;
+      if (!dealId) continue;
+      const dealItems = dealItemsById.get(dealId) ?? [];
+      dealItems.push(candidate);
+      dealItemsById.set(dealId, dealItems);
+    }
     const itemLines = (order.items ?? []).flatMap((item) => {
+      const snapshot =
+        item.snapshotModifiers &&
+        typeof item.snapshotModifiers === 'object' &&
+        !Array.isArray(item.snapshotModifiers)
+          ? (item.snapshotModifiers as Record<string, Prisma.JsonValue>)
+          : null;
+      const dealId =
+        typeof snapshot?.dealId === 'string' ? snapshot.dealId : null;
+      const dealQuantity =
+        typeof snapshot?.dealQuantity === 'number'
+          ? snapshot.dealQuantity
+          : null;
+      const dealTotal =
+        typeof snapshot?.dealTotal === 'number' ? snapshot.dealTotal : null;
+      if (dealId && !printedDealIds.has(dealId)) {
+        printedDealIds.add(dealId);
+        const dealItems = dealItemsById.get(dealId) ?? [];
+        const dealName =
+          typeof snapshot?.dealName === 'string'
+            ? snapshot.dealName
+            : `Deal ${dealId}`;
+        if (dealQuantity !== null && dealTotal !== null) {
+          return [
+            `[${label('DEAL', 'ANGEBOT')}] ${dealQuantity} × ${dealName} — ${money(dealTotal)}`,
+            ...dealItems.flatMap((component) => {
+              const variation = component.variationName
+                ? ` (${component.variationName})`
+                : '';
+              return [
+                `  ↳ ${component.quantity} × ${component.menuItemName}${variation} (${label('included', 'inklusive')})`,
+                ...this.readModifierLines(component.snapshotModifiers).map(
+                  (modifier) => `    + ${modifier}`,
+                ),
+                ...(component.note
+                  ? [
+                      `    ${label('Special instructions', 'Sonderwünsche')}: ${component.note}`,
+                    ]
+                  : []),
+              ];
+            }),
+          ];
+        }
+        printedDealIds.delete(dealId);
+      }
+      if (dealId && printedDealIds.has(dealId)) {
+        return [];
+      }
       const variation = item.variationName ? ` (${item.variationName})` : '';
       const modifiers = this.readModifierLines(item.snapshotModifiers);
 
       return [
-        `${item.quantity} × ${item.menuItemName}${variation} — ${money(item.lineTotal)}`,
+        `${item.quantity} × ${item.menuItemName}${variation} — ${money(item.lineTotal)}${dealId ? ` (${label('legacy deal snapshot', 'historischer Deal-Snapshot')}: ${dealId})` : ''}`,
         ...modifiers.map((modifier) => `  + ${modifier}`),
         ...(item.note
           ? [
@@ -1476,13 +1538,29 @@ export class NotificationsService {
         typeof entry.quantity === 'number' && entry.quantity > 1
           ? ` × ${entry.quantity}`
           : '';
+      const chargedQuantity =
+        typeof entry.chargedQuantity === 'number'
+          ? entry.chargedQuantity
+          : typeof entry.quantity === 'number'
+            ? entry.quantity
+            : 1;
+      const unitPrice =
+        typeof entry.unitPrice === 'number' ? entry.unitPrice : 0;
+      const surcharge = chargedQuantity * unitPrice;
+      const priceDetail =
+        surcharge > 0
+          ? ` (+${surcharge.toFixed(2)})`
+          : typeof entry.includedQuantity === 'number' &&
+              entry.includedQuantity > 0
+            ? ' (included)'
+            : '';
       const nested = Object.values(entry).flatMap((nestedValue) =>
         nestedValue && typeof nestedValue === 'object'
           ? this.readModifierLines(nestedValue as Prisma.JsonValue)
           : [],
       );
 
-      return [...(name ? [`${name}${quantity}`] : []), ...nested];
+      return [...(name ? [`${name}${quantity}${priceDetail}`] : []), ...nested];
     });
   }
 
