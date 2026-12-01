@@ -2,6 +2,7 @@ import {
   BadRequestException,
   Inject,
   Injectable,
+  Logger,
   NotFoundException,
   UnauthorizedException,
 } from '@nestjs/common';
@@ -19,6 +20,8 @@ import { WinOrderStatusRepository } from './winorder-status.repository';
 
 @Injectable()
 export class WinOrderStatusService {
+  private readonly logger = new Logger(WinOrderStatusService.name);
+
   constructor(
     @Inject(ORDERS_INTEGRATION_PORT)
     private readonly orders: OrdersIntegrationPort,
@@ -45,28 +48,32 @@ export class WinOrderStatusService {
       }
     }
 
-    const fingerprint = this.fingerprint(dto);
+    const callback = this.normalize(dto);
+    const fingerprint = this.fingerprint(callback);
     const existingEvent = await this.repository.findEvent(machine, fingerprint);
-    if (
-      existingEvent &&
-      existingEvent.result !== WinOrderStatusEventResult.FAILED
-    ) {
-      return { success: true };
-    }
-    const orderExport = await this.repository.findExport(machine, dto.ordersid);
+    const orderExport = await this.repository.findExport(
+      machine,
+      callback.ordersid,
+    );
     if (!orderExport) {
       throw new NotFoundException('Exported order not found');
     }
 
-    const normalizedStatus = dto.trackingstatus.trim().toUpperCase();
+    const normalizedStatus = callback.trackingstatus;
     try {
       if (normalizedStatus === '0' || normalizedStatus === 'OK') {
+        if (
+          existingEvent &&
+          existingEvent.result !== WinOrderStatusEventResult.FAILED
+        ) {
+          return { success: true };
+        }
         await this.repository.acknowledge(machine, orderExport.id);
         await this.record(
           machine,
           orderExport.id,
           fingerprint,
-          dto,
+          callback,
           WinOrderStatusEventResult.PROCESSED,
         );
         return { success: true };
@@ -78,13 +85,23 @@ export class WinOrderStatusService {
           tenantId: machine.tenantId,
           restaurantId: machine.restaurantId,
           branchId: machine.branchId,
-          orderId: dto.ordersid,
+          orderId: callback.ordersid,
           status: target,
-          estimatedPreparationMinutes: dto.deliver_minutes,
-          estimatedCompletionAt: dto.deliver_eta
-            ? new Date(dto.deliver_eta)
+          estimatedPreparationMinutes: callback.deliver_minutes,
+          estimatedCompletionAt: callback.deliver_eta
+            ? new Date(callback.deliver_eta)
             : undefined,
         });
+      }
+
+      if (
+        existingEvent &&
+        existingEvent.result !== WinOrderStatusEventResult.FAILED
+      ) {
+        this.logger.debug(
+          `Reconciled replayed WinOrder status ${normalizedStatus} for order ${callback.ordersid}`,
+        );
+        return { success: true };
       }
 
       const result =
@@ -93,11 +110,11 @@ export class WinOrderStatusService {
           : target
             ? WinOrderStatusEventResult.PROCESSED
             : WinOrderStatusEventResult.IGNORED;
-      await this.record(machine, orderExport.id, fingerprint, dto, result);
+      await this.record(machine, orderExport.id, fingerprint, callback, result);
       if (result === WinOrderStatusEventResult.FAILED) {
         await this.repository.recordConnectionError(
           machine,
-          dto.message ?? 'WinOrder import error',
+          callback.message ?? 'WinOrder import error',
         );
       }
       return { success: true };
@@ -109,12 +126,46 @@ export class WinOrderStatusService {
         machine,
         orderExport.id,
         fingerprint,
-        dto,
+        callback,
         WinOrderStatusEventResult.FAILED,
         message,
       );
       throw error;
     }
+  }
+
+  private normalize(dto: WinOrderTrackingStatusDto): NormalizedTrackingStatus {
+    const ordersid = this.aliasValue('order ID', dto.ordersid, dto.OrdersID);
+    const trackingstatus = this.aliasValue(
+      'tracking status',
+      dto.trackingstatus,
+      dto.TrackingStatus,
+    ).toUpperCase();
+
+    return {
+      ordersid,
+      trackingstatus,
+      message: dto.message,
+      deliver_minutes: dto.deliver_minutes,
+      deliver_eta: dto.deliver_eta,
+      reject_reason: dto.reject_reason,
+    };
+  }
+
+  private aliasValue(
+    label: string,
+    canonical: string | undefined,
+    pascalCase: string | undefined,
+  ): string {
+    const first = canonical?.trim();
+    const second = pascalCase?.trim();
+    if (!first && !second) {
+      throw new BadRequestException(`Missing WinOrder ${label}`);
+    }
+    if (first && second && first !== second) {
+      throw new BadRequestException(`Conflicting WinOrder ${label} aliases`);
+    }
+    return (first ?? second) as string;
   }
 
   private orderStatus(status: string): IntegrationOrderStatus | null {
@@ -137,7 +188,7 @@ export class WinOrderStatusService {
     return mapping[status];
   }
 
-  private fingerprint(dto: WinOrderTrackingStatusDto): string {
+  private fingerprint(dto: NormalizedTrackingStatus): string {
     return createHash('sha256')
       .update(
         [
@@ -156,7 +207,7 @@ export class WinOrderStatusService {
     machine: WinOrderMachineContext,
     exportId: string,
     fingerprint: string,
-    dto: WinOrderTrackingStatusDto,
+    dto: NormalizedTrackingStatus,
     result: WinOrderStatusEventResult,
     errorMessage?: string,
   ) {
@@ -176,3 +227,12 @@ export class WinOrderStatusService {
     });
   }
 }
+
+type NormalizedTrackingStatus = {
+  ordersid: string;
+  trackingstatus: string;
+  message?: string;
+  deliver_minutes?: number;
+  deliver_eta?: string;
+  reject_reason?: string;
+};

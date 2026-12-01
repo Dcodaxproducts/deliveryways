@@ -9,13 +9,27 @@ import {
 } from 'class-validator';
 
 export class WinOrderTrackingStatusDto {
+  @IsOptional()
   @IsString()
   @MaxLength(191)
-  ordersid!: string;
+  ordersid?: string;
 
+  // WinOrder's published SOAP contract uses PascalCase. Some installations
+  // retain these names when the REST transport is selected.
+  @IsOptional()
+  @IsString()
+  @MaxLength(191)
+  OrdersID?: string;
+
+  @IsOptional()
   @IsString()
   @MaxLength(20)
-  trackingstatus!: string;
+  trackingstatus?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(20)
+  TrackingStatus?: string;
 
   @IsOptional()
   @IsString()

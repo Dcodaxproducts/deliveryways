@@ -1,4 +1,4 @@
-import { UnauthorizedException } from '@nestjs/common';
+import { BadRequestException, UnauthorizedException } from '@nestjs/common';
 import { WinOrderStatusEventResult } from '@prisma/client';
 import { WinOrderStatusService } from './winorder-status.service';
 
@@ -86,7 +86,7 @@ describe('WinOrderStatusService', () => {
     ).rejects.toBeInstanceOf(UnauthorizedException);
   });
 
-  it('returns processed duplicate callbacks without repeating side effects', async () => {
+  it('reconciles processed duplicate callbacks without repeating audit writes', async () => {
     const { service, orders, repository } = makeService();
     repository.findEvent.mockResolvedValue({
       id: 'event-1',
@@ -98,8 +98,11 @@ describe('WinOrderStatusService', () => {
       trackingstatus: '6',
     });
 
-    expect(repository.findExport).not.toHaveBeenCalled();
-    expect(orders.applyStatus).not.toHaveBeenCalled();
+    expect(repository.findExport).toHaveBeenCalledWith(machine, 'order-1');
+    expect(orders.applyStatus).toHaveBeenCalledWith(
+      expect.objectContaining({ orderId: 'order-1', status: 'COMPLETED' }),
+    );
+    expect(repository.record).not.toHaveBeenCalled();
   });
 
   it('replays a previously failed callback and records the successful retry', async () => {
@@ -119,6 +122,57 @@ describe('WinOrderStatusService', () => {
     );
     expect(repository.record).toHaveBeenCalledWith(
       expect.objectContaining({ result: WinOrderStatusEventResult.PROCESSED }),
+    );
+  });
+  it('accepts the published PascalCase WinOrder callback field names', async () => {
+    const { service, orders, repository } = makeService();
+
+    await service.process(machine, undefined, undefined, {
+      OrdersID: 'order-1',
+      TrackingStatus: ' 1 ',
+    });
+
+    expect(orders.applyStatus).toHaveBeenCalledWith(
+      expect.objectContaining({ orderId: 'order-1', status: 'CONFIRMED' }),
+    );
+    expect(repository.record).toHaveBeenCalledWith(
+      expect.objectContaining({
+        orderId: 'order-1',
+        trackingStatus: '1',
+        result: WinOrderStatusEventResult.PROCESSED,
+      }),
+    );
+  });
+
+  it('rejects conflicting callback aliases', async () => {
+    const { service, orders, repository } = makeService();
+
+    await expect(
+      service.process(machine, undefined, undefined, {
+        ordersid: 'order-1',
+        OrdersID: 'spoofed-order',
+        trackingstatus: '1',
+        TrackingStatus: '1',
+      }),
+    ).rejects.toBeInstanceOf(BadRequestException);
+
+    expect(repository.findExport).not.toHaveBeenCalled();
+    expect(orders.applyStatus).not.toHaveBeenCalled();
+  });
+
+  it('rejects unknown tracking states without changing the order', async () => {
+    const { service, orders, repository } = makeService();
+
+    await expect(
+      service.process(machine, undefined, undefined, {
+        ordersid: 'order-1',
+        trackingstatus: 'accepted',
+      }),
+    ).rejects.toBeInstanceOf(BadRequestException);
+
+    expect(orders.applyStatus).not.toHaveBeenCalled();
+    expect(repository.record).toHaveBeenCalledWith(
+      expect.objectContaining({ result: WinOrderStatusEventResult.FAILED }),
     );
   });
 });
