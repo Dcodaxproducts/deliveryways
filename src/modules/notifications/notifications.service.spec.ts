@@ -556,6 +556,8 @@ describe('NotificationsService', () => {
       taxAmount: 20,
       deliveryFee: 30,
       serviceChargeAmount: 10,
+      transactionFeePayer: 'CUSTOMER',
+      transactionFeeAmount: 5,
       tipAmount: 5,
       discountAmount: 0,
       loyaltyDiscountAmount: 0,
@@ -679,7 +681,7 @@ describe('NotificationsService', () => {
         type: NotificationType.ORDER_PLACED,
         // eslint-disable-next-line @typescript-eslint/no-unsafe-assignment
         body: expect.stringMatching(
-          /VORBESTELLUNG[\s\S]*Geplant für:[\s\S]*Kundendaten[\s\S]*Extra Käse × 2[\s\S]*Sonderwünsche: Ohne Zwiebeln[\s\S]*Liefergebühr: 30,00 PKR[\s\S]*Servicegebühr: 10,00 PKR[\s\S]*Zahlungsart: BAR[\s\S]*Hinweis: Bitte klingeln/,
+          /VORBESTELLUNG[\s\S]*Geplant für:[\s\S]*Kundendaten[\s\S]*\[ANGEBOT\] 2 × Familienmenü — 400,00 PKR[\s\S]*Extra Käse × 2 \(inklusive\)[\s\S]*Sonderwünsche: Ohne Zwiebeln[\s\S]*Liefergebühr: 30,00 PKR[\s\S]*Servicegebühr: 10,00 PKR[\s\S]*Zahlungsgebühr: 5,00 PKR[\s\S]*Trinkgeld: 5,00 PKR[\s\S]*Enthaltene MwSt\.: 20,00 PKR[\s\S]*Gesamtbetrag: 450,00 PKR[\s\S]*Zahlungsart: BAR[\s\S]*Hinweis: Bitte klingeln/,
         ),
       }),
     );
@@ -694,6 +696,29 @@ describe('NotificationsService', () => {
       }),
     );
     expect(mailerService.sendEmail).toHaveBeenCalledTimes(2);
+    expect(mailerService.renderTransactionalEmail).toHaveBeenCalledWith(
+      expect.objectContaining({
+        template: 'orderConfirmation',
+        locale: 'de',
+        // eslint-disable-next-line @typescript-eslint/no-unsafe-assignment
+        variables: expect.objectContaining({
+          // eslint-disable-next-line @typescript-eslint/no-unsafe-assignment
+          items: expect.stringContaining(
+            '[ANGEBOT] 2 × Familienmenü — 400,00 PKR',
+          ),
+          subtotal: '400,00',
+          taxAmount: '20,00',
+          deliveryFee: '30,00',
+          serviceChargeAmount: '10,00',
+          transactionFeeAmount: '5,00',
+          tipAmount: '5,00',
+          discountAmount: '0,00',
+          loyaltyDiscountAmount: '0,00',
+          walletAppliedAmount: '0,00',
+          totalAmount: '450,00',
+        }),
+      }),
+    );
     const emailBodies = notificationsRepository.create.mock.calls.map(
       ([input]) => (input as { body?: string }).body ?? '',
     );
@@ -702,14 +727,17 @@ describe('NotificationsService', () => {
       '[ANGEBOT] 2 × Familienmenü — 400,00 PKR',
     );
     expect(emailBodies.join('\n')).toContain('↳ 2 × Pizza (Groß) (inklusive)');
-    expect(emailBodies.join('\n')).toContain('Extra Käse × 2 (included)');
+    expect(emailBodies.join('\n')).toContain('Extra Käse × 2 (inklusive)');
     expect(mailerService.renderTransactionalEmail).toHaveBeenCalledWith(
       expect.objectContaining({
         template: 'orderConfirmation',
         locale: 'de',
         // eslint-disable-next-line @typescript-eslint/no-unsafe-assignment
         variables: expect.objectContaining({
-          items: '2 × Pizza (Groß) — 400,00 PKR',
+          // eslint-disable-next-line @typescript-eslint/no-unsafe-assignment
+          items: expect.stringContaining(
+            '[ANGEBOT] 2 × Familienmenü — 400,00 PKR',
+          ),
           subtotal: '400,00',
           totalAmount: '450,00',
         }),

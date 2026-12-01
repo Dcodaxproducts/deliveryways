@@ -26,6 +26,7 @@ import {
   UnregisterPushTokenDto,
 } from './dto';
 import { NotificationsRepository } from './notifications.repository';
+import { formatOrderEmailItems } from './order-email-presentation';
 import { NotificationsRealtimeService } from './notifications-realtime.service';
 import { PushNotificationsService } from './push-notifications.service';
 
@@ -457,16 +458,30 @@ export class NotificationsService {
                   order.orderType,
                   customerLocale,
                 ),
-                items: (order.items ?? [])
-                  .map(
-                    (item) =>
-                      `${item.quantity} × ${item.menuItemName}${item.variationName ? ` (${item.variationName})` : ''} — ${formatCustomerAmount(item.lineTotal)} ${currency}`,
-                  )
-                  .join('\n'),
+                items: formatOrderEmailItems({
+                  items: order.items ?? [],
+                  locale: customerLocale,
+                  currency,
+                }).join('\n'),
                 subtotal: formatCustomerAmount(order.subtotal),
                 taxAmount: formatCustomerAmount(order.taxAmount),
                 deliveryFee: formatCustomerAmount(order.deliveryFee),
+                serviceChargeAmount: formatCustomerAmount(
+                  order.serviceChargeAmount,
+                ),
+                transactionFeeAmount: formatCustomerAmount(
+                  order.transactionFeePayer === 'CUSTOMER'
+                    ? order.transactionFeeAmount
+                    : 0,
+                ),
+                tipAmount: formatCustomerAmount(order.tipAmount),
                 discountAmount: formatCustomerAmount(order.discountAmount),
+                loyaltyDiscountAmount: formatCustomerAmount(
+                  order.loyaltyDiscountAmount,
+                ),
+                walletAppliedAmount: formatCustomerAmount(
+                  order.walletAppliedAmount,
+                ),
                 totalAmount: formatCustomerAmount(order.totalAmount),
                 currency,
               },
@@ -508,6 +523,37 @@ export class NotificationsService {
               if (
                 Number(order.discountAmount ?? 0) === 0 &&
                 /^(Rabatt|Discount):/i.test(normalizedLine)
+              ) {
+                return false;
+              }
+              if (
+                Number(order.serviceChargeAmount ?? 0) === 0 &&
+                /^(Servicegebühr|Service charge):/i.test(normalizedLine)
+              ) {
+                return false;
+              }
+              if (
+                (order.transactionFeePayer !== 'CUSTOMER' ||
+                  Number(order.transactionFeeAmount ?? 0) === 0) &&
+                /^(Zahlungsgebühr|Payment fee):/i.test(normalizedLine)
+              ) {
+                return false;
+              }
+              if (
+                Number(order.tipAmount ?? 0) === 0 &&
+                /^(Trinkgeld|Tip):/i.test(normalizedLine)
+              ) {
+                return false;
+              }
+              if (
+                Number(order.loyaltyDiscountAmount ?? 0) === 0 &&
+                /^(Treuerabatt|Loyalty discount):/i.test(normalizedLine)
+              ) {
+                return false;
+              }
+              if (
+                Number(order.walletAppliedAmount ?? 0) === 0 &&
+                /^(Wallet-Guthaben|Wallet applied):/i.test(normalizedLine)
               ) {
                 return false;
               }
@@ -1327,81 +1373,10 @@ export class NotificationsService {
           .filter(Boolean)
           .join(', ')
       : label('Not provided', 'Nicht angegeben');
-    const printedDealIds = new Set<string>();
-    const dealItemsById = new Map<string, NonNullable<typeof order.items>>();
-    for (const candidate of order.items ?? []) {
-      const value = candidate.snapshotModifiers;
-      const candidateDealId =
-        value !== null && typeof value === 'object' && !Array.isArray(value)
-          ? (value as Record<string, Prisma.JsonValue>).dealId
-          : null;
-      const dealId =
-        typeof candidateDealId === 'string' ? candidateDealId : null;
-      if (!dealId) continue;
-      const dealItems = dealItemsById.get(dealId) ?? [];
-      dealItems.push(candidate);
-      dealItemsById.set(dealId, dealItems);
-    }
-    const itemLines = (order.items ?? []).flatMap((item) => {
-      const snapshot =
-        item.snapshotModifiers &&
-        typeof item.snapshotModifiers === 'object' &&
-        !Array.isArray(item.snapshotModifiers)
-          ? (item.snapshotModifiers as Record<string, Prisma.JsonValue>)
-          : null;
-      const dealId =
-        typeof snapshot?.dealId === 'string' ? snapshot.dealId : null;
-      const dealQuantity =
-        typeof snapshot?.dealQuantity === 'number'
-          ? snapshot.dealQuantity
-          : null;
-      const dealTotal =
-        typeof snapshot?.dealTotal === 'number' ? snapshot.dealTotal : null;
-      if (dealId && !printedDealIds.has(dealId)) {
-        printedDealIds.add(dealId);
-        const dealItems = dealItemsById.get(dealId) ?? [];
-        const dealName =
-          typeof snapshot?.dealName === 'string'
-            ? snapshot.dealName
-            : `Deal ${dealId}`;
-        if (dealQuantity !== null && dealTotal !== null) {
-          return [
-            `[${label('DEAL', 'ANGEBOT')}] ${dealQuantity} × ${dealName} — ${money(dealTotal)}`,
-            ...dealItems.flatMap((component) => {
-              const variation = component.variationName
-                ? ` (${component.variationName})`
-                : '';
-              return [
-                `  ↳ ${component.quantity} × ${component.menuItemName}${variation} (${label('included', 'inklusive')})`,
-                ...this.readModifierLines(component.snapshotModifiers).map(
-                  (modifier) => `    + ${modifier}`,
-                ),
-                ...(component.note
-                  ? [
-                      `    ${label('Special instructions', 'Sonderwünsche')}: ${component.note}`,
-                    ]
-                  : []),
-              ];
-            }),
-          ];
-        }
-        printedDealIds.delete(dealId);
-      }
-      if (dealId && printedDealIds.has(dealId)) {
-        return [];
-      }
-      const variation = item.variationName ? ` (${item.variationName})` : '';
-      const modifiers = this.readModifierLines(item.snapshotModifiers);
-
-      return [
-        `${item.quantity} × ${item.menuItemName}${variation} — ${money(item.lineTotal)}${dealId ? ` (${label('legacy deal snapshot', 'historischer Deal-Snapshot')}: ${dealId})` : ''}`,
-        ...modifiers.map((modifier) => `  + ${modifier}`),
-        ...(item.note
-          ? [
-              `  ${label('Special instructions', 'Sonderwünsche')}: ${item.note}`,
-            ]
-          : []),
-      ];
+    const itemLines = formatOrderEmailItems({
+      items: order.items ?? [],
+      locale,
+      currency,
     });
     const feeLines = [
       {
@@ -1416,6 +1391,13 @@ export class NotificationsService {
       {
         label: label('Service charge', 'Servicegebühr'),
         value: order.serviceChargeAmount,
+      },
+      {
+        label: label('Payment fee', 'Zahlungsgebühr'),
+        value:
+          order.transactionFeePayer === 'CUSTOMER'
+            ? order.transactionFeeAmount
+            : 0,
       },
       { label: label('Tip', 'Trinkgeld'), value: order.tipAmount },
       {
@@ -1476,6 +1458,11 @@ export class NotificationsService {
           ]),
       '',
       ...feeLines,
+      ...(Number(order.taxAmount ?? 0) !== 0
+        ? [
+            `${label('VAT included', 'Enthaltene MwSt.')}: ${money(order.taxAmount)}`,
+          ]
+        : []),
       `${label('Total amount', 'Gesamtbetrag')}: ${money(order.totalAmount)}`,
       `${label('Payment method', 'Zahlungsart')}: ${this.localizePaymentMethod(order.paymentMethod, locale)}`,
       `${label('Payment status', 'Zahlungsstatus')}: ${order.paymentStatus}`,
@@ -1515,53 +1502,6 @@ export class NotificationsService {
 
   private isDeliverableEmail(email: string) {
     return !/@guest\.deliveryways?(?:\.local)?$/i.test(email.trim());
-  }
-
-  private readModifierLines(value: Prisma.JsonValue | null): string[] {
-    const values = Array.isArray(value)
-      ? value
-      : value && typeof value === 'object'
-        ? Object.values(value)
-        : [];
-
-    return values.flatMap((entry) => {
-      if (Array.isArray(entry)) {
-        return this.readModifierLines(entry);
-      }
-
-      if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
-        return [];
-      }
-
-      const name = typeof entry.name === 'string' ? entry.name.trim() : '';
-      const quantity =
-        typeof entry.quantity === 'number' && entry.quantity > 1
-          ? ` × ${entry.quantity}`
-          : '';
-      const chargedQuantity =
-        typeof entry.chargedQuantity === 'number'
-          ? entry.chargedQuantity
-          : typeof entry.quantity === 'number'
-            ? entry.quantity
-            : 1;
-      const unitPrice =
-        typeof entry.unitPrice === 'number' ? entry.unitPrice : 0;
-      const surcharge = chargedQuantity * unitPrice;
-      const priceDetail =
-        surcharge > 0
-          ? ` (+${surcharge.toFixed(2)})`
-          : typeof entry.includedQuantity === 'number' &&
-              entry.includedQuantity > 0
-            ? ' (included)'
-            : '';
-      const nested = Object.values(entry).flatMap((nestedValue) =>
-        nestedValue && typeof nestedValue === 'object'
-          ? this.readModifierLines(nestedValue as Prisma.JsonValue)
-          : [],
-      );
-
-      return [...(name ? [`${name}${quantity}${priceDetail}`] : []), ...nested];
-    });
   }
 
   private readNewOrderEmail(settings: Prisma.JsonValue | null): string | null {
