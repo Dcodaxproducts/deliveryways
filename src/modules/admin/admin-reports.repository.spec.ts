@@ -27,7 +27,8 @@ describe('AdminReportsRepository', () => {
   it('includes restaurant-level billing invoices for an authorized branch scope', async () => {
     const findMany = jest.fn().mockResolvedValue([]);
     const repository = new AdminReportsRepository({
-      generatedInvoice: { findMany },
+      generatedInvoice: { findMany, count: jest.fn().mockResolvedValue(0) },
+      $transaction: (queries: Promise<unknown>[]) => Promise.all(queries),
     } as never);
 
     await repository.listGeneratedInvoices(
@@ -663,20 +664,22 @@ describe('AdminReportsRepository', () => {
       status: PaymentStatus.REFUNDED,
     });
   });
-  it('bounds and cursor-paginates multi-kind generated invoice history without order queries', async () => {
+  it('bounds and page-paginates multi-kind generated invoice history without order queries', async () => {
     const findMany = jest.fn().mockResolvedValue([]);
+    const count = jest.fn().mockResolvedValue(44);
     const orderFindMany = jest.fn();
     const repository = new AdminReportsRepository({
-      generatedInvoice: { findMany },
+      generatedInvoice: { findMany, count },
       order: { findMany: orderFindMany },
+      $transaction: (queries: Promise<unknown>[]) => Promise.all(queries),
     } as never);
 
     await repository.listGeneratedInvoices(
       { tenantId: 'tenant-1', restaurantId: 'restaurant-1' },
       {
         kinds: ['SUBSCRIPTION', 'WEEKLY_PAYOUT'],
-        cursor: 'invoice-cursor',
-        limit: 50,
+        page: 3,
+        limit: 15,
       } as never,
       {
         from: new Date('2026-03-28T23:00:00.000Z'),
@@ -686,7 +689,6 @@ describe('AdminReportsRepository', () => {
 
     type GeneratedInvoiceQuery = {
       where: Record<string, unknown>;
-      cursor: { id: string };
       skip: number;
       take: number;
       orderBy: Array<Record<string, string>>;
@@ -719,11 +721,11 @@ describe('AdminReportsRepository', () => {
           },
         ],
       },
-      cursor: { id: 'invoice-cursor' },
-      skip: 1,
-      take: 51,
+      skip: 30,
+      take: 15,
       orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
     });
+    expect(count).toHaveBeenCalledWith({ where: query.where });
     expect(orderFindMany).not.toHaveBeenCalled();
   });
 
@@ -748,19 +750,20 @@ describe('AdminReportsRepository', () => {
         );
       });
     const repository = new AdminReportsRepository({
-      generatedInvoice: { findMany },
+      generatedInvoice: { findMany, count: jest.fn().mockResolvedValue(1) },
+      $transaction: (queries: Promise<unknown>[]) => Promise.all(queries),
     } as never);
 
     const result = await repository.listGeneratedInvoices(
       { tenantId: 'tenant-1', restaurantId: 'restaurant-1' },
-      { kind: 'WEEKLY_PAYOUT', limit: 50 } as never,
+      { kind: 'WEEKLY_PAYOUT', limit: 15 } as never,
       {
         from: new Date('2026-11-08T23:00:00.000Z'),
         toExclusive: new Date('2026-11-15T23:00:00.000Z'),
       },
     );
 
-    expect(result).toEqual([payoutInvoice]);
+    expect(result).toEqual({ items: [payoutInvoice], total: 1 });
     type WeeklyPayoutInvoiceQuery = {
       where: Record<string, unknown>;
       take: number;
@@ -777,7 +780,7 @@ describe('AdminReportsRepository', () => {
         periodFrom: { lt: new Date('2026-11-15T23:00:00.000Z') },
         periodTo: { gt: new Date('2026-11-08T23:00:00.000Z') },
       },
-      take: 51,
+      take: 15,
       orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
     });
   });

@@ -48,7 +48,7 @@ type InvoiceOrder = NonNullable<
 >;
 type GeneratedInvoiceHistoryRecord = Awaited<
   ReturnType<AdminReportsRepository['listGeneratedInvoices']>
->[number];
+>['items'][number];
 type GeneratedInvoiceSummaryInput = Omit<
   GeneratedInvoiceHistoryRecord,
   'events'
@@ -409,34 +409,39 @@ export class AdminReportsService {
       restaurantId: scope.restaurantId,
       branchId: scope.branchId,
     };
-    const invoicesPlusOne =
+    const boundaries =
       query.fromDate || query.toDate
-        ? await this.adminReportsRepository.listGeneratedInvoices(
-            scope,
-            scopedQuery,
-            {
-              from: query.fromDate
-                ? restaurantLocalDayBoundary(
-                    query.fromDate.slice(0, 10),
-                    timezone,
-                  )
-                : undefined,
-              toExclusive: query.toDate
-                ? restaurantLocalDayBoundary(
-                    query.toDate.slice(0, 10),
-                    timezone,
-                    true,
-                  )
-                : undefined,
-            },
-          )
-        : await this.adminReportsRepository.listGeneratedInvoices(
-            scope,
-            scopedQuery,
-          );
-    const limit = query.limit ?? 50;
-    const hasMore = invoicesPlusOne.length > limit;
-    const invoices = invoicesPlusOne.slice(0, limit);
+        ? {
+            from: query.fromDate
+              ? restaurantLocalDayBoundary(
+                  query.fromDate.slice(0, 10),
+                  timezone,
+                )
+              : undefined,
+            toExclusive: query.toDate
+              ? restaurantLocalDayBoundary(
+                  query.toDate.slice(0, 10),
+                  timezone,
+                  true,
+                )
+              : undefined,
+          }
+        : undefined;
+    const pageResult = boundaries
+      ? await this.adminReportsRepository.listGeneratedInvoices(
+          scope,
+          scopedQuery,
+          boundaries,
+        )
+      : await this.adminReportsRepository.listGeneratedInvoices(
+          scope,
+          scopedQuery,
+        );
+    const { items: invoices, total } = pageResult;
+    const limit = query.limit ?? 15;
+    const page = query.page ?? 1;
+    const totalPages = Math.ceil(total / limit);
+    const hasMore = page < totalPages;
     const restaurantIds = [
       ...new Set(
         invoices
@@ -544,8 +549,12 @@ export class AdminReportsService {
         }),
       ),
       meta: {
-        nextCursor: hasMore ? (invoices.at(-1)?.id ?? null) : null,
+        page,
+        total,
+        totalPages,
         hasMore,
+        hasNextPage: hasMore,
+        hasPreviousPage: page > 1 && totalPages > 0,
         limit,
       },
       message: 'Generated invoices fetched successfully',

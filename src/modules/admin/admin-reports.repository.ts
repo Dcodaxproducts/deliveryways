@@ -450,65 +450,72 @@ export class AdminReportsRepository {
             : { createdAt: createdAtBounds }
         : {};
 
-    return this.prisma.generatedInvoice.findMany({
-      where: {
-        ...(scope.tenantId ? { tenantId: scope.tenantId } : {}),
-        ...(scope.restaurantId ? { restaurantId: scope.restaurantId } : {}),
-        ...(scope.branchId
-          ? { OR: [{ branchId: scope.branchId }, { branchId: null }] }
-          : {}),
-        ...(query.kinds?.length
-          ? { kind: { in: query.kinds } }
-          : query.kind
-            ? { kind: query.kind }
-            : query.excludeKind
-              ? { kind: { not: query.excludeKind } }
-              : {}),
-        ...(query.status ? { status: query.status } : {}),
-        ...(query.subscriptionId
-          ? { subscriptionId: query.subscriptionId }
-          : {}),
-        ...(query.orderId ? { orderId: query.orderId } : {}),
-        ...dateFilter,
-      },
-      ...(query.cursor ? { cursor: { id: query.cursor }, skip: 1 } : {}),
-      take: (query.limit ?? 50) + 1,
-      orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
-      select: {
-        id: true,
-        invoiceNumber: true,
-        kind: true,
-        status: true,
-        tenantId: true,
-        restaurantId: true,
-        branchId: true,
-        customerId: true,
-        orderId: true,
-        subscriptionId: true,
-        periodFrom: true,
-        periodTo: true,
-        currency: true,
-        totalAmount: true,
-        snapshot: true,
-        generatedById: true,
-        sentCount: true,
-        downloadedCount: true,
-        lastSentAt: true,
-        lastSentTo: true,
-        createdAt: true,
-        updatedAt: true,
-        events: {
-          orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
-          take: 5,
-          select: {
-            id: true,
-            eventType: true,
-            actorId: true,
-            createdAt: true,
+    const where: Prisma.GeneratedInvoiceWhereInput = {
+      ...(scope.tenantId ? { tenantId: scope.tenantId } : {}),
+      ...(scope.restaurantId ? { restaurantId: scope.restaurantId } : {}),
+      ...(scope.branchId
+        ? { OR: [{ branchId: scope.branchId }, { branchId: null }] }
+        : {}),
+      ...(query.kinds?.length
+        ? { kind: { in: query.kinds } }
+        : query.kind
+          ? { kind: query.kind }
+          : query.excludeKind
+            ? { kind: { not: query.excludeKind } }
+            : {}),
+      ...(query.status ? { status: query.status } : {}),
+      ...(query.subscriptionId ? { subscriptionId: query.subscriptionId } : {}),
+      ...(query.orderId ? { orderId: query.orderId } : {}),
+      ...dateFilter,
+    };
+    const limit = query.limit ?? 15;
+    const page = query.page ?? 1;
+
+    const [items, total] = await this.prisma.$transaction([
+      this.prisma.generatedInvoice.findMany({
+        where,
+        skip: (page - 1) * limit,
+        take: limit,
+        orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+        select: {
+          id: true,
+          invoiceNumber: true,
+          kind: true,
+          status: true,
+          tenantId: true,
+          restaurantId: true,
+          branchId: true,
+          customerId: true,
+          orderId: true,
+          subscriptionId: true,
+          periodFrom: true,
+          periodTo: true,
+          currency: true,
+          totalAmount: true,
+          snapshot: true,
+          generatedById: true,
+          sentCount: true,
+          downloadedCount: true,
+          lastSentAt: true,
+          lastSentTo: true,
+          createdAt: true,
+          updatedAt: true,
+          events: {
+            orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+            take: 5,
+            select: {
+              id: true,
+              eventType: true,
+              actorId: true,
+              createdAt: true,
+            },
           },
         },
-      },
-    });
+      }),
+      this.prisma.generatedInvoice.count({ where }),
+    ]);
+
+    return { items, total };
   }
 
   listGeneratedInvoiceActors(actorIds: string[]) {

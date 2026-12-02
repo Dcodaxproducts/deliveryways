@@ -647,18 +647,20 @@ export class AdminGeneratedInvoicesQueryDto extends AdminReportsScopedQueryDto {
   @IsDateString()
   toDate?: string;
 
-  @ApiPropertyOptional()
-  @IsOptional()
-  @IsString()
-  cursor?: string;
-
-  @ApiPropertyOptional({ default: 50, minimum: 1, maximum: 100 })
+  @ApiPropertyOptional({ default: 1, minimum: 1 })
   @IsOptional()
   @Type(() => Number)
   @IsInt()
   @Min(1)
-  @Max(100)
-  limit: number = 50;
+  page: number = 1;
+
+  @ApiPropertyOptional({ default: 15, minimum: 1, maximum: 15 })
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  @Max(15)
+  limit: number = 15;
 }
 
 export class AdminGeneratedInvoicePdfQueryDto extends AdminReportsScopedQueryDto {

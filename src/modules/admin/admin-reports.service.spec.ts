@@ -177,7 +177,9 @@ describe('AdminReportsService', () => {
       ),
       getFinancialReport: jest.fn().mockResolvedValue({ totalOrders: 4 }),
       getOrdersReport: jest.fn().mockResolvedValue({ totalOrders: 4 }),
-      listGeneratedInvoices: jest.fn().mockResolvedValue([]),
+      listGeneratedInvoices: jest
+        .fn()
+        .mockResolvedValue({ items: [], total: 0 }),
     };
     const service = new AdminReportsService(repository as never);
     const user = {
@@ -486,47 +488,50 @@ describe('AdminReportsService', () => {
 
   it('lists safe generated invoice audit metadata for business admin scope', async () => {
     const repository = {
-      listGeneratedInvoices: jest.fn().mockResolvedValue([
-        {
-          id: 'generated-1',
-          invoiceNumber: 'SUB-INV-12345678-20260701',
-          kind: 'SUBSCRIPTION',
-          status: 'SENT',
-          tenantId: 'tenant-1',
-          restaurantId: 'restaurant-1',
-          branchId: null,
-          customerId: null,
-          orderId: null,
-          subscriptionId: 'subscription-1',
-          periodFrom: new Date('2026-06-01T00:00:00.000Z'),
-          periodTo: new Date('2026-07-01T00:00:00.000Z'),
-          currency: 'PKR',
-          totalAmount: 1250,
-          snapshot: {
-            locale: 'de',
-            generation: {
-              source: 'MANUAL',
-              reason: 'Corrected payout period',
-              idempotencyKey: 'must-not-leak',
+      listGeneratedInvoices: jest.fn().mockResolvedValue({
+        items: [
+          {
+            id: 'generated-1',
+            invoiceNumber: 'SUB-INV-12345678-20260701',
+            kind: 'SUBSCRIPTION',
+            status: 'SENT',
+            tenantId: 'tenant-1',
+            restaurantId: 'restaurant-1',
+            branchId: null,
+            customerId: null,
+            orderId: null,
+            subscriptionId: 'subscription-1',
+            periodFrom: new Date('2026-06-01T00:00:00.000Z'),
+            periodTo: new Date('2026-07-01T00:00:00.000Z'),
+            currency: 'PKR',
+            totalAmount: 1250,
+            snapshot: {
+              locale: 'de',
+              generation: {
+                source: 'MANUAL',
+                reason: 'Corrected payout period',
+                idempotencyKey: 'must-not-leak',
+              },
             },
+            generatedById: 'actor-1',
+            events: [
+              {
+                id: 'event-1',
+                eventType: 'GENERATED',
+                actorId: 'actor-1',
+                createdAt: new Date('2026-07-01T00:30:00.000Z'),
+              },
+            ],
+            sentCount: 1,
+            downloadedCount: 0,
+            lastSentAt: new Date('2026-07-01T01:00:00.000Z'),
+            lastSentTo: 'billing@restaurant.test',
+            createdAt: new Date('2026-07-01T00:30:00.000Z'),
+            updatedAt: new Date('2026-07-01T01:00:00.000Z'),
           },
-          generatedById: 'actor-1',
-          events: [
-            {
-              id: 'event-1',
-              eventType: 'GENERATED',
-              actorId: 'actor-1',
-              createdAt: new Date('2026-07-01T00:30:00.000Z'),
-            },
-          ],
-          sentCount: 1,
-          downloadedCount: 0,
-          lastSentAt: new Date('2026-07-01T01:00:00.000Z'),
-          lastSentTo: 'billing@restaurant.test',
-          createdAt: new Date('2026-07-01T00:30:00.000Z'),
-          updatedAt: new Date('2026-07-01T01:00:00.000Z'),
-        },
-      ]),
+        ],
+        total: 1,
+      }),
       listGeneratedInvoiceActors: jest.fn().mockResolvedValue([
         {
           id: 'actor-1',
@@ -797,7 +802,9 @@ describe('AdminReportsService', () => {
 
   it('lists generated invoice history for permission-authorized staff scope', async () => {
     const repository = {
-      listGeneratedInvoices: jest.fn().mockResolvedValue([]),
+      listGeneratedInvoices: jest
+        .fn()
+        .mockResolvedValue({ items: [], total: 0 }),
     };
     const service = new AdminReportsService(repository as never);
 
@@ -1449,13 +1456,10 @@ describe('AdminReportsService', () => {
       updatedAt: new Date('2026-03-29T12:00:00.000Z'),
     });
     const repository = {
-      listGeneratedInvoices: jest
-        .fn()
-        .mockResolvedValue([
-          invoice('3', 'branch-1'),
-          invoice('2', null),
-          invoice('1', null),
-        ]),
+      listGeneratedInvoices: jest.fn().mockResolvedValue({
+        items: [invoice('3', 'branch-1'), invoice('2', null)],
+        total: 44,
+      }),
       listGeneratedInvoiceBranches: jest
         .fn()
         .mockResolvedValue([{ id: 'branch-1', name: 'Main Branch' }]),
@@ -1499,8 +1503,12 @@ describe('AdminReportsService', () => {
       },
     );
     expect(result.meta).toEqual({
-      nextCursor: '2',
+      page: 1,
+      total: 44,
+      totalPages: 22,
       hasMore: true,
+      hasNextPage: true,
+      hasPreviousPage: false,
       limit: 2,
     });
     expect(result.data[0].branch).toEqual({
@@ -1510,8 +1518,8 @@ describe('AdminReportsService', () => {
     expect(repository.listGeneratedInvoiceBranches).toHaveBeenCalledTimes(1);
   });
 
-  it('keeps a 50-row invoice list bounded without loading or serializing snapshots', async () => {
-    const invoices = Array.from({ length: 51 }, (_, index) => ({
+  it('returns 14 rows on page three for a 44-document invoice history', async () => {
+    const invoices = Array.from({ length: 14 }, (_, index) => ({
       id: 'invoice-' + (index + 1),
       invoiceNumber: index === 0 ? 'CRN-AMERICAN-1' : 'WPO-INV-' + (index + 1),
       kind: index === 0 ? 'SUBSCRIPTION' : 'WEEKLY_PAYOUT',
@@ -1534,7 +1542,9 @@ describe('AdminReportsService', () => {
       updatedAt: new Date('2026-11-20T10:00:00.000Z'),
     }));
     const repository = {
-      listGeneratedInvoices: jest.fn().mockResolvedValue(invoices),
+      listGeneratedInvoices: jest
+        .fn()
+        .mockResolvedValue({ items: invoices, total: 44 }),
       listGeneratedInvoiceRestaurants: jest.fn().mockResolvedValue([
         {
           id: 'american-corner',
@@ -1552,14 +1562,18 @@ describe('AdminReportsService', () => {
         rid: 'american-corner',
         role: 'BUSINESS_ADMIN',
       } as never,
-      { kind: 'WEEKLY_PAYOUT', limit: 50 } as never,
+      { kind: 'WEEKLY_PAYOUT', page: 3, limit: 15 } as never,
     );
 
-    expect(result.data).toHaveLength(50);
+    expect(result.data).toHaveLength(14);
     expect(result.meta).toEqual({
-      nextCursor: 'invoice-50',
-      hasMore: true,
-      limit: 50,
+      page: 3,
+      total: 44,
+      totalPages: 3,
+      hasMore: false,
+      hasNextPage: false,
+      hasPreviousPage: true,
+      limit: 15,
     });
     expect(result.data[0]).toMatchObject({
       documentType: 'CREDIT_NOTE',

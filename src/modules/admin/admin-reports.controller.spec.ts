@@ -4,7 +4,7 @@ describe('AdminReportsController', () => {
   it('forwards bounded multi-kind generated invoice queries to the service', async () => {
     const response = {
       data: [],
-      meta: { nextCursor: null, hasMore: false, limit: 50 },
+      meta: { page: 1, total: 0, totalPages: 0, hasMore: false, limit: 15 },
     };
     const service = {
       listGeneratedInvoices: jest.fn().mockResolvedValue(response),
@@ -13,8 +13,8 @@ describe('AdminReportsController', () => {
     const user = { uid: 'admin-1', role: 'SUPER_ADMIN' } as never;
     const query = {
       kinds: ['SUBSCRIPTION', 'WEEKLY_PAYOUT'],
-      cursor: 'invoice-1',
-      limit: 50,
+      page: 1,
+      limit: 15,
     } as never;
 
     await expect(controller.listGeneratedInvoices(user, query)).resolves.toBe(
