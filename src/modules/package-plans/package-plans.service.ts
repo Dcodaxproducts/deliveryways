@@ -1247,9 +1247,14 @@ export class PackagePlansService {
     }
 
     if (kind === GeneratedInvoiceKind.WEEKLY_PAYOUT) {
-      const hydratedInvoice = this.hydrateStoredPayoutInvoiceSnapshot(snapshot);
-      const enrichedInvoice =
-        await this.enrichStoredPayoutInvoiceForRendering(hydratedInvoice);
+      const hydratedInvoice = this.hydrateStoredPayoutInvoiceSnapshot(
+        snapshot,
+        true,
+      );
+      const enrichedInvoice = await this.enrichStoredPayoutInvoiceForRendering(
+        hydratedInvoice,
+        true,
+      );
 
       const persistedLocale =
         'locale' in hydratedInvoice &&
@@ -4229,8 +4234,8 @@ export class PackagePlansService {
               invoice.restaurant.timezone,
               locale,
             ),
-            this.formatInvoiceLabel(item.paymentMethod ?? 'N/A'),
-            this.formatInvoiceMoney(item.totalOrderAmount),
+            this.formatPayoutPaymentMethod(item.paymentMethod, locale),
+            this.formatInvoiceMoney(item.totalOrderAmount, locale),
           ]),
         },
       ],
@@ -4360,12 +4365,15 @@ export class PackagePlansService {
     return InvoicePdfBuilder.build({
       title:
         locale === 'de'
-          ? 'DeliveryWay Auszahlung'
+          ? `DeliveryWay Auszahlung (${payoutCycleLabel})`
           : `DeliveryWay ${this.formatInvoiceLabel(invoice.subscription?.payoutCycle ?? PackagePayoutCycle.WEEKLY)} Payout`,
       subtitle: t('Payout Statement', 'Auszahlungsabrechnung'),
       invoiceNumber: invoice.invoiceNumber,
       issuedAt: invoice.issuedAt,
-      brandName: 'Restaurant Commerce Platform',
+      brandName: t(
+        'Restaurant Commerce Platform',
+        'Plattform für Restaurant-Handel',
+      ),
       headerLines: this.deliveryWaysCompanyHeaderLines(
         invoice.platformLegalAddress,
       ),
@@ -5411,6 +5419,31 @@ export class PackagePlansService {
       .join(' ');
   }
 
+  private formatPayoutPaymentMethod(
+    value: string | null | undefined,
+    locale: 'en' | 'de',
+  ) {
+    const normalized = value?.trim().toUpperCase() ?? 'N/A';
+    if (locale === 'en') return this.formatInvoiceLabel(normalized);
+
+    const germanLabels: Record<string, string> = {
+      CARD: 'Karte',
+      CASH: 'Barzahlung',
+      CASH_ON_DELIVERY: 'Barzahlung bei Lieferung',
+      COD: 'Barzahlung bei Lieferung',
+      CARD_ON_DELIVERY: 'Kartenzahlung bei Lieferung',
+      ONLINE: 'Online-Zahlung',
+      BANK_TRANSFER: 'Banküberweisung',
+      STRIPE: 'Stripe',
+      PAYPAL: 'PayPal',
+      EASYPAISA: 'Easypaisa',
+      JAZZCASH: 'JazzCash',
+      WALLET: 'Guthaben',
+      'N/A': 'k. A.',
+    };
+    return germanLabels[normalized] ?? this.formatInvoiceLabel(normalized);
+  }
+
   private formatInvoiceDate(
     value: Date | null | undefined,
     timeZone = 'UTC',
@@ -5465,21 +5498,33 @@ export class PackagePlansService {
     return date;
   }
 
-  private hydrateStoredPayoutInvoiceSnapshot(snapshot: Prisma.JsonValue) {
+  private hydrateStoredPayoutInvoiceSnapshot(
+    snapshot: Prisma.JsonValue,
+    preserveStoredPayoutAmount = false,
+  ) {
     const invoice = snapshot as unknown as Awaited<
       ReturnType<PackagePlansService['buildWeeklyPayoutInvoice']>
     >;
     const monthlyFeeDeductedAmount =
       invoice.totals.monthlyFeeDeductedAmount ?? 0;
-    const restaurantPayoutAmount = Prisma.Decimal.max(
-      new Prisma.Decimal(invoice.totals.grossAmount)
-        .minus(invoice.totals.platformCommissionAmount)
-        .minus(invoice.totals.restaurantTransactionFeeAmount)
-        .minus(invoice.totals.vatAmount)
-        .minus(invoice.totals.previousPayoutAmount ?? 0)
-        .minus(monthlyFeeDeductedAmount),
-      new Prisma.Decimal(0),
-    ).toDecimalPlaces(2);
+    const storedRestaurantPayoutAmount = invoice.totals.restaurantPayoutAmount;
+    const calculatedRestaurantPayoutAmount = Number(
+      Prisma.Decimal.max(
+        new Prisma.Decimal(invoice.totals.grossAmount)
+          .minus(invoice.totals.platformCommissionAmount)
+          .minus(invoice.totals.restaurantTransactionFeeAmount)
+          .minus(invoice.totals.vatAmount)
+          .minus(invoice.totals.previousPayoutAmount ?? 0)
+          .minus(monthlyFeeDeductedAmount),
+        new Prisma.Decimal(0),
+      ).toDecimalPlaces(2),
+    );
+    const restaurantPayoutAmount =
+      preserveStoredPayoutAmount &&
+      storedRestaurantPayoutAmount !== null &&
+      storedRestaurantPayoutAmount !== undefined
+        ? Number(storedRestaurantPayoutAmount)
+        : calculatedRestaurantPayoutAmount;
 
     return {
       ...invoice,
@@ -5489,7 +5534,7 @@ export class PackagePlansService {
         monthlyFeeDeductedAmount,
         monthlyFeeOutstandingAmount:
           invoice.totals.monthlyFeeOutstandingAmount ?? 0,
-        restaurantPayoutAmount: Number(restaurantPayoutAmount),
+        restaurantPayoutAmount,
       },
       issuedAt: this.parseStoredInvoiceDate(invoice.issuedAt),
       period: {
@@ -5510,6 +5555,7 @@ export class PackagePlansService {
     invoice: Awaited<
       ReturnType<PackagePlansService['buildWeeklyPayoutInvoice']>
     >,
+    preserveSnapshotIdentity = false,
   ) {
     const tenantId = invoice.tenant?.id;
     const branchIds = [
@@ -5528,6 +5574,7 @@ export class PackagePlansService {
     ];
     const [displayScope, platformLegalAddress, orderTimestamps] =
       await Promise.all([
+        !preserveSnapshotIdentity &&
         tenantId &&
         typeof this.packagePlansRepository.findPayoutInvoiceDisplayScope ===
           'function'

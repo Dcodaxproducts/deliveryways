@@ -707,12 +707,12 @@ describe('AdminReportsService', () => {
     expect(result.data.invoiceNumber).toMatch(/^WPO-INV-1-R-/);
   });
 
-  it('resends a reviewed subscription invoice from its immutable snapshot', async () => {
+  it('resends a reviewed payout attachment in its persisted locale', async () => {
     const invoice = {
       id: 'generated-1',
-      invoiceNumber: 'SUB-INV-1',
-      sourceKey: 'subscription-1:period-1',
-      kind: 'SUBSCRIPTION',
+      invoiceNumber: 'PAY-INV-1',
+      sourceKey: 'payout-1:period-1',
+      kind: 'WEEKLY_PAYOUT',
       status: 'ISSUED',
       tenantId: 'tenant-1',
       restaurantId: 'restaurant-1',
@@ -731,6 +731,7 @@ describe('AdminReportsService', () => {
       createdAt: new Date('2026-09-01T00:00:00.000Z'),
       updatedAt: new Date('2026-09-01T00:00:00.000Z'),
       snapshot: {
+        locale: 'de',
         restaurant: {
           name: 'Pizza House',
           billingEmail: 'billing@pizza.de',
@@ -766,7 +767,7 @@ describe('AdminReportsService', () => {
     );
 
     expect(packagePlans.generateStoredInvoicePdf).toHaveBeenCalledWith(
-      'SUBSCRIPTION',
+      'WEEKLY_PAYOUT',
       invoice.snapshot,
     );
     expect(mailer.sendEmail).toHaveBeenCalledWith(
@@ -1012,7 +1013,7 @@ describe('AdminReportsService', () => {
         role: 'BUSINESS_ADMIN',
       } as never,
       'generated-1',
-      {},
+      { locale: 'de' },
     );
 
     expect(repository.findGeneratedInvoiceById).toHaveBeenCalledWith(
@@ -1024,7 +1025,7 @@ describe('AdminReportsService', () => {
     expect(packagePlansService.generateStoredInvoicePdf).toHaveBeenCalledWith(
       'SUBSCRIPTION',
       expect.objectContaining({ totals: { subscriptionFee: 125 } }),
-      undefined,
+      'de',
     );
     expect(invoiceRecordsService.recordDownload).toHaveBeenCalledWith(
       'generated-1',

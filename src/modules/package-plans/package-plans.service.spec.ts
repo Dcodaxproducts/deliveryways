@@ -2330,17 +2330,29 @@ describe('PackagePlansService', () => {
     });
     const snapshot = JSON.parse(
       JSON.stringify(invoice.data),
-    ) as Prisma.JsonValue;
+    ) as Prisma.JsonObject;
+    snapshot.locale = 'en';
+    (snapshot.totals as Prisma.JsonObject).restaurantPayoutAmount = 12.34;
+    const immutableSnapshot = JSON.stringify(snapshot);
 
     const pdf = await service.generateStoredInvoicePdf(
       GeneratedInvoiceKind.WEEKLY_PAYOUT,
       snapshot,
+      'en',
     );
     const pdfText = pdf.toString('utf8');
 
+    expect(pdfText).toContain('DeliveryWay Weekly Payout');
+    expect(pdfText).toContain('Payout Statement');
+    expect(pdfText).toContain('Restaurant Commerce Platform');
+    expect(pdfText).toContain('Invoice #');
+    expect(pdfText).toContain('Issued');
+    expect(pdfText).toContain(invoice.data.invoiceNumber);
     expect(pdfText).toContain('Order Payout Details');
+    expect(pdfText).toContain('Order Number');
     expect(pdfText).toContain('order-1');
     expect(pdfText).toContain('Platform Commission');
+    expect(pdfText).toContain('12.34');
 
     const germanPdf = await service.generateStoredInvoicePdf(
       GeneratedInvoiceKind.WEEKLY_PAYOUT,
@@ -2350,6 +2362,11 @@ describe('PackagePlansService', () => {
     const germanText = germanPdf.toString('utf8');
     expect(germanText).toContain('DeliveryWay Auszahlung');
     expect(germanText).toContain('Auszahlungsabrechnung');
+    expect(germanText).toContain('Plattform f');
+    expect(germanText).toContain('r Restaurant-Handel');
+    expect(germanText).toContain('Rechnungsnummer');
+    expect(germanText).toContain('Ausgestellt');
+    expect(germanText).toContain(invoice.data.invoiceNumber);
     expect(germanText).toContain('Auszahlungszyklus');
     expect(germanText).toContain('chentlich');
     expect(germanText).toContain('Abrechnung');
@@ -2357,11 +2374,22 @@ describe('PackagePlansService', () => {
     expect(germanText).toContain('Filialinhaber');
     expect(germanText).toContain('Pizza House');
     expect(germanText).toContain('Details zur Bestellauszahlung');
+    expect(germanText).toContain('Bestellnummer');
+    expect(germanText).toContain('Erstellt von DeliveryWay');
+    expect(germanText).toContain('12,34');
+    expect(germanText).not.toContain('DeliveryWay Weekly Payout');
+    expect(germanText).not.toContain('Payout Statement');
+    expect(germanText).not.toContain('Restaurant Commerce Platform');
+    expect(germanText).not.toContain('Invoice #');
+    expect(germanText).not.toContain('Issued');
     expect(germanText).not.toContain('Order Payout Details');
+    expect(germanText).not.toContain('Order Number');
+    expect(germanText).not.toContain('Platform Commission');
+    expect(JSON.stringify(snapshot)).toBe(immutableSnapshot);
 
     const persistedGermanPdf = await service.generateStoredInvoicePdf(
       GeneratedInvoiceKind.WEEKLY_PAYOUT,
-      { ...(snapshot as Prisma.JsonObject), locale: 'de' },
+      { ...snapshot, locale: 'de' },
     );
     const persistedGermanText = persistedGermanPdf.toString('utf8');
     expect(persistedGermanText).toContain('DeliveryWay Auszahlung');
