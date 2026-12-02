@@ -1125,14 +1125,30 @@ describe('AdminReportsService', () => {
           {
             id: 'order-item-1',
             menuItemId: 'item-1',
-            menuItemName: 'Burger',
+            menuItemName: 'Deal component',
             variationId: null,
             variationName: null,
-            unitPrice: 1000,
+            unitPrice: 0,
             quantity: 1,
-            lineTotal: 1000,
+            lineTotal: 35.4,
             note: null,
-            snapshotModifiers: null,
+            snapshotModifiers: {
+              dealId: 'deal-1',
+              dealName: 'Family Deal',
+              dealSnapshotVersion: 1,
+              dealQuantity: 1,
+              dealUnitPrice: 35.4,
+              dealTotal: 35.4,
+              modifiers: [
+                {
+                  modifierId: 'paid-extra',
+                  name: 'Paid extras',
+                  quantity: 1,
+                  chargedQuantity: 1,
+                  unitPrice: 10.5,
+                },
+              ],
+            },
             createdAt: new Date('2026-05-12T09:55:00.000Z'),
           },
         ],
@@ -1145,7 +1161,7 @@ describe('AdminReportsService', () => {
     const service = new AdminReportsService(
       repository as never,
       undefined,
-      undefined,
+      { getDefaultCurrencyCode: jest.fn().mockResolvedValue('EUR') } as never,
       invoiceRecordsService as never,
     );
 
@@ -1168,6 +1184,15 @@ describe('AdminReportsService', () => {
     );
     expect(result.content.toString('utf8')).toContain('(50.00) Tj');
     expect(result.content.toString('utf8')).not.toContain('Payment Status');
+    expect(result.content.toString('utf8')).toContain('Family Deal');
+    expect(result.content.toString('utf8')).toContain('35.40 EUR');
+    expect(result.content.toString('utf8')).toContain('Paid extras');
+    expect(result.content.toString('utf8')).not.toContain(
+      'Deal component x1 @ 0.00',
+    );
+    expect(result.content.toString('utf8')).not.toContain(
+      'Restaurant GmbH · Main',
+    );
     expect(invoiceRecordsService.persist).toHaveBeenCalledWith(
       expect.objectContaining({
         invoiceNumber: 'INV-12345678',

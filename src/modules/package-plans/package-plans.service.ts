@@ -4587,20 +4587,24 @@ export class PackagePlansService {
     invoice: Awaited<
       ReturnType<PackagePlansService['buildWeeklyPayoutInvoice']>
     >,
+    locale: 'en' | 'de',
   ) {
+    const t = (en: string, de: string) => (locale === 'de' ? de : en);
+    const money = (value: number) =>
+      `${this.formatInvoiceMoney(value, locale)} ${invoice.totals.currency}`;
     return [
-      `Hi ${invoice.restaurant.name},`,
+      `${t('Hello', 'Guten Tag')} ${invoice.restaurant.name},`,
       '',
-      `Please find attached DeliveryWay payout invoice ${invoice.invoiceNumber}.`,
+      `${t('Please find attached DeliveryWay payout invoice', 'Anbei erhalten Sie die DeliveryWay-Auszahlungsabrechnung')} ${invoice.invoiceNumber}.`,
       '',
-      `Payout Period: ${this.formatInvoiceDate(invoice.period.from, invoice.restaurant.timezone)} - ${this.formatPayoutPeriodEnd(invoice.period.to, invoice.restaurant.timezone)}`,
-      `Gross Collected: ${this.formatInvoiceMoney(invoice.totals.grossAmount)} ${invoice.totals.currency}`,
-      `Platform Commission: ${this.formatInvoiceMoney(invoice.totals.platformCommissionAmount)} ${invoice.totals.currency}`,
-      `Restaurant-paid Transaction Fees: ${this.formatInvoiceMoney(invoice.totals.restaurantTransactionFeeAmount)} ${invoice.totals.currency}`,
-      `Monthly Fee Deducted: ${this.formatInvoiceMoney(invoice.totals.monthlyFeeDeductedAmount)} ${invoice.totals.currency}`,
-      `Monthly Fee Outstanding: ${this.formatInvoiceMoney(invoice.totals.monthlyFeeOutstandingAmount)} ${invoice.totals.currency}`,
-      `VAT (${invoice.totals.vatPercentage}%): ${this.formatInvoiceMoney(invoice.totals.vatAmount)} ${invoice.totals.currency}`,
-      `Restaurant Payout Due: ${this.formatInvoiceMoney(invoice.totals.restaurantPayoutAmount)} ${invoice.totals.currency}`,
+      `${t('Payout Period', 'Auszahlungszeitraum')}: ${this.formatInvoiceDate(invoice.period.from, invoice.restaurant.timezone, locale)} - ${this.formatPayoutPeriodEnd(invoice.period.to, invoice.restaurant.timezone, locale)}`,
+      `${t('Gross Collected', 'Brutto vereinnahmt')}: ${money(invoice.totals.grossAmount)}`,
+      `${t('Platform Commission', 'Plattformprovision')}: ${money(invoice.totals.platformCommissionAmount)}`,
+      `${t('Restaurant-paid Transaction Fees', 'Vom Restaurant getragene Transaktionsgebühren')}: ${money(invoice.totals.restaurantTransactionFeeAmount)}`,
+      `${t('Monthly Fee Deducted', 'Abgezogene Monatsgebühr')}: ${money(invoice.totals.monthlyFeeDeductedAmount)}`,
+      `${t('Monthly Fee Outstanding', 'Offene Monatsgebühr')}: ${money(invoice.totals.monthlyFeeOutstandingAmount)}`,
+      `${t('VAT', 'MwSt.')} (${invoice.totals.vatPercentage}%): ${money(invoice.totals.vatAmount)}`,
+      `${t('Restaurant Payout Due', 'Auszahlung an Restaurant')}: ${money(invoice.totals.restaurantPayoutAmount)}`,
       '',
       'DeliveryWay',
     ].join('\n');
@@ -4699,18 +4703,24 @@ export class PackagePlansService {
     const renderInvoice = invoice.lineItems.some((item) => !item.occurredAt)
       ? await this.enrichStoredPayoutInvoiceForRendering(invoice)
       : invoice;
+    const locale = this.readPayoutInvoiceLocale(invoice);
     if (
       typeof this.packagePlansRepository.claimPayoutInvoiceEmail !== 'function'
     ) {
       await this.mailerService.sendEmail(
         recipientEmail,
-        `DeliveryWay payout invoice ${invoice.invoiceNumber}`,
-        this.buildWeeklyPayoutInvoiceEmailBody(invoice),
+        locale === 'de'
+          ? `DeliveryWay Auszahlungsabrechnung ${invoice.invoiceNumber}`
+          : `DeliveryWay payout invoice ${invoice.invoiceNumber}`,
+        this.buildWeeklyPayoutInvoiceEmailBody(invoice, locale),
         {
           attachments: [
             {
               filename: `${invoice.invoiceNumber}.pdf`,
-              content: this.generateWeeklyPayoutInvoicePdf(renderInvoice),
+              content: this.generateWeeklyPayoutInvoicePdf(
+                renderInvoice,
+                locale,
+              ),
               contentType: 'application/pdf',
             },
           ],
@@ -4730,7 +4740,7 @@ export class PackagePlansService {
 
     try {
       fileName = `${invoice.invoiceNumber}.pdf`;
-      content = this.generateWeeklyPayoutInvoicePdf(renderInvoice);
+      content = this.generateWeeklyPayoutInvoicePdf(renderInvoice, locale);
     } catch (error) {
       await this.packagePlansRepository.markPayoutInvoiceEmailFailed({
         outboxId: claimed.id,
@@ -4761,8 +4771,10 @@ export class PackagePlansService {
     try {
       await this.mailerService.sendEmail(
         deliveryRecipient,
-        `DeliveryWay payout invoice ${invoice.invoiceNumber}`,
-        this.buildWeeklyPayoutInvoiceEmailBody(invoice),
+        locale === 'de'
+          ? `DeliveryWay Auszahlungsabrechnung ${invoice.invoiceNumber}`
+          : `DeliveryWay payout invoice ${invoice.invoiceNumber}`,
+        this.buildWeeklyPayoutInvoiceEmailBody(invoice, locale),
         {
           attachments: [
             {
@@ -5371,6 +5383,13 @@ export class PackagePlansService {
 
   private formatSubscriptionDocumentType(documentType: string) {
     return documentType === 'CREDIT_NOTE' ? 'Credit Note' : 'Invoice';
+  }
+
+  private readPayoutInvoiceLocale(invoice: unknown): 'en' | 'de' {
+    if (!invoice || typeof invoice !== 'object' || Array.isArray(invoice)) {
+      return 'en';
+    }
+    return (invoice as { locale?: unknown }).locale === 'de' ? 'de' : 'en';
   }
 
   private formatInvoiceMoney(

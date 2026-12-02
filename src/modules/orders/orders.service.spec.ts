@@ -5633,9 +5633,9 @@ describe('OrdersService - response mapping', () => {
         dealId: 'deal-1',
         dealName: 'Family Feast',
         quantity: 1,
-        dealUnitPrice: 700,
-        dealTotal: 700,
-        dealSnapshotComplete: true,
+        dealUnitPrice: null,
+        dealTotal: null,
+        dealSnapshotComplete: false,
         lineTotal: 800,
         items: [expect.objectContaining({ id: 'deal-item-1' })],
       }),
@@ -7390,7 +7390,7 @@ describe('OrdersService - wallet payment', () => {
       isActiveFixedPriceDealItem: jest.fn().mockResolvedValue(true),
       getActiveFixedPriceDealPricing: jest.fn().mockResolvedValue({
         dealId: 'deal-1',
-        fixedPrice: new Prisma.Decimal(13.9),
+        fixedPrice: new Prisma.Decimal(24.9),
         menuItemIds: ['menu-1', 'menu-2'],
       }),
     };
@@ -7403,7 +7403,7 @@ describe('OrdersService - wallet payment', () => {
               name: 'Cheese',
               priceDelta: new Prisma.Decimal(1.55),
               itemPriceOverrides: [
-                { menuItemId, priceDelta: new Prisma.Decimal(2) },
+                { menuItemId, priceDelta: new Prisma.Decimal(5.25) },
               ],
               variationPriceOverrides: [],
             },
@@ -7527,33 +7527,37 @@ describe('OrdersService - wallet payment', () => {
       },
     );
 
-    expect(result.data.subtotal).toBe(17.9);
+    expect(result.data.subtotal).toBe(35.4);
     expect(result.data.items).toEqual([
       expect.objectContaining({
         menuItemId: 'menu-1',
         dealId: 'deal-1',
-        lineTotal: 8.95,
+        lineTotal: 17.7,
+        dealUnitPrice: 35.4,
+        dealTotal: 35.4,
         snapshotModifiers: [
           expect.objectContaining({
             modifierId: 'modifier-cheese',
-            unitPrice: 2,
+            unitPrice: 5.25,
           }),
         ],
       }),
       expect.objectContaining({
         menuItemId: 'menu-2',
         dealId: 'deal-1',
-        lineTotal: 8.95,
+        lineTotal: 17.7,
+        dealUnitPrice: 35.4,
+        dealTotal: 35.4,
         snapshotModifiers: [
           expect.objectContaining({
             modifierId: 'modifier-cheese',
-            unitPrice: 2,
+            unitPrice: 5.25,
           }),
         ],
       }),
     ]);
     expect(calculateQuoteBenefits).toHaveBeenCalledWith(
-      expect.objectContaining({ subtotal: new Prisma.Decimal(17.9) }),
+      expect.objectContaining({ subtotal: new Prisma.Decimal(35.4) }),
     );
   });
 

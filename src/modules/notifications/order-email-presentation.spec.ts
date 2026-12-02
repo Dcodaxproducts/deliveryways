@@ -59,9 +59,17 @@ const items: OrderEmailItem[] = [
     menuItemName: 'Soup',
     variationName: null,
     quantity: 1,
-    lineTotal: 12,
+    lineTotal: 35.4,
     note: 'Hot',
-    snapshotModifiers: completeDeal('deal-b', 'Lunch Deal', 1, 12),
+    snapshotModifiers: completeDeal('deal-b', 'Lunch Deal', 1, 35.4, [
+      {
+        modifierId: 'paid-lunch',
+        name: 'Paid extras',
+        quantity: 1,
+        chargedQuantity: 1,
+        unitPrice: 10.5,
+      },
+    ]),
   },
   {
     menuItemName: 'Burger',
@@ -105,9 +113,45 @@ describe('formatOrderEmailItems', () => {
     expect(text).toContain('Extra cheese × 2 (+3.00 EUR)');
     expect(text).toContain('Ice (included)');
     expect(text.match(/1 × Burger — 8\.00 EUR/g)).toHaveLength(2);
-    expect(text).toContain('[DEAL] 1 × Lunch Deal — 12.00 EUR');
+    expect(text.match(/\[DEAL\] 1 × Lunch Deal — 35\.40 EUR/g)).toHaveLength(1);
+    expect(text).toContain('Paid extras (+10.50 EUR)');
     expect(text).toContain('legacy deal snapshot: legacy');
     expect(text).not.toContain('2 × Pizza (Large) — 24.00 EUR');
+  });
+
+  it('falls back to charged component totals when a legacy deal snapshot omits paid modifiers', () => {
+    const text = formatOrderEmailItems({
+      items: [
+        {
+          menuItemName: 'Legacy paid component',
+          variationName: null,
+          quantity: 1,
+          lineTotal: 35.4,
+          note: null,
+          snapshotModifiers: completeDeal(
+            'legacy-paid',
+            'Legacy Deal',
+            1,
+            24.9,
+            [
+              {
+                modifierId: 'legacy-extra',
+                name: 'Paid extras',
+                quantity: 1,
+                chargedQuantity: 1,
+                unitPrice: 10.5,
+              },
+            ],
+          ),
+        },
+      ],
+      locale: 'en',
+      currency: 'EUR',
+    }).join('\n');
+
+    expect(text).toContain('Legacy paid component — 35.40 EUR');
+    expect(text).toContain('legacy deal snapshot: legacy-paid');
+    expect(text).not.toContain('[DEAL] 1 × Legacy Deal — 24.90 EUR');
   });
 
   it('localizes German labels and amounts without changing quantity semantics', () => {

@@ -18,6 +18,7 @@ import { GlobalSettingsService } from '../global-settings/global-settings.servic
 import { restaurantLocalDayBoundary } from '../../common/utils/local-day-boundary';
 import { UserRoleEnum } from '../../common/enums';
 import { InvoicePdfBuilder } from '../../common/pdf/invoice-pdf.builder';
+import { formatOrderPresentationItems } from '../../common/presentation/order-item-presentation';
 import { InvoiceRecordsService } from '../invoices/invoice-records.service';
 import { PackagePlansService } from '../package-plans/package-plans.service';
 import {
@@ -1074,10 +1075,10 @@ export class AdminReportsService {
 
     return InvoicePdfBuilder.build({
       title: `${copy.title} ${summary.invoiceNumber}`,
-      subtitle: `${summary.restaurant.name} · ${summary.branch.name}`,
+      subtitle: `${copy.orderId}: ${summary.orderId}`,
       invoiceNumber: summary.invoiceNumber,
       issuedAt: summary.issuedAt,
-      brandName: business.name,
+      brandName: 'DeliveryWay',
       labels: {
         invoiceNumber: copy.invoiceNumber,
         issued: copy.issued,
@@ -1113,10 +1114,11 @@ export class AdminReportsService {
         },
         {
           title: copy.items,
-          rows: summary.items.map(
-            (item) =>
-              `${item.menuItemName}${item.variationName ? ` (${item.variationName})` : ''} x${item.quantity} @ ${this.formatMoney(item.unitPrice)}${item.depositAmount > 0 ? ` + ${copy.deposit} ${this.formatMoney(item.depositAmount)}` : ''} = ${this.formatMoney(item.lineTotal)}`,
-          ),
+          rows: formatOrderPresentationItems({
+            items: summary.items,
+            locale,
+            currency: summary.payment.currency,
+          }),
         },
         {
           title: copy.totals,

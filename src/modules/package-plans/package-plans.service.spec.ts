@@ -2358,6 +2358,15 @@ describe('PackagePlansService', () => {
     expect(germanText).toContain('Pizza House');
     expect(germanText).toContain('Details zur Bestellauszahlung');
     expect(germanText).not.toContain('Order Payout Details');
+
+    const persistedGermanPdf = await service.generateStoredInvoicePdf(
+      GeneratedInvoiceKind.WEEKLY_PAYOUT,
+      { ...(snapshot as Prisma.JsonObject), locale: 'de' },
+    );
+    const persistedGermanText = persistedGermanPdf.toString('utf8');
+    expect(persistedGermanText).toContain('DeliveryWay Auszahlung');
+    expect(persistedGermanText).toContain('Auszahlungsabrechnung');
+    expect(persistedGermanText).not.toContain('Order Payout Details');
   });
 
   it('preserves confirmed paid card orders through immutable snapshot and PDF rendering', async () => {

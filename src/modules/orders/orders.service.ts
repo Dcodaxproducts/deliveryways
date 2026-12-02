@@ -2114,8 +2114,18 @@ export class OrdersService {
       (sum, group) => sum + group.quantity,
       0,
     );
-    const dealTotal = pricing.fixedPrice
-      .mul(totalDealQuantity)
+    const dealTotal = dealGroups
+      .reduce(
+        (total, dealGroup) =>
+          dealGroup.entries.reduce((groupTotal, entry) => {
+            const line = lines[entry.index];
+            const chargedUnitTotal = this.sumQuoteLineModifierUnitTotal(line)
+              .plus(line.depositAmount)
+              .mul(entry.quantity);
+            return groupTotal.plus(chargedUnitTotal);
+          }, total),
+        pricing.fixedPrice.mul(totalDealQuantity),
+      )
       .toDecimalPlaces(2);
 
     for (const dealGroup of dealGroups) {
@@ -2178,7 +2188,7 @@ export class OrdersService {
       return {
         ...line,
         dealQuantity: totalDealQuantity,
-        dealUnitPrice: pricing.fixedPrice.toDecimalPlaces(2),
+        dealUnitPrice: dealTotal.div(totalDealQuantity).toDecimalPlaces(2),
         dealTotal,
         unitPrice,
         lineTotal,
@@ -2783,6 +2793,11 @@ export class OrdersService {
         menuItemId: line.menuItemId,
         menuItemName: line.menuItemName,
         dealId: line.dealId,
+        dealName: line.dealName ?? null,
+        dealQuantity: line.dealQuantity ?? null,
+        dealUnitPrice:
+          line.dealUnitPrice !== undefined ? Number(line.dealUnitPrice) : null,
+        dealTotal: line.dealTotal !== undefined ? Number(line.dealTotal) : null,
         variationId: line.variationId,
         variationName: line.variationName,
         quantity: line.quantity,
@@ -5468,6 +5483,19 @@ export class OrdersService {
         lineTotal: displayItem.lineTotal,
         items: [displayItem],
       });
+    }
+
+    for (const displayItem of displayItems) {
+      if (
+        displayItem.type === 'DEAL' &&
+        displayItem.dealSnapshotComplete &&
+        displayItem.dealTotal !== null &&
+        Math.abs(displayItem.dealTotal - displayItem.lineTotal) > 0.005
+      ) {
+        displayItem.dealUnitPrice = null;
+        displayItem.dealTotal = null;
+        displayItem.dealSnapshotComplete = false;
+      }
     }
 
     return displayItems;
