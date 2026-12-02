@@ -1033,6 +1033,62 @@ describe('AdminReportsService', () => {
     );
   });
 
+  it('downloads historical payout snapshots with one bounded invoice lookup', async () => {
+    const invoice = {
+      id: 'payout-history-1',
+      invoiceNumber: 'WPO-INV-1',
+      kind: 'WEEKLY_PAYOUT',
+      status: 'ISSUED',
+      tenantId: 'tenant-1',
+      restaurantId: 'restaurant-1',
+      branchId: null,
+      orderId: null,
+      snapshot: { locale: 'de', lineItems: [] },
+    };
+    const repository = {
+      findGeneratedInvoiceById: jest.fn().mockResolvedValue(invoice),
+    };
+    const invoiceRecordsService = {
+      recordDownload: jest.fn().mockResolvedValue(undefined),
+    };
+    const packagePlansService = {
+      generateStoredInvoicePdf: jest.fn().mockResolvedValue(Buffer.from('pdf')),
+    };
+    const service = new AdminReportsService(
+      repository as never,
+      undefined,
+      undefined,
+      invoiceRecordsService as never,
+      packagePlansService as never,
+    );
+
+    await service.downloadGeneratedInvoicePdf(
+      {
+        uid: 'business-1',
+        tid: 'tenant-1',
+        rid: 'restaurant-1',
+        role: 'BUSINESS_ADMIN',
+      } as never,
+      invoice.id,
+      { locale: 'en' },
+    );
+
+    expect(repository.findGeneratedInvoiceById).toHaveBeenCalledTimes(1);
+    expect(repository.findGeneratedInvoiceById).toHaveBeenCalledWith(
+      { tenantId: 'tenant-1', restaurantId: 'restaurant-1' },
+      invoice.id,
+    );
+    expect(packagePlansService.generateStoredInvoicePdf).toHaveBeenCalledTimes(
+      1,
+    );
+    expect(packagePlansService.generateStoredInvoicePdf).toHaveBeenCalledWith(
+      'WEEKLY_PAYOUT',
+      invoice.snapshot,
+      'en',
+    );
+    expect(invoiceRecordsService.recordDownload).toHaveBeenCalledTimes(1);
+  });
+
   it('does not expose a generated invoice outside the actor scope', async () => {
     const repository = {
       findGeneratedInvoiceById: jest.fn().mockResolvedValue(null),

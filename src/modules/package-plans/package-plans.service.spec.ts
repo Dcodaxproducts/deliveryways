@@ -2397,6 +2397,88 @@ describe('PackagePlansService', () => {
     expect(persistedGermanText).not.toContain('Order Payout Details');
   });
 
+  it('renders legacy historical payout snapshots deterministically without live lookups', async () => {
+    const snapshot = JSON.parse(
+      JSON.stringify(legacyAmericanCornerPayoutSnapshot),
+    ) as Prisma.JsonObject;
+    delete snapshot.platformLegalAddress;
+    const lineItems = snapshot.lineItems as Prisma.JsonObject[];
+    lineItems[0].occurredAt = null;
+
+    const findPayoutInvoiceDisplayScope = jest.fn().mockResolvedValue({
+      branches: [{ name: 'Current mutable branch' }],
+    });
+    const findPayoutInvoiceOrderTimestamps = jest.fn().mockResolvedValue([
+      {
+        id: lineItems[0].orderId,
+        paidAt: new Date('2030-01-02T03:04:00.000Z'),
+        deliveredAt: null,
+        orderTime: null,
+        createdAt: new Date('2030-01-02T03:00:00.000Z'),
+      },
+    ]);
+    const repository = {
+      findPayoutInvoiceDisplayScope,
+      findPayoutInvoiceOrderTimestamps,
+    };
+    const getSettings = jest.fn().mockResolvedValue({
+      data: { landingPageSettings: { address: 'Current Legal Address One' } },
+    });
+    const service = new PackagePlansService(repository as never, undefined, {
+      getSettings,
+    } as never);
+
+    const firstEnglish = await service.generateStoredInvoicePdf(
+      GeneratedInvoiceKind.WEEKLY_PAYOUT,
+      snapshot,
+      'en',
+    );
+
+    findPayoutInvoiceOrderTimestamps.mockResolvedValue([
+      {
+        id: lineItems[0].orderId,
+        paidAt: new Date('2040-05-06T07:08:00.000Z'),
+        deliveredAt: null,
+        orderTime: null,
+        createdAt: new Date('2040-05-06T07:00:00.000Z'),
+      },
+    ]);
+    getSettings.mockResolvedValue({
+      data: { landingPageSettings: { address: 'Current Legal Address Two' } },
+    });
+
+    const secondEnglish = await service.generateStoredInvoicePdf(
+      GeneratedInvoiceKind.WEEKLY_PAYOUT,
+      snapshot,
+      'en',
+    );
+    const german = await service.generateStoredInvoicePdf(
+      GeneratedInvoiceKind.WEEKLY_PAYOUT,
+      snapshot,
+      'de',
+    );
+    const withStoredLegalIdentity = await service.generateStoredInvoicePdf(
+      GeneratedInvoiceKind.WEEKLY_PAYOUT,
+      { ...snapshot, platformLegalAddress: 'Snapshot Legal Identity' },
+      'en',
+    );
+    const englishText = firstEnglish.toString('utf8');
+    const germanText = german.toString('utf8');
+
+    expect(secondEnglish.equals(firstEnglish)).toBe(true);
+    expect(englishText).toContain('Not recorded');
+    expect(germanText).toContain('Nicht erfasst');
+    expect(englishText).not.toContain('Current Legal Address');
+    expect(englishText).not.toContain('02.01.2030');
+    expect(englishText).not.toContain('06.05.2040');
+    expect(withStoredLegalIdentity.toString('utf8')).toContain(
+      'Snapshot Legal Identity',
+    );
+    expect(findPayoutInvoiceDisplayScope).not.toHaveBeenCalled();
+    expect(findPayoutInvoiceOrderTimestamps).not.toHaveBeenCalled();
+    expect(getSettings).not.toHaveBeenCalled();
+  });
+
   it('preserves confirmed paid card orders through immutable snapshot and PDF rendering', async () => {
     const repository = {
       findRestaurantPayoutScope: jest.fn().mockResolvedValue({

@@ -1187,7 +1187,7 @@ export class PackagePlansService {
     };
   }
 
-  async generateStoredInvoicePdf(
+  generateStoredInvoicePdf(
     kind: GeneratedInvoiceKind,
     snapshot: Prisma.JsonValue,
     requestedLocale?: 'en' | 'de',
@@ -1243,16 +1243,14 @@ export class PackagePlansService {
         },
       };
 
-      return this.generateSubscriptionInvoicePdf(hydratedInvoice);
+      return Promise.resolve(
+        this.generateSubscriptionInvoicePdf(hydratedInvoice),
+      );
     }
 
     if (kind === GeneratedInvoiceKind.WEEKLY_PAYOUT) {
       const hydratedInvoice = this.hydrateStoredPayoutInvoiceSnapshot(
         snapshot,
-        true,
-      );
-      const enrichedInvoice = await this.enrichStoredPayoutInvoiceForRendering(
-        hydratedInvoice,
         true,
       );
 
@@ -1261,9 +1259,11 @@ export class PackagePlansService {
         (hydratedInvoice.locale === 'en' || hydratedInvoice.locale === 'de')
           ? hydratedInvoice.locale
           : undefined;
-      return this.generateWeeklyPayoutInvoicePdf(
-        enrichedInvoice,
-        requestedLocale ?? persistedLocale ?? 'en',
+      return Promise.resolve(
+        this.generateWeeklyPayoutInvoicePdf(
+          hydratedInvoice,
+          requestedLocale ?? persistedLocale ?? 'en',
+        ),
       );
     }
 
@@ -4229,11 +4229,13 @@ export class PackagePlansService {
           ],
           rows: invoice.lineItems.map((item) => [
             item.orderId,
-            this.formatInvoiceDateTime(
-              item.occurredAt,
-              invoice.restaurant.timezone,
-              locale,
-            ),
+            item.occurredAt
+              ? this.formatInvoiceDateTime(
+                  item.occurredAt,
+                  invoice.restaurant.timezone,
+                  locale,
+                )
+              : t('Not recorded', 'Nicht erfasst'),
             this.formatPayoutPaymentMethod(item.paymentMethod, locale),
             this.formatInvoiceMoney(item.totalOrderAmount, locale),
           ]),
