@@ -3426,12 +3426,23 @@ export class PackagePlansService {
       servicePeriod,
       commissionOrders,
     );
-    const monthlyBillingHistory = subscription.restaurantId
-      ? await this.listMonthlyBillingHistory(
-          subscription.restaurantId,
-          billingMonths,
-        )
-      : new Map<string, MonthlyBillingHistory>();
+    const [monthlyBillingHistory, billingAddresses] = await Promise.all([
+      subscription.restaurantId
+        ? this.listMonthlyBillingHistory(
+            subscription.restaurantId,
+            billingMonths,
+          )
+        : Promise.resolve(new Map<string, MonthlyBillingHistory>()),
+      subscription.restaurantId &&
+      typeof this.packagePlansRepository.findSubscriptionInvoiceAddress ===
+        'function'
+        ? this.packagePlansRepository.findSubscriptionInvoiceAddress(
+            subscription.tenantId,
+            subscription.restaurantId,
+            subscription.restaurant?.branches?.[0]?.id,
+          )
+        : Promise.resolve([]),
+    ]);
 
     return this.toSubscriptionInvoice(
       subscription,
@@ -3441,6 +3452,7 @@ export class PackagePlansService {
       deductions,
       payoutActivity,
       monthlyBillingHistory,
+      billingAddresses,
     );
   }
 
@@ -3452,6 +3464,9 @@ export class PackagePlansService {
     deductions: SubscriptionDeduction[],
     payoutActivity: SubscriptionPayoutActivity[],
     monthlyBillingHistory: Map<string, MonthlyBillingHistory>,
+    billingAddresses: Awaited<
+      ReturnType<PackagePlansRepository['findSubscriptionInvoiceAddress']>
+    >,
   ) {
     const subscriptionFeeAmount = new Prisma.Decimal(plan.planPrice)
       .toDecimalPlaces(2)
@@ -3499,11 +3514,7 @@ export class PackagePlansService {
     )
       .toDecimalPlaces(2)
       .toNumber();
-    const hasWeeklyPayoutDeductions =
-      weeklyCommissionDeductedAmount > 0 || weeklyMonthlyFeeDeductedAmount > 0;
-    const onlinePaymentCreditAmount = hasWeeklyPayoutDeductions
-      ? 0
-      : onlinePaymentCollectedAmount;
+    const onlinePaymentCreditAmount = onlinePaymentCollectedAmount;
     const adjustmentItems = this.toInvoiceDeductionItems(
       deductions,
       plan.currency,
@@ -3527,9 +3538,7 @@ export class PackagePlansService {
         subscriptionFeeAmount +
         transactionFeeAmount +
         additionalChargeAmount -
-        deductionAmount -
-        weeklyCommissionDeductedAmount -
-        weeklyMonthlyFeeDeductedAmount
+        deductionAmount
       ).toFixed(2),
     );
     const vatAmount = Number(
@@ -3558,24 +3567,6 @@ export class PackagePlansService {
         quantity: commissionOrders.length,
         unitPrice: transactionFeeAmount,
         amount: transactionFeeAmount,
-      });
-    }
-
-    if (weeklyMonthlyFeeDeductedAmount > 0) {
-      lineItems.push({
-        description: 'Monthly fee withheld from weekly payouts',
-        quantity: 1,
-        unitPrice: -weeklyMonthlyFeeDeductedAmount,
-        amount: -weeklyMonthlyFeeDeductedAmount,
-      });
-    }
-
-    if (weeklyCommissionDeductedAmount > 0) {
-      lineItems.push({
-        description: 'Commission withheld from weekly payouts',
-        quantity: 1,
-        unitPrice: -weeklyCommissionDeductedAmount,
-        amount: -weeklyCommissionDeductedAmount,
       });
     }
 
@@ -3614,7 +3605,11 @@ export class PackagePlansService {
             name: subscription.restaurant.name,
             slug: subscription.restaurant.slug,
             billingEmail: this.resolveRestaurantBillingEmail(subscription),
-            address: this.resolveRestaurantBillingAddress(subscription),
+            ownerName: this.resolveRestaurantOwnerName(subscription),
+            address: this.resolveRestaurantBillingAddress(
+              subscription,
+              billingAddresses,
+            ),
             taxNumber: this.resolveRestaurantTaxNumber(subscription),
           }
         : null,
@@ -3912,13 +3907,62 @@ export class PackagePlansService {
     return this.resolveApprovedBusinessOwnerEmail(subscription.tenant);
   }
 
+  private resolveRestaurantOwnerName(subscription: TenantSubscriptionDetails) {
+    const profiles = [
+      subscription.tenant.owner?.profile,
+      subscription.restaurant?.branches?.[0]?.manager?.profile,
+      subscription.restaurant?.branches?.[0]?.users?.[0]?.profile,
+    ];
+
+    for (const profile of profiles) {
+      const name = [profile?.firstName, profile?.lastName]
+        .filter((part): part is string => Boolean(part?.trim()))
+        .join(' ')
+        .trim();
+      if (name) return name;
+    }
+
+    return null;
+  }
+
   private resolveRestaurantBillingAddress(
     subscription: TenantSubscriptionDetails,
+    addresses: Awaited<
+      ReturnType<PackagePlansRepository['findSubscriptionInvoiceAddress']>
+    >,
   ) {
     if (!subscription.restaurant) return null;
-    return this.resolveRestaurantAddressFromSettings(
-      subscription.restaurant.settings,
+    const mainBranch = subscription.restaurant.branches?.[0];
+    const address =
+      addresses.find((item) => item.referenceId === mainBranch?.id) ??
+      addresses.find(
+        (item) => item.referenceId === subscription.restaurant?.id,
+      );
+    if (address) {
+      const houseNumber = this.resolveAddressHouseNumber(address.area);
+      return formatInvoiceAddress(
+        {
+          ...address,
+          houseNumber,
+          area: houseNumber ? null : address.area,
+        },
+        'de',
+      );
+    }
+
+    return (
+      this.resolveRestaurantAddressFromSettings(mainBranch?.settings ?? null) ??
+      this.resolveRestaurantAddressFromSettings(
+        subscription.restaurant.settings,
+      )
     );
+  }
+
+  private resolveAddressHouseNumber(area: string | null) {
+    const value = area?.trim();
+    return value && /^\d+[a-zA-Z]?(?:[-/]\d+[a-zA-Z]?)?$/.test(value)
+      ? value
+      : null;
   }
 
   private resolveRestaurantTaxNumber(subscription: TenantSubscriptionDetails) {
@@ -4017,50 +4061,59 @@ export class PackagePlansService {
   ) {
     const rows = [
       [
-        'Subscription Fee',
-        this.formatInvoiceMoney(invoice.totals.subscriptionFeeAmount),
+        'Abonnementgebühr',
+        this.formatInvoiceMoney(invoice.totals.subscriptionFeeAmount, 'de'),
       ],
       [
-        'Commission Fee',
-        this.formatInvoiceMoney(invoice.totals.transactionFeeAmount),
+        'Provisionsgebühr',
+        this.formatInvoiceMoney(invoice.totals.transactionFeeAmount, 'de'),
       ],
     ];
 
     for (const item of invoice.additionalCharges) {
       rows.push([
         item.source === SubscriptionAdjustmentSource.MODULE
-          ? `Module Fee: ${item.title}`
-          : `Additional Charge: ${item.title}`,
-        this.formatInvoiceMoney(item.amount),
+          ? `Modulgebühr: ${item.title}`
+          : `Zusätzliche Gebühr: ${item.title}`,
+        this.formatInvoiceMoney(item.amount, 'de'),
       ]);
     }
 
     for (const item of invoice.deductions) {
       rows.push([
-        `Credit: ${item.title}`,
-        `-${this.formatInvoiceMoney(item.amount)}`,
+        `Gutschrift: ${item.title}`,
+        `-${this.formatInvoiceMoney(item.amount, 'de')}`,
       ]);
     }
 
     rows.push(
-      ['Subtotal', this.formatInvoiceMoney(invoice.totals.subtotal)],
+      ['Zwischensumme', this.formatInvoiceMoney(invoice.totals.subtotal, 'de')],
       [
-        `VAT (${invoice.totals.vatPercentage}%)`,
-        this.formatInvoiceMoney(invoice.totals.vatAmount),
+        `MwSt. (${invoice.totals.vatPercentage}%)`,
+        this.formatInvoiceMoney(invoice.totals.vatAmount, 'de'),
       ],
-      ['Fees Total', this.formatInvoiceMoney(invoice.totals.totalFeesAmount)],
       [
-        'Online Payment Credit',
-        `-${this.formatInvoiceMoney(invoice.totals.onlinePaymentCreditAmount)}`,
+        'Gebühren gesamt',
+        this.formatInvoiceMoney(invoice.totals.totalFeesAmount, 'de'),
+      ],
+      [
+        'Gutschrift aus Online-Zahlungen',
+        invoice.totals.onlinePaymentCreditAmount === 0
+          ? this.formatInvoiceMoney(0, 'de')
+          : `-${this.formatInvoiceMoney(
+              invoice.totals.onlinePaymentCreditAmount,
+              'de',
+            )}`,
       ],
       [
         invoice.documentType === 'CREDIT_NOTE'
-          ? 'Credit Note Amount'
-          : 'Invoice Amount Due',
+          ? 'Gutschriftsbetrag'
+          : 'Fälliger Rechnungsbetrag',
         this.formatInvoiceMoney(
           invoice.documentType === 'CREDIT_NOTE'
             ? invoice.totals.creditAmount
             : invoice.totals.amountDue,
+          'de',
         ),
       ],
     );
@@ -4084,57 +4137,83 @@ export class PackagePlansService {
       ReturnType<PackagePlansService['buildSubscriptionInvoice']>
     >,
   ) {
+    const documentLabel =
+      invoice.documentType === 'CREDIT_NOTE' ? 'Gutschrift' : 'Rechnung';
     return InvoicePdfBuilder.build({
-      title: `${this.formatSubscriptionDocumentType(invoice.documentType)} ${invoice.invoiceNumber}`,
+      title: `DeliveryWay ${documentLabel} ${invoice.invoiceNumber}`,
       subtitle: invoice.packagePlan.name,
       invoiceNumber: invoice.invoiceNumber,
       issuedAt: invoice.issuedAt,
       brandName: invoice.restaurant?.name ?? invoice.tenant.name,
       headerLines: this.deliveryWaysCompanyHeaderLines(),
+      labels: {
+        invoiceNumber: 'Rechnungsnummer',
+        issued: 'Ausgestellt',
+        footer: 'Erstellt von DeliveryWay',
+        page: 'Seite',
+        of: 'von',
+      },
       meta: [
-        { label: 'Due Date', value: this.formatInvoiceDate(invoice.dueAt) },
         {
-          label: 'Service From',
-          value: this.formatInvoiceDate(invoice.servicePeriod.from),
+          label: 'Fälligkeitsdatum',
+          value: this.formatInvoiceDate(invoice.dueAt, 'UTC', 'de'),
         },
         {
-          label: 'Service To',
-          value: this.formatInvoiceDate(invoice.servicePeriod.to),
+          label: 'Leistungszeitraum von',
+          value: this.formatInvoiceDate(
+            invoice.servicePeriod.from,
+            'UTC',
+            'de',
+          ),
         },
         {
-          label: 'Billing Cycle',
-          value: this.formatInvoiceLabel(invoice.packagePlan.billingInterval),
+          label: 'Leistungszeitraum bis',
+          value: this.formatInvoiceDate(invoice.servicePeriod.to, 'UTC', 'de'),
         },
-        { label: 'Invoice Payment Status', value: invoice.paymentStatus },
-        { label: 'Currency', value: invoice.totals.currency },
+        {
+          label: 'Abrechnungszyklus',
+          value: this.formatGermanInvoiceStatus(
+            invoice.packagePlan.billingInterval,
+          ),
+        },
+        {
+          label: 'Zahlungsstatus der Rechnung',
+          value: this.formatGermanInvoiceStatus(invoice.paymentStatus),
+        },
+        { label: 'Währung', value: invoice.totals.currency },
       ],
       sections: [
         {
-          title: 'Billed To',
+          title: 'Rechnungsempfänger',
           rows: [
-            `Restaurant: ${invoice.restaurant?.name ?? 'N/A'}`,
-            `Tenant: ${invoice.tenant.name}`,
-            `Email: ${invoice.restaurant?.billingEmail ?? 'N/A'}`,
-            `Address: ${invoice.restaurant?.address ?? 'N/A'}`,
-            `Tax ID: ${invoice.restaurant?.taxNumber ?? 'N/A'}`,
+            `Restaurant: ${invoice.restaurant?.name ?? 'k. A.'}`,
+            `Mandant: ${invoice.tenant.name}`,
+            `Inhaber: ${invoice.restaurant?.ownerName ?? 'k. A.'}`,
+            `E-Mail: ${invoice.restaurant?.billingEmail ?? 'k. A.'}`,
+            `Adresse: ${invoice.restaurant?.address ?? 'k. A.'}`,
+            `Steuernummer: ${invoice.restaurant?.taxNumber ?? 'k. A.'}`,
           ],
         },
         {
-          title: 'Settlement',
+          title: 'Abrechnung',
           tables: [
             {
               columns: [
-                { header: 'Description', width: 320 },
-                { header: `Amount (${invoice.totals.currency})`, width: 140 },
+                { header: 'Beschreibung', width: 320 },
+                {
+                  header: `Betrag (${invoice.totals.currency})`,
+                  width: 140,
+                  align: 'right',
+                },
               ],
               rows: this.buildSubscriptionSettlementRows(invoice),
             },
           ],
           rows: [
             invoice.documentType === 'CREDIT_NOTE'
-              ? `Credit Note Amount: ${this.formatInvoiceMoney(invoice.totals.creditAmount)} ${invoice.totals.currency} remaining credit owed to the restaurant after DeliveryWay fees are deducted.`
-              : `Invoice Amount Due: ${this.formatInvoiceMoney(invoice.totals.amountDue)} ${invoice.totals.currency}`,
-            invoice.note ? `Note: ${invoice.note}` : 'Note: N/A',
+              ? `Gutschriftsbetrag: ${this.formatInvoiceMoney(invoice.totals.creditAmount, 'de')} ${invoice.totals.currency}. Verbleibendes Guthaben zugunsten des Restaurants nach Abzug der DeliveryWay-Gebühren.`
+              : `Fälliger Rechnungsbetrag: ${this.formatInvoiceMoney(invoice.totals.amountDue, 'de')} ${invoice.totals.currency}`,
+            invoice.note ? `Hinweis: ${invoice.note}` : 'Hinweis: k. A.',
           ],
         },
         this.buildSubscriptionOrderBreakdownSection(invoice),
@@ -4151,38 +4230,42 @@ export class PackagePlansService {
     const activity = invoice.payoutActivity;
     if (activity.requests.length === 0) {
       return {
-        title: 'Payout Activity',
-        rows: ['No payout request activity for this service period.'],
+        title: 'Auszahlungsaktivität',
+        rows: [
+          'Keine Auszahlungsanfragen für diesen Leistungszeitraum vorhanden.',
+        ],
       };
     }
 
     return {
-      title: 'Payout Activity',
+      title: 'Auszahlungsaktivität',
       pageBreakBefore: true,
       rows: [
-        `Requested: ${activity.summary.requestedCount} (${this.formatInvoiceMoney(activity.summary.requestedAmount)} ${activity.currency})`,
-        `Approved: ${activity.summary.approvedCount} (${this.formatInvoiceMoney(activity.summary.approvedAmount)} ${activity.currency})`,
-        `Rejected: ${activity.summary.rejectedCount} (${this.formatInvoiceMoney(activity.summary.rejectedAmount)} ${activity.currency})`,
-        `Paid: ${activity.summary.paidCount} (${this.formatInvoiceMoney(activity.summary.paidAmount)} ${activity.currency})`,
-        'Payout activity is informational and does not change the invoice amount due.',
+        `Angefragt: ${activity.summary.requestedCount} (${this.formatInvoiceMoney(activity.summary.requestedAmount, 'de')} ${activity.currency})`,
+        `Genehmigt: ${activity.summary.approvedCount} (${this.formatInvoiceMoney(activity.summary.approvedAmount, 'de')} ${activity.currency})`,
+        `Abgelehnt: ${activity.summary.rejectedCount} (${this.formatInvoiceMoney(activity.summary.rejectedAmount, 'de')} ${activity.currency})`,
+        `Ausgezahlt: ${activity.summary.paidCount} (${this.formatInvoiceMoney(activity.summary.paidAmount, 'de')} ${activity.currency})`,
+        'Die Auszahlungsaktivität dient nur zur Information und ändert den fälligen Rechnungsbetrag nicht.',
       ],
       tables: [
         {
           columns: [
-            { header: 'Request', width: 90 },
-            { header: 'Requested', width: 80 },
+            { header: 'Anfrage', width: 90 },
+            { header: 'Angefragt', width: 80 },
             { header: 'Status', width: 65 },
-            { header: 'Paid', width: 80 },
-            { header: `Amount (${activity.currency})`, width: 85 },
-            { header: 'Reference', width: 100 },
+            { header: 'Ausgezahlt', width: 80 },
+            { header: `Betrag (${activity.currency})`, width: 85 },
+            { header: 'Referenz', width: 100 },
           ],
           rows: activity.requests.map((request) => [
             request.id,
-            this.formatInvoiceDate(request.requestedAt),
-            this.formatInvoiceLabel(request.status),
-            request.paidAt ? this.formatInvoiceDate(request.paidAt) : 'N/A',
-            this.formatInvoiceMoney(request.amount),
-            request.paymentReference ?? 'N/A',
+            this.formatInvoiceDate(request.requestedAt, 'UTC', 'de'),
+            this.formatGermanInvoiceStatus(request.status),
+            request.paidAt
+              ? this.formatInvoiceDate(request.paidAt, 'UTC', 'de')
+              : 'k. A.',
+            this.formatInvoiceMoney(request.amount, 'de'),
+            request.paymentReference ?? 'k. A.',
           ]),
         },
       ],
@@ -4276,40 +4359,45 @@ export class PackagePlansService {
   ): InvoicePdfSection {
     const { orderBreakdown } = invoice;
     const rows = [
-      `Offline/Cash Orders: ${orderBreakdown.summary.offlineOrdersCount}`,
-      `Offline/Cash Total: ${this.formatInvoiceMoney(orderBreakdown.summary.offlineTotalAmount)} ${orderBreakdown.currency}`,
-      `Online Payment Orders: ${orderBreakdown.summary.onlineOrdersCount}`,
-      `Online Payment Total: ${this.formatInvoiceMoney(orderBreakdown.summary.onlineTotalAmount)} ${orderBreakdown.currency}`,
-      `Total Orders: ${orderBreakdown.summary.totalOrdersCount}`,
-      `Total Revenue: ${this.formatInvoiceMoney(orderBreakdown.summary.totalOrdersAmount)} ${orderBreakdown.currency}`,
+      `Offline-/Barbestellungen: ${orderBreakdown.summary.offlineOrdersCount}`,
+      `Offline-/Barzahlung gesamt: ${this.formatInvoiceMoney(orderBreakdown.summary.offlineTotalAmount, 'de')} ${orderBreakdown.currency}`,
+      `Online-Zahlungsbestellungen: ${orderBreakdown.summary.onlineOrdersCount}`,
+      `Online-Zahlungen gesamt: ${this.formatInvoiceMoney(orderBreakdown.summary.onlineTotalAmount, 'de')} ${orderBreakdown.currency}`,
+      `Bestellungen gesamt: ${orderBreakdown.summary.totalOrdersCount}`,
+      `Umsatz gesamt: ${this.formatInvoiceMoney(orderBreakdown.summary.totalOrdersAmount, 'de')} ${orderBreakdown.currency}`,
     ];
 
     if (!orderBreakdown.orders.length) {
       return {
-        title: 'Order Payment Details',
+        title: 'Zahlungsdetails der Bestellungen',
         pageBreakBefore: true,
-        rows: ['No paid orders found for this service period.', ...rows],
+        rows: [
+          'Keine bezahlten Bestellungen in diesem Leistungszeitraum gefunden.',
+          ...rows,
+        ],
       };
     }
 
     return {
-      title: 'Order Payment Details',
+      title: 'Zahlungsdetails der Bestellungen',
       pageBreakBefore: true,
       tables: [
         {
           columns: [
-            { header: 'Order ID', width: 150 },
-            { header: 'Date', width: 82 },
-            { header: 'Paid By', width: 82 },
-            { header: 'Status', width: 82 },
-            { header: `Total (${orderBreakdown.currency})`, width: 103 },
+            { header: 'Bestell-ID', width: 180 },
+            { header: 'Datum', width: 100 },
+            { header: 'Bezahlt mit', width: 110 },
+            {
+              header: `Gesamt (${orderBreakdown.currency})`,
+              width: 109,
+              align: 'right',
+            },
           ],
           rows: orderBreakdown.orders.map((order) => [
             order.id,
-            this.formatInvoiceDate(order.date),
-            order.paidBy,
-            order.status,
-            this.formatInvoiceMoney(order.total),
+            this.formatInvoiceDate(order.date, 'UTC', 'de'),
+            this.formatPayoutPaymentMethod(order.paidBy, 'de'),
+            this.formatInvoiceMoney(order.total, 'de'),
           ]),
         },
       ],
@@ -5419,6 +5507,27 @@ export class PackagePlansService {
       .split('_')
       .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
       .join(' ');
+  }
+
+  private formatGermanInvoiceStatus(value: string) {
+    const labels: Record<string, string> = {
+      DAILY: 'Täglich',
+      WEEKLY: 'Wöchentlich',
+      BIWEEKLY: 'Zweiwöchentlich',
+      MONTHLY: 'Monatlich',
+      YEARLY: 'Jährlich',
+      PENDING: 'Ausstehend',
+      PAID: 'Bezahlt',
+      REQUESTED: 'Angefragt',
+      APPROVED: 'Genehmigt',
+      REJECTED: 'Abgelehnt',
+      FAILED: 'Fehlgeschlagen',
+      COMPLETED: 'Abgeschlossen',
+      CANCELLED: 'Storniert',
+      PROCESSING: 'In Bearbeitung',
+    };
+    const normalized = value.trim().toUpperCase();
+    return labels[normalized] ?? this.formatInvoiceLabel(value);
   }
 
   private formatPayoutPaymentMethod(

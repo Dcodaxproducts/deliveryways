@@ -1,3 +1,4 @@
+import { writeFileSync } from 'node:fs';
 import {
   BadRequestException,
   ConflictException,
@@ -216,6 +217,7 @@ describe('PackagePlansService', () => {
         isApproved: true,
         isActive: true,
         deletedAt: null,
+        profile: { firstName: 'Mina', lastName: 'Muster' },
       },
     },
     restaurant: {
@@ -228,6 +230,14 @@ describe('PackagePlansService', () => {
           email: 'owner@pizza.test',
         },
       },
+      branches: [
+        {
+          id: 'branch-1',
+          settings: null,
+          manager: null,
+          users: [],
+        },
+      ],
     },
     packagePlan: makePlan(),
     ...overrides,
@@ -1431,23 +1441,172 @@ describe('PackagePlansService', () => {
       transactionFeeAmount: 50,
       weeklyCommissionDeductedAmount: 50,
       weeklyMonthlyFeeDeductedAmount: 1250,
-      onlinePaymentCreditAmount: 0,
-      subtotal: 3750,
-      vatAmount: 562.5,
-      amountDue: 4312.5,
+      onlinePaymentCreditAmount: 1000,
+      subtotal: 5050,
+      vatAmount: 757.5,
+      totalFeesAmount: 5807.5,
+      amountDue: 4807.5,
     });
-    expect(result.data.lineItems).toEqual(
-      expect.arrayContaining([
-        expect.objectContaining({
-          description: 'Monthly fee withheld from weekly payouts',
-          amount: -1250,
-        }),
-        expect.objectContaining({
-          description: 'Commission withheld from weekly payouts',
-          amount: -50,
+    expect(
+      result.data.lineItems.some((item) =>
+        item.description.includes('withheld from weekly payouts'),
+      ),
+    ).toBe(false);
+  });
+
+  it('rebuilds the American Corner November invoice from dynamic records', async () => {
+    const subscription = makeSubscription({
+      id: 'subscription-y1tbw0hz',
+      startsAt: new Date('2026-10-25T00:00:00.000Z'),
+      nextBillingAt: new Date('2026-11-25T00:00:00.000Z'),
+      tenant: {
+        ...makeSubscription().tenant,
+        name: 'Pizzeria American Corner',
+      },
+      restaurant: {
+        ...makeSubscription().restaurant,
+        name: 'American Corner',
+      },
+      note: null,
+      planSnapshot: {
+        ...makeSubscription().planSnapshot,
+        name: 'Individueller Tarif',
+        planPrice: 0,
+        commissionType: PackageCommissionType.PERCENTAGE,
+        commissionPercentage: 10,
+        commissionCapAmount: null,
+        vatPercentage: 19,
+        currency: 'EUR',
+      },
+      packagePlan: makePlan({
+        name: 'Individueller Tarif',
+        planPrice: new Prisma.Decimal(0),
+        commissionPercentage: new Prisma.Decimal(10),
+        commissionCapAmount: null,
+        vatPercentage: new Prisma.Decimal(19),
+        currency: 'EUR',
+      }),
+    });
+    const repository = {
+      findSubscriptionById: jest.fn().mockResolvedValue(subscription),
+      findSubscriptionInvoiceAddress: jest.fn().mockResolvedValue([
+        {
+          referenceId: 'branch-1',
+          street: 'Katernberger Straße',
+          area: '12a',
+          postalCode: '45327',
+          city: 'Essen',
+          state: 'Nordrhein-Westfalen',
+          country: 'Deutschland',
+        },
+      ]),
+      listPaidRestaurantOrders: jest.fn().mockResolvedValue([
+        makePaidOrder({
+          id: 'american-corner-order-1',
+          paymentMethod: PaymentMethod.COD,
+          paymentStatus: PaymentStatus.PAID,
+          totalAmount: new Prisma.Decimal('376.70'),
+          transactions: [],
         }),
       ]),
+      listApplicableDeductions: jest.fn().mockResolvedValue([
+        {
+          id: 'pos-module-fee',
+          title: 'POS Module',
+          description: null,
+          type: SubscriptionDeductionType.RECURRING,
+          status: SubscriptionDeductionStatus.ACTIVE,
+          direction: SubscriptionAdjustmentDirection.CHARGE,
+          source: SubscriptionAdjustmentSource.MODULE,
+          moduleCode: 'POS',
+          amount: new Prisma.Decimal(59),
+          currency: 'EUR',
+        },
+      ]),
+      listSubscriptionPayoutActivity: jest.fn().mockResolvedValue([
+        {
+          id: 'payout-request-1',
+          status: 'PAID',
+          amount: new Prisma.Decimal(25),
+          currency: 'EUR',
+          createdAt: new Date('2026-11-10T00:00:00.000Z'),
+          approvedAt: new Date('2026-11-11T00:00:00.000Z'),
+          rejectedAt: null,
+          paidAt: new Date('2026-11-12T00:00:00.000Z'),
+          paymentReference: 'PAY-1',
+        },
+      ]),
+      listRestaurantMonthlyPayoutInvoices: jest.fn().mockResolvedValue([
+        {
+          id: 'weekly-payout-1',
+          sourceKey: 'weekly-payout-1',
+          periodFrom: new Date('2026-11-01T00:00:00.000Z'),
+          periodTo: new Date('2026-11-08T00:00:00.000Z'),
+          snapshot: {
+            monthlyBilling: {
+              months: [
+                {
+                  month: '2026-11',
+                  commissionDeductedThisPayout: 22.9,
+                  monthlyFeeDeductedThisPayout: 0,
+                },
+              ],
+            },
+          },
+        },
+      ]),
+    };
+    const service = new PackagePlansService(repository as never);
+
+    const invoice = await service.getSubscriptionInvoice(
+      superAdmin,
+      'subscription-y1tbw0hz',
     );
+    expect(invoice.data.invoiceNumber).toBe('SUB-INV-Y1TBW0HZ-20261125');
+    expect(invoice.data.restaurant).toMatchObject({
+      ownerName: 'Mina Muster',
+      address:
+        'Katernberger Straße 12a, 45327 Essen, Nordrhein-Westfalen, Deutschland',
+    });
+    expect(invoice.data.totals).toMatchObject({
+      subscriptionFeeAmount: 0,
+      transactionFeeAmount: 37.67,
+      additionalChargeAmount: 59,
+      subtotal: 96.67,
+      vatAmount: 18.37,
+      totalFeesAmount: 115.04,
+      onlinePaymentCreditAmount: 0,
+      amountDue: 115.04,
+      totalAmount: 115.04,
+      currency: 'EUR',
+    });
+
+    const pdf = await service.downloadSubscriptionInvoicePdf(
+      superAdmin,
+      'subscription-y1tbw0hz',
+    );
+    const pdfText = pdf.content.toString('utf8');
+    if (process.env.INVOICE_PDF_ARTIFACT_PATH) {
+      writeFileSync(process.env.INVOICE_PDF_ARTIFACT_PATH, pdf.content);
+    }
+    expect(pdfText).toContain('/Count 3');
+    expect(pdfText).toContain('Inhaber');
+    expect(pdfText).toContain('Mina Muster');
+    expect(pdfText).toContain('Katernberger Stra\\337e 12a');
+    expect(pdfText).toContain('96,67');
+    expect(pdfText).toContain('18,37');
+    expect(pdfText).toContain('115,04');
+    expect(pdfText).toContain('Gutschrift aus Online-Zahlungen');
+    expect(pdfText).not.toContain('(-0,00)');
+    expect(pdfText).toContain('F\\344lliger Rechnungsbetrag');
+    expect(pdfText).not.toContain('Order Payment Details');
+    expect(pdfText).not.toContain('Online Payment Credit');
+    const orderPage = pdfText.slice(
+      pdfText.indexOf('Zahlungsdetails der Bestellungen'),
+      pdfText.indexOf('Auszahlungsaktivit'),
+    );
+    expect(orderPage).not.toContain('(Status)');
+    expect(orderPage).not.toContain('(PAID)');
   });
 
   it('returns a credit note when online payment credit covers subscription fees', async () => {
@@ -1498,11 +1657,14 @@ describe('PackagePlansService', () => {
     const pdfText = result.content.toString('utf8');
 
     expect(result.fileName).toBe('CRN-12345678-20260701.pdf');
-    expect(pdfText).toContain('remaining credit owed to the restaurant');
-    expect(pdfText).toContain('Order ID');
-    expect(pdfText).toContain('Paid By');
+    expect(pdfText).toContain(
+      'Verbleibendes Guthaben zugunsten des Restaurants',
+    );
+    expect(pdfText).toContain('Bestell-ID');
+    expect(pdfText).toContain('Bezahlt mit');
     expect(pdfText).toContain('order-card-1');
-    expect(pdfText).not.toContain('Order ID | Date | Paid By');
+    expect(pdfText).not.toContain('Order ID');
+    expect(pdfText).not.toContain('(PAID)');
   });
 
   it('generates a subscription invoice PDF without subscription status', async () => {
@@ -1534,12 +1696,14 @@ describe('PackagePlansService', () => {
     expect(pdfText).not.toContain('Subscription Status');
     expect(pdfText).not.toContain('Abonnementstatus');
     expect(pdfText).not.toContain(SubscriptionStatus.ACTIVE);
-    expect(pdfText).toContain('Invoice Payment Status');
-    expect(pdfText).toContain(PaymentStatus.PENDING);
-    expect(pdfText).toContain('Invoice Amount Due');
-    expect(pdfText).toContain('VAT');
-    expect(pdfText).toContain('750.00');
-    expect(pdfText).toContain('Tax ID');
+    expect(pdfText).toContain('Zahlungsstatus der Rechnung');
+    expect(pdfText).toContain('Ausstehend');
+    expect(pdfText).toContain('F\\344lliger Rechnungsbetrag');
+    expect(pdfText).toContain('MwSt.');
+    expect(pdfText).toContain('750,00');
+    expect(pdfText).toContain('Steuernummer');
+    expect(pdfText).toContain('Inhaber');
+    expect(pdfText).toContain('Mina Muster');
     expect(pdfText).toContain('SUB-INV-12345678-20260701');
     expect(invoiceRecordsService.persist).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -1573,10 +1737,10 @@ describe('PackagePlansService', () => {
     );
     const pdfText = pdf.toString('utf8');
 
-    expect(pdfText).toContain('Order Payment Details');
+    expect(pdfText).toContain('Zahlungsdetails der Bestellungen');
     expect(pdfText).toContain('order-1');
-    expect(pdfText).toContain('Total Revenue');
-    expect(pdfText).toContain('No payout request activity');
+    expect(pdfText).toContain('Umsatz gesamt');
+    expect(pdfText).toContain('Keine Auszahlungsanfragen');
   });
 
   it('sends restaurant subscription invoice to billing email', async () => {

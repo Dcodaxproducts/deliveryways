@@ -375,6 +375,34 @@ export class PackagePlansRepository {
     });
   }
 
+  findSubscriptionInvoiceAddress(
+    tenantId: string,
+    restaurantId: string,
+    branchId?: string,
+  ) {
+    const references = branchId ? [branchId, restaurantId] : [restaurantId];
+    return this.prisma.address.findMany({
+      where: {
+        tenantId,
+        referenceId: { in: references },
+        refType: { in: [AddressRefType.BRANCH, AddressRefType.RESTAURANT] },
+        isActive: true,
+        deletedAt: null,
+      },
+      orderBy: [{ updatedAt: 'desc' }, { id: 'asc' }],
+      take: 2,
+      select: {
+        referenceId: true,
+        street: true,
+        area: true,
+        postalCode: true,
+        city: true,
+        state: true,
+        country: true,
+      },
+    });
+  }
+
   listDueSubscriptions(now: Date) {
     return this.prisma.tenantSubscription.findMany({
       where: {
@@ -2053,6 +2081,12 @@ export class PackagePlansRepository {
             isApproved: true,
             isActive: true,
             deletedAt: true,
+            profile: {
+              select: {
+                firstName: true,
+                lastName: true,
+              },
+            },
           },
         },
       },
@@ -2064,6 +2098,36 @@ export class PackagePlansRepository {
         slug: true,
         supportContact: true,
         settings: true,
+        branches: {
+          where: { isMain: true, isActive: true, deletedAt: null },
+          orderBy: { createdAt: 'asc' },
+          take: 1,
+          select: {
+            id: true,
+            settings: true,
+            manager: {
+              select: {
+                profile: {
+                  select: { firstName: true, lastName: true },
+                },
+              },
+            },
+            users: {
+              where: {
+                role: UserRole.BRANCH_ADMIN,
+                isActive: true,
+                deletedAt: null,
+              },
+              orderBy: { createdAt: 'asc' },
+              take: 1,
+              select: {
+                profile: {
+                  select: { firstName: true, lastName: true },
+                },
+              },
+            },
+          },
+        },
       },
     },
     packagePlan: true,

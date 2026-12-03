@@ -88,6 +88,42 @@ describe('PackagePlansRepository public landing visibility', () => {
   });
 });
 
+describe('PackagePlansRepository subscription invoice billing address', () => {
+  it('loads only active restaurant and main-branch address records', async () => {
+    const findMany = jest.fn().mockResolvedValue([]);
+    const repository = new PackagePlansRepository({
+      address: { findMany },
+    } as never);
+
+    await repository.findSubscriptionInvoiceAddress(
+      'tenant-1',
+      'restaurant-1',
+      'branch-1',
+    );
+
+    expect(findMany).toHaveBeenCalledWith({
+      where: {
+        tenantId: 'tenant-1',
+        referenceId: { in: ['branch-1', 'restaurant-1'] },
+        refType: { in: ['BRANCH', 'RESTAURANT'] },
+        isActive: true,
+        deletedAt: null,
+      },
+      orderBy: [{ updatedAt: 'desc' }, { id: 'asc' }],
+      take: 2,
+      select: {
+        referenceId: true,
+        street: true,
+        area: true,
+        postalCode: true,
+        city: true,
+        state: true,
+        country: true,
+      },
+    });
+  });
+});
+
 describe('PackagePlansRepository payout display scope', () => {
   it('hydrates bounded normalized addresses and legacy restaurant branch admins', async () => {
     const findFirst = jest.fn().mockResolvedValue({
