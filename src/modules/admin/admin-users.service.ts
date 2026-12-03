@@ -70,6 +70,7 @@ export class AdminUsersService {
         page: query.page,
         limit: query.limit,
         total,
+        stats,
         totalPages: Math.max(1, Math.ceil(total / query.limit)),
         hasNext: query.page * query.limit < total,
         hasPrevious: query.page > 1,

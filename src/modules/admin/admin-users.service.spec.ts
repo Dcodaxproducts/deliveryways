@@ -9,6 +9,36 @@ import { AdminUsersService } from './admin-users.service';
 
 describe('AdminUsersService', () => {
   describe('listCustomers', () => {
+    it('keeps filtered customer summary counts inside response metadata', async () => {
+      const stats = {
+        totalCustomers: 324,
+        activeCustomers: 300,
+        inactiveCustomers: 24,
+        newCustomersLast30Days: 18,
+      };
+      const usersService = {
+        listCustomers: jest.fn().mockResolvedValue({
+          items: [],
+          total: 324,
+          stats,
+        }),
+      };
+      const service = new AdminUsersService(usersService as never, {} as never);
+
+      const result = await service.listCustomers(
+        {
+          uid: 'admin-1',
+          role: UserRoleEnum.BUSINESS_ADMIN,
+          tid: 'tenant-1',
+        } as never,
+        { page: 1, limit: 10, restaurantId: 'restaurant-1' } as never,
+      );
+
+      expect(result.meta).toEqual(
+        expect.objectContaining({ total: 324, stats }),
+      );
+    });
+
     it('shows a guest checkout email while preserving the generated account email', async () => {
       const usersService = {
         listCustomers: jest.fn().mockResolvedValue({
