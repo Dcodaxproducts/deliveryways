@@ -149,22 +149,17 @@ export class InvoicePdfBuilder {
       }
       for (const table of section.tables ?? []) {
         const widths = this.normalizeTableWidths(table.columns);
-        const defaultAlignment = input.direction === 'rtl' ? 'right' : 'left';
         lines.push({
           cells: table.columns.map((column) => column.header),
           widths,
-          alignments: table.columns.map(
-            (column) => column.align ?? defaultAlignment,
-          ),
+          alignments: table.columns.map(() => 'left'),
           style: 'tableHeader',
         });
         for (const row of table.rows) {
           lines.push({
             cells: row,
             widths,
-            alignments: table.columns.map(
-              (column) => column.align ?? defaultAlignment,
-            ),
+            alignments: table.columns.map(() => 'left'),
             style: 'tableCell',
           });
         }
@@ -188,6 +183,7 @@ export class InvoicePdfBuilder {
   private static paginate(lines: PdfLine[]) {
     const pages: PdfLine[][] = [[]];
     let y = CONTENT_TOP;
+    let activeTableHeader: PdfTableLine | null = null;
 
     for (const line of lines) {
       if ('pageBreak' in line) {
@@ -195,11 +191,27 @@ export class InvoicePdfBuilder {
           pages.push([]);
         }
         y = CONTENT_TOP;
+        activeTableHeader = null;
         continue;
       }
-      if (y < BOTTOM) {
+
+      if ('cells' in line) {
+        if (line.style === 'tableHeader') activeTableHeader = line;
+      } else {
+        activeTableHeader = null;
+      }
+
+      if (y - this.lineHeight(line) < BOTTOM) {
         pages.push([]);
         y = CONTENT_TOP;
+        if (
+          'cells' in line &&
+          line.style === 'tableCell' &&
+          activeTableHeader
+        ) {
+          pages[pages.length - 1].push(activeTableHeader);
+          y -= this.lineHeight(activeTableHeader);
+        }
       }
       pages[pages.length - 1].push(line);
       y -= this.lineHeight(line);

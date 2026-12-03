@@ -4203,7 +4203,6 @@ export class PackagePlansService {
                 {
                   header: `Betrag (${invoice.totals.currency})`,
                   width: 140,
-                  align: 'right',
                 },
               ],
               rows: this.buildSubscriptionSettlementRows(invoice),
@@ -4310,7 +4309,6 @@ export class PackagePlansService {
             {
               header: `${t('Total', 'Gesamt')} (${invoice.totals.currency})`,
               width: 109,
-              align: 'right',
             },
           ],
           rows: invoice.lineItems.map((item) => [
@@ -4393,7 +4391,6 @@ export class PackagePlansService {
             {
               header: `Gesamt (${orderBreakdown.currency})`,
               width: 109,
-              align: 'right',
             },
           ],
           rows: orderBreakdown.orders.map((order) => [
