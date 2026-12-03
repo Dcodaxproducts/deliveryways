@@ -4211,8 +4211,11 @@ export class PackagePlansService {
           ],
           rows: [
             invoice.documentType === 'CREDIT_NOTE'
-              ? `Gutschriftsbetrag: ${this.formatInvoiceMoney(invoice.totals.creditAmount, 'de')} ${invoice.totals.currency}. Verbleibendes Guthaben zugunsten des Restaurants nach Abzug der DeliveryWay-Gebühren.`
+              ? `Gutschriftsbetrag: ${this.formatInvoiceMoney(invoice.totals.creditAmount, 'de')} ${invoice.totals.currency}`
               : `Fälliger Rechnungsbetrag: ${this.formatInvoiceMoney(invoice.totals.amountDue, 'de')} ${invoice.totals.currency}`,
+            ...(invoice.documentType === 'CREDIT_NOTE'
+              ? ['Guthaben nach Abzug der DeliveryWay-Gebühren.']
+              : []),
             invoice.note ? `Hinweis: ${invoice.note}` : 'Hinweis: k. A.',
           ],
         },
@@ -5542,7 +5545,7 @@ export class PackagePlansService {
       CASH: 'Barzahlung',
       CASH_ON_DELIVERY: 'Barzahlung bei Lieferung',
       COD: 'Barzahlung bei Lieferung',
-      CARD_ON_DELIVERY: 'Kartenzahlung bei Lieferung',
+      CARD_ON_DELIVERY: 'Karte bei Lieferung',
       ONLINE: 'Online-Zahlung',
       BANK_TRANSFER: 'Banküberweisung',
       STRIPE: 'Stripe',

@@ -1605,8 +1605,18 @@ describe('PackagePlansService', () => {
       pdfText.indexOf('Zahlungsdetails der Bestellungen'),
       pdfText.indexOf('Auszahlungsaktivit'),
     );
+    expect(orderPage).toContain('(Bestell-ID)');
+    expect(orderPage).toContain('(Datum)');
+    expect(orderPage).toContain('(Bezahlt mit)');
+    expect(orderPage).toContain('(Gesamt \\(EUR\\))');
     expect(orderPage).not.toContain('(Status)');
     expect(orderPage).not.toContain('(PAID)');
+    expect(orderPage).toContain('(Offline-/Barbestellungen:)');
+    expect(orderPage).toContain('(Offline-/Barzahlung gesamt:)');
+    expect(orderPage).toContain('(Online-Zahlungsbestellungen:)');
+    expect(orderPage).toContain('(Online-Zahlungen gesamt:)');
+    expect(orderPage).toContain('(Bestellungen gesamt:)');
+    expect(orderPage).toContain('(Umsatz gesamt:)');
   });
 
   it('returns a credit note when online payment credit covers subscription fees', async () => {
@@ -1658,7 +1668,7 @@ describe('PackagePlansService', () => {
 
     expect(result.fileName).toBe('CRN-12345678-20260701.pdf');
     expect(pdfText).toContain(
-      'Verbleibendes Guthaben zugunsten des Restaurants',
+      'Guthaben nach Abzug der DeliveryWay-Geb\\374hren',
     );
     expect(pdfText).toContain('Bestell-ID');
     expect(pdfText).toContain('Bezahlt mit');
