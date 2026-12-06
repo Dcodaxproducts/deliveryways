@@ -1517,6 +1517,51 @@ describe('NotificationsService', () => {
     );
   });
 
+  it('renders DST-aware status email details in the supplied authoritative timezone', async () => {
+    notificationsRepository.create.mockResolvedValue({
+      id: 'guest-status-email-1',
+      recipientEmail: 'guest@example.com',
+      subject: 'Reservierungsstatus aktualisiert',
+      body: 'body',
+    });
+    notificationsRepository.updateDelivery.mockResolvedValue({
+      status: NotificationStatus.SENT,
+    });
+
+    await service.notifyTableReservationCustomer({
+      tenantId: 'tenant-1',
+      restaurantId: 'restaurant-1',
+      branchId: 'branch-1',
+      reservationId: 'reservation-1',
+      branchName: 'Berlin Branch',
+      restaurantName: 'Berlin Restaurant',
+      customerEmail: 'guest@example.com',
+      customerName: 'Guest User',
+      customerPhone: '+491701234567',
+      reservationDate: '2030-03-31T01:00:00.000Z',
+      guestCount: 4,
+      note: 'Window',
+      timezone: 'Europe/Berlin',
+      status: 'CONFIRMED',
+      source: 'STATUS_UPDATED',
+    });
+
+    expect(notificationsRepository.create).toHaveBeenCalledWith(
+      expect.objectContaining({
+        // eslint-disable-next-line @typescript-eslint/no-unsafe-assignment
+        body: expect.stringContaining('Guest User'),
+        // eslint-disable-next-line @typescript-eslint/no-unsafe-assignment
+        payload: expect.objectContaining({
+          customerName: 'Guest User',
+          customerPhone: '+491701234567',
+          restaurantName: 'Berlin Restaurant',
+          timezone: 'Europe/Berlin',
+          formattedReservationDate: '31.03.2030, 03:00',
+        }),
+      }),
+    );
+  });
+
   it('emails a guest reservation customer without creating an in-app notification', async () => {
     notificationsRepository.create.mockResolvedValue({
       id: 'guest-email-1',

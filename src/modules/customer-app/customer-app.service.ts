@@ -2544,6 +2544,7 @@ export class CustomerAppService {
     }
 
     let schedule: Record<string, unknown> | null = null;
+    let scheduleMinutes = slotMinutes;
     const holidays = this.readPath(settings, ['holidayOpeningHours']);
     if (Array.isArray(holidays)) {
       schedule =
@@ -2573,6 +2574,99 @@ export class CustomerAppService {
                 (entry as Record<string, unknown>).dayOfWeek,
               ).toUpperCase() === dayOfWeek,
           ) as Record<string, unknown> | undefined) ?? null;
+        if (!schedule) {
+          const previousDate = new Date(localDate + 'T00:00:00.000Z');
+          previousDate.setUTCDate(previousDate.getUTCDate() - 1);
+          const weekdays = [
+            'SUNDAY',
+            'MONDAY',
+            'TUESDAY',
+            'WEDNESDAY',
+            'THURSDAY',
+            'FRIDAY',
+            'SATURDAY',
+          ];
+          const previousDay = weekdays[previousDate.getUTCDay()];
+          const previousSchedule = openingHours.find(
+            (entry) =>
+              entry &&
+              typeof entry === 'object' &&
+              !Array.isArray(entry) &&
+              String(
+                (entry as Record<string, unknown>).dayOfWeek,
+              ).toUpperCase() === previousDay,
+          ) as Record<string, unknown> | undefined;
+          const previousOpen = this.parseTimeMinutes(
+            typeof previousSchedule?.openTime === 'string'
+              ? previousSchedule.openTime
+              : null,
+          );
+          const previousClose = this.parseTimeMinutes(
+            typeof previousSchedule?.closeTime === 'string'
+              ? previousSchedule.closeTime
+              : null,
+          );
+          if (
+            previousSchedule &&
+            previousSchedule.isClosed !== true &&
+            previousOpen !== null &&
+            previousClose !== null &&
+            previousClose <= previousOpen &&
+            slotMinutes + duration <= previousClose
+          ) {
+            schedule = previousSchedule;
+            scheduleMinutes += 24 * 60;
+          }
+        }
+      }
+    }
+    const selectedOpen = this.parseTimeMinutes(
+      typeof schedule?.openTime === 'string' ? schedule.openTime : null,
+    );
+    if (schedule && selectedOpen !== null && slotMinutes < selectedOpen) {
+      const openingHours = this.readPath(settings, ['openingHours']);
+      if (Array.isArray(openingHours)) {
+        const previousDate = new Date(localDate + 'T00:00:00.000Z');
+        previousDate.setUTCDate(previousDate.getUTCDate() - 1);
+        const previousDay = [
+          'SUNDAY',
+          'MONDAY',
+          'TUESDAY',
+          'WEDNESDAY',
+          'THURSDAY',
+          'FRIDAY',
+          'SATURDAY',
+        ][previousDate.getUTCDay()];
+        const previousSchedule = openingHours.find(
+          (entry) =>
+            entry &&
+            typeof entry === 'object' &&
+            !Array.isArray(entry) &&
+            String(
+              (entry as Record<string, unknown>).dayOfWeek,
+            ).toUpperCase() === previousDay,
+        ) as Record<string, unknown> | undefined;
+        const previousOpen = this.parseTimeMinutes(
+          typeof previousSchedule?.openTime === 'string'
+            ? previousSchedule.openTime
+            : null,
+        );
+        const previousClose = this.parseTimeMinutes(
+          typeof previousSchedule?.closeTime === 'string'
+            ? previousSchedule.closeTime
+            : null,
+        );
+        if (
+          previousSchedule &&
+          previousSchedule.isClosed !== true &&
+          previousOpen !== null &&
+          previousClose !== null &&
+          previousClose <= previousOpen &&
+          slotMinutes + duration <= previousClose
+        ) {
+          schedule = previousSchedule;
+          scheduleMinutes += 24 * 60;
+        }
       }
     }
     if (!schedule || schedule.isClosed === true) {
@@ -2583,15 +2677,19 @@ export class CustomerAppService {
     const open = this.parseTimeMinutes(
       typeof schedule.openTime === 'string' ? schedule.openTime : null,
     );
-    const close = this.parseTimeMinutes(
+    const rawClose = this.parseTimeMinutes(
       typeof schedule.closeTime === 'string' ? schedule.closeTime : null,
     );
+    const close =
+      open !== null && rawClose !== null && rawClose <= open
+        ? rawClose + 24 * 60
+        : rawClose;
     if (
       open === null ||
       close === null ||
-      slotMinutes < open ||
-      slotMinutes + duration > close ||
-      (slotMinutes - open) % duration !== 0
+      scheduleMinutes < open ||
+      scheduleMinutes + duration > close ||
+      (scheduleMinutes - open) % duration !== 0
     ) {
       throw new BadRequestException('Invalid table reservation time slot');
     }
@@ -2601,17 +2699,21 @@ export class CustomerAppService {
     for (const entry of breaks) {
       if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
       const value = entry as Record<string, unknown>;
-      const start = this.parseTimeMinutes(
+      let start = this.parseTimeMinutes(
         typeof value.startTime === 'string' ? value.startTime : null,
       );
-      const end = this.parseTimeMinutes(
+      let end = this.parseTimeMinutes(
         typeof value.endTime === 'string' ? value.endTime : null,
       );
+      if (start !== null && end !== null && close > 24 * 60) {
+        if (start < open) start += 24 * 60;
+        if (end <= start) end += 24 * 60;
+      }
       if (
         start !== null &&
         end !== null &&
-        slotMinutes < end &&
-        slotMinutes + duration > start
+        scheduleMinutes < end &&
+        scheduleMinutes + duration > start
       ) {
         throw new BadRequestException(
           'The selected reservation time overlaps a branch break',
@@ -3202,7 +3304,7 @@ export class CustomerAppService {
       restaurantId: string;
       name: string;
       settings?: unknown;
-      restaurant?: { name: string } | null;
+      restaurant?: { name: string; settings?: unknown } | null;
     };
     customer: {
       id: string;
@@ -3236,7 +3338,10 @@ export class CustomerAppService {
       reservationDate: input.reservation.reservationDate,
       guestCount: input.reservation.guestCount,
       note: input.reservation.note,
-      timezone: await this.resolveReservationTimezone(input.branch.settings),
+      timezone: await this.resolveReservationTimezone(
+        input.branch.settings,
+        input.branch.restaurant?.settings,
+      ),
       status:
         input.reservation.status === 'CONFIRMED' ? 'CONFIRMED' : 'REQUESTED',
       persistInApp: input.persistInApp,
@@ -3250,7 +3355,7 @@ export class CustomerAppService {
       restaurantId: string;
       name: string;
       settings?: unknown;
-      restaurant?: { name: string } | null;
+      restaurant?: { name: string; settings?: unknown } | null;
     };
     customer: {
       id?: string;
@@ -3278,7 +3383,10 @@ export class CustomerAppService {
       reservationDate: input.reservation.reservationDate,
       guestCount: input.reservation.guestCount,
       note: input.reservation.note,
-      timezone: await this.resolveReservationTimezone(input.branch.settings),
+      timezone: await this.resolveReservationTimezone(
+        input.branch.settings,
+        input.branch.restaurant?.settings,
+      ),
       status: input.reservation.status,
       source: input.source,
       persistInApp: input.persistInApp,
@@ -5480,34 +5588,42 @@ export class CustomerAppService {
     }
 
     const local = this.getLocalNow(timezone);
+    const weekdays = [
+      'SUNDAY',
+      'MONDAY',
+      'TUESDAY',
+      'WEDNESDAY',
+      'THURSDAY',
+      'FRIDAY',
+      'SATURDAY',
+    ];
+    const dayIndex = weekdays.indexOf(local.dayOfWeek);
+    const previousDay = weekdays[(dayIndex + 6) % 7];
     const today = hours.find(
       (entry) =>
         this.readStringValue(entry, [['dayOfWeek']]) === local.dayOfWeek,
     );
-
-    if (
-      !today ||
-      this.readBooleanValue(today, [['isClosed']]) ||
-      !this.readStringValue(today, [['openTime']]) ||
-      !this.readStringValue(today, [['closeTime']])
-    ) {
-      return false;
-    }
-
-    const openMinutes = this.parseTimeMinutes(
-      this.readStringValue(today, [['openTime']]),
+    const previous = hours.find(
+      (entry) => this.readStringValue(entry, [['dayOfWeek']]) === previousDay,
     );
-    const closeMinutes = this.parseTimeMinutes(
-      this.readStringValue(today, [['closeTime']]),
-    );
+    const contains = (entry: unknown, fromPreviousDay: boolean) => {
+      if (!entry || this.readBooleanValue(entry, [['isClosed']])) return false;
+      const open = this.parseTimeMinutes(
+        this.readStringValue(entry, [['openTime']]),
+      );
+      const close = this.parseTimeMinutes(
+        this.readStringValue(entry, [['closeTime']]),
+      );
+      if (open === null || close === null) return false;
+      if (open <= close) {
+        return (
+          !fromPreviousDay && local.minutes >= open && local.minutes < close
+        );
+      }
+      return fromPreviousDay ? local.minutes < close : local.minutes >= open;
+    };
 
-    if (openMinutes === null || closeMinutes === null) {
-      return false;
-    }
-
-    return openMinutes <= closeMinutes
-      ? local.minutes >= openMinutes && local.minutes < closeMinutes
-      : local.minutes >= openMinutes || local.minutes < closeMinutes;
+    return contains(today, false) || contains(previous, true);
   }
 
   private getLocalNow(timezone: string) {

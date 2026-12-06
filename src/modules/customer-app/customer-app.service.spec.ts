@@ -3122,6 +3122,64 @@ describe('CustomerAppService', () => {
     }
   });
 
+  it('uses the previous-day overnight window after midnight', async () => {
+    jest.useFakeTimers().setSystemTime(new Date('2030-04-02T00:30:00.000Z'));
+    const { service, repository, globalSettingsService } = makeService();
+    repository.findRestaurantPublicContent.mockResolvedValue({
+      id: 'restaurant-1',
+      tenantId: 'tenant-1',
+      name: 'Night Restaurant',
+      logoUrl: null,
+      coverImage: null,
+      tagline: null,
+      bio: null,
+      supportContact: null,
+      branding: null,
+      settings: {},
+    });
+    repository.findBranchPublicContent.mockResolvedValue({
+      id: 'branch-1',
+      name: 'Night Branch',
+      logoUrl: null,
+      coverImage: null,
+      description: null,
+      settings: {
+        openingHours: [
+          {
+            dayOfWeek: 'MONDAY',
+            isClosed: false,
+            openTime: '18:00',
+            closeTime: '02:00',
+          },
+          {
+            dayOfWeek: 'TUESDAY',
+            isClosed: false,
+            openTime: '18:00',
+            closeTime: '02:00',
+          },
+        ],
+        deliveryHours: [],
+      },
+    });
+    repository.listCuisineCategories.mockResolvedValue({ items: [], total: 0 });
+    repository.listPromotionalItems.mockResolvedValue([]);
+    globalSettingsService.getSettings.mockResolvedValue({
+      data: { timezone: 'UTC' },
+    });
+
+    try {
+      const result = await service.getHomeScreen({
+        restaurantId: 'restaurant-1',
+        branchId: 'branch-1',
+        promotionLimit: 8,
+        cuisineLimit: 12,
+      });
+      expect(result.data.branch?.isOpen).toBe(true);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
   it('falls back to global default currency on home screen', async () => {
     const { service, repository, globalSettingsService } = makeService();
     repository.findRestaurantPublicContent.mockResolvedValue({
@@ -3811,8 +3869,10 @@ describe('CustomerAppService', () => {
     );
   });
 
-  it('updates durable reservation status through the scoped atomic path', async () => {
-    const { service, repository } = makeService();
+  it('updates durable status with complete contact and restaurant timezone', async () => {
+    const { service, repository, notificationsService } = makeService({
+      notifications: true,
+    });
     const durable = {
       id: 'durable-1',
       tenantId: 'tenant-1',
@@ -3839,10 +3899,16 @@ describe('CustomerAppService', () => {
     repository.findBranchesPublicContent.mockResolvedValue([
       {
         id: 'branch-1',
+        tenantId: 'tenant-1',
+        restaurantId: 'restaurant-1',
         name: 'Main Branch',
         coverImage: null,
         description: null,
         settings: { tableCount: 4 },
+        restaurant: {
+          name: 'Berlin Restaurant',
+          settings: { timezone: 'Europe/Berlin' },
+        },
       },
     ] as never);
     repository.updateAdminTableReservationStatusAtomic.mockResolvedValue({
@@ -3862,6 +3928,18 @@ describe('CustomerAppService', () => {
     );
 
     expect(result.data?.status).toBe('CONFIRMED');
+    expect(
+      notificationsService.notifyTableReservationCustomer,
+    ).toHaveBeenCalledWith(
+      expect.objectContaining({
+        customerEmail: 'guest@example.com',
+        customerName: 'Guest User',
+        customerPhone: '+491701234567',
+        restaurantName: 'Berlin Restaurant',
+        timezone: 'Europe/Berlin',
+        source: 'STATUS_UPDATED',
+      }),
+    );
     expect(
       repository.updateAdminTableReservationStatusAtomic,
     ).toHaveBeenCalledWith(
@@ -4677,6 +4755,92 @@ describe('CustomerAppService', () => {
     });
 
     expect(repository.createTableReservationAtomic).toHaveBeenCalled();
+  });
+
+  it('accepts a previous-day overnight reservation slot', async () => {
+    const { service, repository } = makeService();
+    repository.findBranchPublicContent.mockResolvedValue({
+      id: 'branch-1',
+      tenantId: 'tenant-1',
+      restaurantId: 'restaurant-1',
+      name: 'Night Branch',
+      restaurant: { name: 'Night Restaurant', settings: { timezone: 'UTC' } },
+      settings: {
+        tableReservationsEnabled: true,
+        openingHours: [
+          {
+            dayOfWeek: 'MONDAY',
+            isClosed: false,
+            openTime: '18:00',
+            closeTime: '02:00',
+            breakTimes: [],
+          },
+          {
+            dayOfWeek: 'TUESDAY',
+            isClosed: false,
+            openTime: '18:00',
+            closeTime: '02:00',
+            breakTimes: [],
+          },
+        ],
+      },
+    });
+
+    await service.createPublicTableReservation(undefined, {
+      restaurantId: 'restaurant-1',
+      branchId: 'branch-1',
+      reservationDate: '2030-04-02T00:30:00.000Z',
+      guestCount: 2,
+      guestName: 'Night Guest',
+      guestEmail: 'night@example.com',
+      guestPhone: '+491701234567',
+      clientRequestId: '4f26c438-f7e0-4caf-aab4-c43b116b5723',
+    });
+
+    expect(repository.createTableReservationAtomic).toHaveBeenCalled();
+  });
+
+  it('rejects a previous-day overnight slot that overlaps a cross-midnight break', async () => {
+    const { service, repository } = makeService();
+    repository.findBranchPublicContent.mockResolvedValue({
+      id: 'branch-1',
+      tenantId: 'tenant-1',
+      restaurantId: 'restaurant-1',
+      name: 'Night Branch',
+      restaurant: { name: 'Night Restaurant', settings: { timezone: 'UTC' } },
+      settings: {
+        tableReservationsEnabled: true,
+        openingHours: [
+          {
+            dayOfWeek: 'MONDAY',
+            isClosed: false,
+            openTime: '18:00',
+            closeTime: '02:00',
+            breakTimes: [{ startTime: '23:30', endTime: '00:30' }],
+          },
+          {
+            dayOfWeek: 'TUESDAY',
+            isClosed: false,
+            openTime: '18:00',
+            closeTime: '02:00',
+            breakTimes: [],
+          },
+        ],
+      },
+    });
+
+    await expect(
+      service.createPublicTableReservation(undefined, {
+        restaurantId: 'restaurant-1',
+        branchId: 'branch-1',
+        reservationDate: '2030-04-02T00:00:00.000Z',
+        guestCount: 2,
+        guestName: 'Night Guest',
+        guestEmail: 'night@example.com',
+        guestPhone: '+491701234567',
+        clientRequestId: '5f26c438-f7e0-4caf-aab4-c43b116b5723',
+      }),
+    ).rejects.toThrow('overlaps a branch break');
   });
 
   it('preserves authenticated reservations outside newly enforced public slots', async () => {

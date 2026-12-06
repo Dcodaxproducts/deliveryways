@@ -989,11 +989,14 @@ export class NotificationsService {
           ].join('\n\n')
         : [
             `Der Status Ihrer Tischreservierung ist jetzt ${statusLabel}.`,
+            `Name: ${input.customerName ?? 'Nicht angegeben'}`,
             `Restaurant: ${input.restaurantName ?? input.branchName}`,
             `Filiale: ${input.branchName}`,
             `Datum und Uhrzeit: ${formattedDate}`,
             `Zeitzone: ${input.timezone ?? 'UTC'}`,
             `Personen: ${input.guestCount}`,
+            `E-Mail: ${input.customerEmail}`,
+            `Telefon: ${input.customerPhone ?? 'Nicht angegeben'}`,
             `Notiz: ${input.note ?? 'Keine'}`,
           ].join('\n\n');
     const payload = {
