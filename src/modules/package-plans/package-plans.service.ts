@@ -1,3 +1,4 @@
+import { createHash, randomUUID } from 'node:crypto';
 import {
   BadRequestException,
   ForbiddenException,
@@ -41,6 +42,8 @@ import {
   ListSubscriptionDeductionsDto,
   ListTenantSubscriptionsDto,
   MonthlyInvoiceDatevExportQueryDto,
+  PayoutInvoiceEmailReconciliationAction,
+  ReconcilePayoutInvoiceEmailDto,
   SendTenantSubscriptionInvoiceDto,
   SendWeeklyRestaurantPayoutInvoiceDto,
   UpdatePackagePlanDto,
@@ -48,7 +51,19 @@ import {
   UpdateTenantSubscriptionDto,
   WeeklyRestaurantPayoutInvoiceQueryDto,
 } from './dto';
-import { PackagePlansRepository } from './package-plans.repository';
+import {
+  type MonthlyPayoutAllocationInput,
+  PackagePlansRepository,
+} from './package-plans.repository';
+import {
+  allocateMonthlyFee,
+  lastCompletedRestaurantPayoutPeriod,
+  listRestaurantLocalMonths,
+  nextRestaurantPayoutAt,
+  payoutOpportunitiesInLocalMonth,
+  previousRestaurantPayoutAt,
+  restaurantLocalMonthPeriod,
+} from './payout-accounting';
 
 type TenantSubscriptionDetails = NonNullable<
   Awaited<ReturnType<PackagePlansRepository['findSubscriptionById']>>
@@ -66,9 +81,15 @@ type SubscriptionPayoutActivity = Awaited<
   ReturnType<PackagePlansRepository['listSubscriptionPayoutActivity']>
 >[number];
 
+const WALLET_PAYOUT_ORDER_BATCH_SIZE = 500;
+const WALLET_PAYOUT_ORDER_MAX_BATCHES = 100;
+const WALLET_PAYOUT_TRANSACTION_MAX_PER_ORDER = 100;
+const WALLET_PAYOUT_INVOICE_MAX = 10_000;
+
 interface MonthlyBillingHistory {
   commissionDeductedAmount: Prisma.Decimal;
   monthlyFeeDeductedAmount: Prisma.Decimal;
+  feePayoutCount: number;
 }
 
 interface SubscriptionPlanSnapshot {
@@ -660,8 +681,10 @@ export class PackagePlansService {
     query: WeeklyRestaurantPayoutInvoiceQueryDto,
   ) {
     this.ensureSuperAdmin(user);
-    const invoice = await this.buildWeeklyPayoutInvoice(query);
-    await this.persistWeeklyPayoutInvoice(user, invoice);
+    const stored = await this.findStoredPayoutInvoice(query);
+    const invoice = stored
+      ? this.hydrateStoredPayoutInvoiceSnapshot(stored.snapshot)
+      : await this.buildWeeklyPayoutInvoice(query);
 
     return {
       data: invoice,
@@ -678,6 +701,7 @@ export class PackagePlansService {
     if (!restaurant) {
       throw new NotFoundException('Restaurant not found');
     }
+    const payoutTimezone = this.resolveRestaurantPayoutTimezone(restaurant);
     const subscription =
       await this.packagePlansRepository.findActiveRestaurantSubscription(
         restaurant.id,
@@ -688,31 +712,54 @@ export class PackagePlansService {
     const billingPeriod =
       subscription && plan
         ? this.resolveOpenSubscriptionBillingPeriod(subscription, plan, now)
-        : this.resolveBillingMonthPeriod(this.toBillingMonth(now));
-    const [orders, specialPayouts, currency, walletAccount] = await Promise.all(
-      [
-        this.packagePlansRepository.listRestaurantWalletPayoutOrders(
-          restaurant.id,
-        ),
-        this.listSpecialPayoutSummary(restaurant.id),
-        this.resolveDefaultCurrency(),
-        this.packagePlansRepository.findRestaurantWalletAccount?.(
-          restaurant.id,
-        ) ?? Promise.resolve(null),
-      ],
-    );
-    const currentBillingMonth = this.toBillingMonth(now);
+        : this.resolveBillingMonthPeriod(
+            this.toBillingMonth(now, payoutTimezone),
+            payoutTimezone,
+          );
+    const [currency, walletAccount, payoutSchedule] = await Promise.all([
+      this.resolveDefaultCurrency(),
+      this.packagePlansRepository.findRestaurantWalletAccount?.(
+        restaurant.id,
+      ) ?? Promise.resolve(null),
+      this.packagePlansRepository.findRestaurantPayoutSchedule?.(
+        restaurant.id,
+      ) ?? Promise.resolve(null),
+    ]);
+    const unsettledFrom = payoutSchedule?.lastFinalizedAt ?? new Date(0);
+    const [orders, specialPayouts] = await Promise.all([
+      this.listBoundedRestaurantWalletPayoutOrders(
+        restaurant.id,
+        unsettledFrom,
+      ),
+      this.listSpecialPayoutSummary(restaurant.id, unsettledFrom),
+    ]);
+    const currentBillingMonth = this.toBillingMonth(now, payoutTimezone);
     const billingMonths = [
       ...new Set([
         currentBillingMonth,
         ...orders.map((order) =>
-          this.toBillingMonth(order.paidAt ?? order.createdAt),
+          this.toBillingMonth(order.paidAt ?? order.createdAt, payoutTimezone),
         ),
       ]),
     ].sort();
+    const payoutHistoryInvoices =
+      await this.listBoundedRestaurantPayoutHistoryInvoices(
+        restaurant.id,
+        unsettledFrom,
+        billingMonths,
+        payoutTimezone,
+      );
+    if (payoutHistoryInvoices.length > WALLET_PAYOUT_INVOICE_MAX) {
+      throw new InternalServerErrorException(
+        'Payout invoice history exceeds the safe processing limit',
+      );
+    }
     const monthlyHistory = await this.listMonthlyBillingHistory(
       restaurant.id,
       billingMonths,
+      undefined,
+      payoutTimezone,
+      payoutHistoryInvoices,
     );
     const remainingCommissionCaps = new Map<string, Prisma.Decimal | null>();
     const payoutSummaryCommissionCaps = new Map<
@@ -739,7 +786,10 @@ export class PackagePlansService {
       );
     }
     const lineItems = orders.map((order) => {
-      const billingMonth = this.toBillingMonth(order.paidAt ?? order.createdAt);
+      const billingMonth = this.toBillingMonth(
+        order.paidAt ?? order.createdAt,
+        payoutTimezone,
+      );
       const netCollectedAmount = order.transactions.reduce(
         (sum, transaction) =>
           transaction.type === PaymentTransactionType.REFUND
@@ -855,12 +905,14 @@ export class PackagePlansService {
       currentBillingMonth,
     );
     const monthlyFeeAmount = this.resolveMonthlyPayoutFee(plan);
-    const currentMonthPeriod =
-      this.resolveBillingMonthPeriod(currentBillingMonth);
     const monthlyFeeScheduledToDate = this.resolveMonthlyFeeScheduledToDate(
       monthlyFeeAmount,
-      currentBillingMonth,
-      new Date(Math.min(now.getTime() + 1, currentMonthPeriod.to.getTime())),
+      currentMonthHistory.feePayoutCount,
+      currentMonthHistory.monthlyFeeDeductedAmount,
+      payoutOpportunitiesInLocalMonth(
+        plan?.payoutCycle ?? PackagePayoutCycle.WEEKLY,
+        currentBillingMonth,
+      ),
     );
     const monthlyFeeVatMultiplier = new Prisma.Decimal(1).plus(
       vatPercentage.div(100),
@@ -930,6 +982,40 @@ export class PackagePlansService {
       .mul(vatPercentage)
       .div(100)
       .toDecimalPlaces(2);
+    const currentPeriodEligiblePayoutAmount = Prisma.Decimal.max(
+      billingPeriodPlatformCollectedAmount
+        .minus(billingPeriodCommissionAmount)
+        .minus(billingPeriodTransactionFeeAmount)
+        .minus(billingPeriodVatAmount)
+        .minus(billingPeriodPreviousPayoutAmount),
+      new Prisma.Decimal(0),
+    ).toDecimalPlaces(2);
+    const priorPeriodEligiblePayoutAmount = Prisma.Decimal.max(
+      platformCollectedAmount
+        .minus(billingPeriodPlatformCollectedAmount)
+        .minus(platformCommissionAmount.minus(billingPeriodCommissionAmount))
+        .minus(
+          restaurantTransactionFeeAmount.minus(
+            billingPeriodTransactionFeeAmount,
+          ),
+        )
+        .minus(payoutChargeVatAmount.minus(billingPeriodVatAmount))
+        .minus(previousPayoutAmount.minus(billingPeriodPreviousPayoutAmount)),
+      new Prisma.Decimal(0),
+    ).toDecimalPlaces(2);
+    const availabilityAdjustmentAmount = restaurantPayoutAmount
+      .minus(currentPeriodEligiblePayoutAmount)
+      .minus(priorPeriodEligiblePayoutAmount)
+      .toDecimalPlaces(2);
+    const availabilityLimitingReason = ledgerBalance.lessThan(
+      calculatedRestaurantPayoutAmount,
+    )
+      ? 'LEDGER_BALANCE_LIMIT'
+      : monthlyFeeDeductedAmount.plus(monthlyFeeVatAmount).greaterThan(0)
+        ? 'MONTHLY_FEE_DEDUCTION'
+        : availabilityAdjustmentAmount.equals(0)
+          ? null
+          : 'CROSS_PERIOD_NETTING';
 
     return {
       ordersCount: lineItems.length,
@@ -949,6 +1035,20 @@ export class PackagePlansService {
       previousPayoutAmount: Number(previousPayoutAmount),
       billingMonth: currentBillingMonth,
       billingPeriod,
+      priorPeriodEligiblePayoutAmount: Number(priorPeriodEligiblePayoutAmount),
+      currentPeriodEligiblePayoutAmount: Number(
+        currentPeriodEligiblePayoutAmount,
+      ),
+      availabilityAdjustmentAmount: Number(availabilityAdjustmentAmount),
+      availabilityLimitingReason,
+      unsettledFrom,
+      processingBounds: {
+        orderBatchSize: WALLET_PAYOUT_ORDER_BATCH_SIZE,
+        maximumOrderBatches: WALLET_PAYOUT_ORDER_MAX_BATCHES,
+        maximumOrders:
+          WALLET_PAYOUT_ORDER_BATCH_SIZE * WALLET_PAYOUT_ORDER_MAX_BATCHES,
+        maximumTransactionsPerOrder: WALLET_PAYOUT_TRANSACTION_MAX_PER_ORDER,
+      },
       billingPeriodSummary: {
         ordersCount: billingPeriodLineItems.length,
         totalOrderAmount: Number(billingPeriodOrderAmount),
@@ -975,6 +1075,20 @@ export class PackagePlansService {
         calculatedRestaurantPayoutAmount,
       ),
       restaurantPayoutAmount: Number(restaurantPayoutAmount.toDecimalPlaces(2)),
+      payoutCycle: plan?.payoutCycle ?? null,
+      nextPayoutAt: plan
+        ? payoutSchedule?.lastFinalizedAt
+          ? nextRestaurantPayoutAt(
+              payoutSchedule.lastFinalizedAt,
+              plan.payoutCycle,
+              payoutTimezone,
+            )
+          : this.resolveLastCompletedPayoutPeriod(
+              plan.payoutCycle,
+              now,
+              payoutTimezone,
+            ).to
+        : null,
       currency,
       activePlan:
         subscription && plan
@@ -1002,15 +1116,29 @@ export class PackagePlansService {
     query: WeeklyRestaurantPayoutInvoiceQueryDto,
   ) {
     this.ensureSuperAdmin(user);
-    const invoice = await this.buildWeeklyPayoutInvoice(query);
+    const stored = await this.findStoredPayoutInvoice(query);
+    const invoice = stored
+      ? this.hydrateStoredPayoutInvoiceSnapshot(stored.snapshot)
+      : await this.buildWeeklyPayoutInvoice(query);
     const content = this.generateWeeklyPayoutInvoicePdf(invoice);
-    await this.persistWeeklyPayoutInvoice(user, invoice, {
-      eventType: GeneratedInvoiceEventType.DOWNLOADED,
-    });
+    if (stored) {
+      await this.invoiceRecordsService?.recordDownload(stored.id, user.uid);
+    }
 
     return {
-      fileName: `${invoice.invoiceNumber}.pdf`,
+      fileName: this.buildPayoutExportFileName(invoice),
       mimeType: 'application/pdf',
+      metadata: {
+        shopId: invoice.shopId ?? invoice.restaurant.id,
+        periodFrom: this.formatPayoutExportDate(
+          invoice.period.from,
+          invoice.restaurant.timezone,
+        ),
+        periodTo: this.formatPayoutExportDate(
+          new Date(invoice.period.to.getTime() - 1),
+          invoice.restaurant.timezone,
+        ),
+      },
       content,
     };
   }
@@ -1109,23 +1237,91 @@ export class PackagePlansService {
     dto: SendWeeklyRestaurantPayoutInvoiceDto,
   ) {
     this.ensureSuperAdmin(user);
-    const invoice = await this.buildWeeklyPayoutInvoice(dto);
+    const boundaryTo = dto.toDate ? new Date(dto.toDate) : new Date();
+    const supportsScheduleLock =
+      typeof this.packagePlansRepository.acquireRestaurantPayoutSchedule ===
+      'function';
+    const lockToken = randomUUID();
+    const schedule = supportsScheduleLock
+      ? await this.packagePlansRepository.acquireRestaurantPayoutSchedule({
+          restaurantId: dto.restaurantId,
+          lockToken,
+          now: boundaryTo,
+          lockExpiresAt: new Date(boundaryTo.getTime() + 15 * 60 * 1000),
+        })
+      : null;
+    if (supportsScheduleLock && !schedule) {
+      throw new BadRequestException(
+        'A payout is already being finalized for this restaurant',
+      );
+    }
+    const periodFrom =
+      (dto.fromDate ? new Date(dto.fromDate) : schedule?.lastFinalizedAt) ??
+      (await this.resolveInitialManualPayoutStart(
+        dto.restaurantId,
+        boundaryTo,
+      ));
+    const invoice = await this.buildWeeklyPayoutInvoice({
+      ...dto,
+      fromDate: periodFrom.toISOString(),
+      toDate: boundaryTo.toISOString(),
+    });
     const recipientEmail = dto.email ?? invoice.restaurant.billingEmail;
 
     if (!recipientEmail) {
+      if (supportsScheduleLock) {
+        await this.packagePlansRepository.releaseRestaurantPayoutSchedule(
+          dto.restaurantId,
+          lockToken,
+        );
+      }
       throw new BadRequestException(
         'Restaurant billing email is required to send payout invoice',
       );
     }
 
-    if (!this.mailerService) {
-      throw new InternalServerErrorException(
-        'Mailer service is not configured',
-      );
+    const fileName = `${invoice.invoiceNumber}.pdf`;
+    let finalized: Awaited<
+      ReturnType<PackagePlansService['persistWeeklyPayoutInvoice']>
+    >;
+    try {
+      finalized = await this.persistWeeklyPayoutInvoice(user, invoice, {
+        status: GeneratedInvoiceStatus.SENT,
+        recipientEmail,
+        lockToken: supportsScheduleLock ? lockToken : undefined,
+        finalizedAt: boundaryTo,
+      });
+      if (!finalized) {
+        throw new InternalServerErrorException(
+          'Payout invoice persistence is not configured',
+        );
+      }
+    } catch (error) {
+      if (supportsScheduleLock) {
+        await this.packagePlansRepository.releaseRestaurantPayoutSchedule(
+          dto.restaurantId,
+          lockToken,
+        );
+      }
+      throw error;
     }
 
-    const fileName = `${invoice.invoiceNumber}.pdf`;
-    await this.deliverWeeklyPayoutInvoice(user, invoice, recipientEmail);
+    const finalizedInvoice = this.hydrateStoredPayoutInvoiceSnapshot(
+      finalized.invoice.snapshot,
+    );
+    let emailDeliveryState = this.mailerService ? 'SENT' : 'PENDING';
+    if (this.mailerService) {
+      try {
+        await this.deliverWeeklyPayoutInvoice(
+          user,
+          finalizedInvoice,
+          recipientEmail,
+          finalized.invoice.id,
+        );
+      } catch {
+        emailDeliveryState = 'UNKNOWN';
+      }
+    }
 
     return {
       data: {
@@ -1134,8 +1330,14 @@ export class PackagePlansService {
         sentTo: recipientEmail,
         fileName,
         mimeType: 'application/pdf',
+        emailDeliveryState,
       },
-      message: 'Payout invoice generated and sent successfully',
+      message:
+        emailDeliveryState === 'SENT'
+          ? 'Payout invoice finalized and sent successfully'
+          : emailDeliveryState === 'PENDING'
+            ? 'Payout invoice finalized; email delivery remains pending'
+            : 'Payout invoice finalized; email delivery requires reconciliation',
     };
   }
 
@@ -1150,20 +1352,52 @@ export class PackagePlansService {
   }) {
     if (!this.invoiceRecordsService) return null;
 
-    const sourceKey = `${input.restaurantId}:special:${input.payoutRequestId}`;
+    const supportsScheduleLock =
+      typeof this.packagePlansRepository.acquireRestaurantPayoutSchedule ===
+      'function';
+    const lockToken = randomUUID();
+    const schedule = supportsScheduleLock
+      ? await this.packagePlansRepository.acquireRestaurantPayoutSchedule({
+          restaurantId: input.restaurantId,
+          lockToken,
+          now: input.paidAt,
+          lockExpiresAt: new Date(input.paidAt.getTime() + 15 * 60 * 1000),
+        })
+      : null;
+    if (supportsScheduleLock && !schedule) return null;
+
+    const periodTo = new Date(input.paidAt.getTime() + 1);
+    const periodFrom =
+      schedule?.lastFinalizedAt ??
+      (await this.resolveInitialManualPayoutStart(
+        input.restaurantId,
+        periodTo,
+      ));
+    const sourceKey = [
+      'payout',
+      'special',
+      input.restaurantId,
+      input.payoutRequestId,
+      periodFrom.toISOString(),
+      periodTo.toISOString(),
+    ].join(':');
     if (
       await this.invoiceRecordsService.hasRecord?.(
         GeneratedInvoiceKind.WEEKLY_PAYOUT,
         sourceKey,
       )
     ) {
+      if (supportsScheduleLock) {
+        await this.packagePlansRepository.releaseRestaurantPayoutSchedule(
+          input.restaurantId,
+          lockToken,
+        );
+      }
       return null;
     }
-
-    const periodTo = new Date(input.paidAt.getTime() + 1);
     const invoice = await this.buildWeeklyPayoutInvoice({
       restaurantId: input.restaurantId,
-      fromDate: new Date(0).toISOString(),
+      fromDate: periodFrom.toISOString(),
       toDate: periodTo.toISOString(),
     });
     let remaining = input.amount.toDecimalPlaces(2);
@@ -1180,12 +1414,26 @@ export class PackagePlansService {
 
       lineItems.push({
         ...lineItem,
+        platformCommissionAmount: 0,
+        transactionFeeAmount: 0,
+        vatAmount: 0,
+        previousPayoutAmount: 0,
+        monthlyFeeAmount: 0,
+        monthlyFeeVatAmount: 0,
         restaurantPayoutAmount: Number(payoutAmount),
       });
       remaining = remaining.minus(payoutAmount);
     }
 
-    if (lineItems.length === 0) return null;
+    if (lineItems.length === 0) {
+      if (supportsScheduleLock) {
+        await this.packagePlansRepository.releaseRestaurantPayoutSchedule(
+          input.restaurantId,
+          lockToken,
+        );
+      }
+      return null;
+    }
 
     const specialInvoice = {
       ...invoice,
@@ -1196,13 +1444,38 @@ export class PackagePlansService {
       ),
       issuedAt: input.paidAt,
       period: {
-        from:
-          lineItems[0]?.paidAt instanceof Date
-            ? lineItems[0].paidAt
-            : invoice.period.from,
-        to: periodTo,
+        from: schedule?.lastFinalizedAt ?? invoice.period.from,
+        to: input.paidAt,
       },
       lineItems,
+      monthlyBilling: {
+        months: invoice.monthlyBilling.months.map((rawMonth) => {
+          const month = rawMonth as Record<string, number | string | null>;
+          const commissionBefore = Number(month.commissionDeductedBefore ?? 0);
+          const monthlyFeeBefore = Number(month.monthlyFeeDeductedBefore ?? 0);
+          const monthlyFeeAmount = Number(month.monthlyFeeAmount ?? 0);
+          const commissionCap =
+            month.commissionCapAmount === null
+              ? null
+              : Number(month.commissionCapAmount ?? 0);
+          return {
+            ...month,
+            commissionDeductedThisPayout: 0,
+            commissionDeductedThisMonth: commissionBefore,
+            commissionCapRemaining:
+              commissionCap === null
+                ? null
+                : Math.max(commissionCap - commissionBefore, 0),
+            monthlyFeeScheduledToDate: monthlyFeeBefore,
+            monthlyFeeDeductedThisPayout: 0,
+            monthlyFeeDeductedThisMonth: monthlyFeeBefore,
+            monthlyFeeOutstandingAmount: Math.max(
+              monthlyFeeAmount - monthlyFeeBefore,
+              0,
+            ),
+          };
+        }),
+      },
       sourceKey,
       payoutRequestId: input.payoutRequestId,
       totals: {
@@ -1215,27 +1488,15 @@ export class PackagePlansService {
           (sum, item) => sum + Number(item.grossAmount),
           0,
         ),
-        platformCommissionAmount: lineItems.reduce(
-          (sum, item) => sum + Number(item.platformCommissionAmount),
-          0,
-        ),
-        restaurantTransactionFeeAmount: lineItems.reduce(
-          (sum, item) => sum + Number(item.transactionFeeAmount),
-          0,
-        ),
+        platformCommissionAmount: 0,
+        restaurantTransactionFeeAmount: 0,
         vatPercentage: invoice.totals.vatPercentage,
-        vatAmount: lineItems.reduce(
-          (sum, item) => sum + Number(item.vatAmount),
-          0,
-        ),
+        vatAmount: 0,
         previousPayoutAmount: lineItems.reduce(
           (sum, item) => sum + Number(item.previousPayoutAmount),
           0,
         ),
-        monthlyFeeDeductedAmount: lineItems.reduce(
-          (sum, item) => sum + Number(item.monthlyFeeAmount),
-          0,
-        ),
+        monthlyFeeDeductedAmount: 0,
         monthlyFeeOutstandingAmount: invoice.totals.monthlyFeeOutstandingAmount,
         restaurantPayoutAmount: lineItems.reduce(
           (sum, item) => sum + Number(item.restaurantPayoutAmount),
@@ -1249,7 +1510,12 @@ export class PackagePlansService {
     await this.persistWeeklyPayoutInvoice(
       { uid: input.paidBy, role: UserRoleEnum.SUPER_ADMIN } as AuthUserContext,
       specialInvoice,
-      { status: GeneratedInvoiceStatus.SENT },
+      {
+        status: GeneratedInvoiceStatus.SENT,
+        lockToken: supportsScheduleLock ? lockToken : undefined,
+        finalizedAt: input.paidAt,
+        automaticPayoutEligible: false,
+      },
     );
 
     return specialInvoice;
@@ -1406,61 +1672,326 @@ export class PackagePlansService {
     }
   }
 
-  async emailDuePayoutInvoices(now = new Date()) {
-    this.ensureInvoiceAutomationConfigured();
-    const systemUser = this.systemInvoiceUser();
-    const subscriptions =
-      await this.packagePlansRepository.listActiveRestaurantSubscriptionsForPayouts();
-    const results = { sent: 0, skipped: 0 };
-
-    for (const subscription of subscriptions) {
-      if (!subscription.restaurantId) {
-        results.skipped += 1;
-        continue;
-      }
-
-      const plan = this.resolveSubscriptionInvoicePlan(subscription);
-      const period = this.resolveLastCompletedPayoutPeriod(
-        plan.payoutCycle,
-        now,
+  async listPayoutInvoiceEmailReconciliations(user: AuthUserContext) {
+    this.ensureSuperAdmin(user);
+    const items =
+      await this.packagePlansRepository.listPayoutInvoiceEmailsRequiringReconciliation(
+        100,
       );
-      const invoice = await this.buildWeeklyPayoutInvoice({
-        restaurantId: subscription.restaurantId,
-        fromDate: period.from.toISOString(),
-        toDate: period.to.toISOString(),
+    return { data: items, meta: { limit: 100 } };
+  }
+
+  async reconcilePayoutInvoiceEmail(
+    user: AuthUserContext,
+    generatedInvoiceId: string,
+    dto: ReconcilePayoutInvoiceEmailDto,
+  ) {
+    this.ensureSuperAdmin(user);
+    const reconciled =
+      await this.packagePlansRepository.reconcilePayoutInvoiceEmail({
+        generatedInvoiceId,
+        action: dto.action,
+        actorId: user.uid,
+        reconciledAt: new Date(),
+        note: dto.note,
       });
-      const recipientEmail = invoice.restaurant.billingEmail;
-      const sourceKey = this.buildWeeklyPayoutInvoiceSourceKey(invoice);
-      const hasPayoutActivity =
-        invoice.totals.ordersCount > 0 ||
-        invoice.totals.monthlyFeeDeductedAmount > 0;
-
-      if (
-        !hasPayoutActivity ||
-        (await this.invoiceRecordsService?.hasRecord(
-          GeneratedInvoiceKind.WEEKLY_PAYOUT,
-          sourceKey,
-        ))
-      ) {
-        results.skipped += 1;
-        continue;
-      }
-
-      if (!recipientEmail) {
-        await this.persistWeeklyPayoutInvoice(systemUser, invoice);
-        results.skipped += 1;
-        continue;
-      }
-
-      await this.deliverWeeklyPayoutInvoice(
-        systemUser,
-        invoice,
-        recipientEmail,
+    if (!reconciled) {
+      throw new BadRequestException(
+        'Payout email is not awaiting reconciliation or was already reconciled',
       );
-      results.sent += 1;
+    }
+
+    if (dto.action === PayoutInvoiceEmailReconciliationAction.RESEND) {
+      const invoice = this.hydrateStoredPayoutInvoiceSnapshot(
+        reconciled.generatedInvoice.snapshot,
+      );
+      const sent = await this.deliverWeeklyPayoutInvoice(
+        user,
+        invoice,
+        reconciled.recipientEmail,
+        generatedInvoiceId,
+      );
+      if (!sent) {
+        throw new BadRequestException(
+          'Payout email resend was claimed by another worker',
+        );
+      }
+    }
+
+    return {
+      data: {
+        generatedInvoiceId,
+        action: dto.action,
+        deliveryState:
+          dto.action === PayoutInvoiceEmailReconciliationAction.DELIVERED ||
+          dto.action === PayoutInvoiceEmailReconciliationAction.RESEND
+            ? 'SENT'
+            : 'RETRY_WAIT',
+        providerMessageKey: reconciled.providerMessageKey,
+      },
+    };
+  }
+
+  async retryDuePayoutInvoiceEmails(now = new Date()) {
+    this.ensureInvoiceAutomationConfigured();
+    const reconciled =
+      await this.packagePlansRepository.reconcileExpiredPayoutInvoiceEmailClaims(
+        now,
+        100,
+      );
+    const due = await this.packagePlansRepository.listDuePayoutInvoiceEmails(
+      now,
+      100,
+    );
+    const results = {
+      sent: 0,
+      failed: 0,
+      skipped: 0,
+      unknown: reconciled.unknown,
+      recovered: reconciled.retryable,
+    };
+    const systemUser = this.systemInvoiceUser();
+
+    for (const item of due) {
+      try {
+        const invoice = this.hydrateStoredPayoutInvoiceSnapshot(
+          item.generatedInvoice.snapshot,
+        );
+        const sent = await this.deliverWeeklyPayoutInvoice(
+          systemUser,
+          invoice,
+          item.recipientEmail,
+          item.generatedInvoiceId,
+        );
+        if (sent) results.sent += 1;
+        else results.skipped += 1;
+      } catch {
+        results.failed += 1;
+      }
     }
 
     return results;
+  }
+
+  async emailDuePayoutInvoices(now = new Date()) {
+    this.ensureInvoiceAutomationConfigured();
+    const systemUser = this.systemInvoiceUser();
+    const results = { sent: 0, skipped: 0 };
+    let cursor: string | undefined;
+
+    while (true) {
+      const subscriptions =
+        await this.packagePlansRepository.listActiveRestaurantSubscriptionsForPayouts(
+          cursor,
+          100,
+        );
+      if (subscriptions.length === 0) break;
+      for (const subscription of subscriptions) {
+        if (!subscription.restaurantId) {
+          results.skipped += 1;
+          continue;
+        }
+
+        const plan = this.resolveSubscriptionInvoicePlan(subscription);
+        const restaurant =
+          await this.packagePlansRepository.findRestaurantPayoutScope(
+            subscription.restaurantId,
+          );
+        if (!restaurant) {
+          results.skipped += 1;
+          continue;
+        }
+        const supportsScheduleLock =
+          typeof this.packagePlansRepository.acquireRestaurantPayoutSchedule ===
+          'function';
+        const lockToken = randomUUID();
+        const schedule = supportsScheduleLock
+          ? await this.packagePlansRepository.acquireRestaurantPayoutSchedule({
+              restaurantId: subscription.restaurantId,
+              lockToken,
+              now,
+              lockExpiresAt: new Date(now.getTime() + 15 * 60 * 1000),
+            })
+          : null;
+        if (supportsScheduleLock && !schedule) {
+          results.skipped += 1;
+          continue;
+        }
+
+        const timezone = this.resolveRestaurantPayoutTimezone(restaurant);
+        const fallbackPeriod = this.resolveLastCompletedPayoutPeriod(
+          plan.payoutCycle,
+          now,
+          timezone,
+        );
+        const nextAutomaticAt = schedule?.lastFinalizedAt
+          ? nextRestaurantPayoutAt(
+              schedule.lastFinalizedAt,
+              plan.payoutCycle,
+              timezone,
+            )
+          : fallbackPeriod.to;
+        if (schedule?.lastFinalizedAt && now < nextAutomaticAt) {
+          await this.packagePlansRepository.releaseRestaurantPayoutSchedule(
+            subscription.restaurantId,
+            lockToken,
+          );
+          results.skipped += 1;
+          continue;
+        }
+        const period = schedule?.lastFinalizedAt
+          ? { from: schedule.lastFinalizedAt, to: nextAutomaticAt }
+          : fallbackPeriod;
+
+        try {
+          const invoice = await this.buildWeeklyPayoutInvoice({
+            restaurantId: subscription.restaurantId,
+            fromDate: period.from.toISOString(),
+            toDate: period.to.toISOString(),
+          });
+          const recipientEmail = invoice.restaurant.billingEmail;
+          const sourceKey = this.buildWeeklyPayoutInvoiceSourceKey(invoice);
+          const hasPayoutActivity =
+            invoice.totals.ordersCount > 0 ||
+            invoice.totals.monthlyFeeDeductedAmount > 0;
+
+          if (!hasPayoutActivity) {
+            if (supportsScheduleLock) {
+              await this.packagePlansRepository.releaseRestaurantPayoutSchedule(
+                subscription.restaurantId,
+                lockToken,
+              );
+            }
+            results.skipped += 1;
+            continue;
+          }
+          const legacyHasRecord =
+            typeof this.packagePlansRepository.findFinalizedPayoutInvoice !==
+              'function' &&
+            Boolean(
+              await this.invoiceRecordsService?.hasRecord?.(
+                GeneratedInvoiceKind.WEEKLY_PAYOUT,
+                sourceKey,
+              ),
+            );
+          if (legacyHasRecord) {
+            if (supportsScheduleLock) {
+              await this.packagePlansRepository.releaseRestaurantPayoutSchedule(
+                subscription.restaurantId,
+                lockToken,
+              );
+            }
+            results.skipped += 1;
+            continue;
+          }
+          const stored =
+            typeof this.packagePlansRepository.findFinalizedPayoutInvoice ===
+            'function'
+              ? await this.packagePlansRepository.findFinalizedPayoutInvoice(
+                  sourceKey,
+                )
+              : null;
+          if (stored) {
+            if (supportsScheduleLock) {
+              await this.packagePlansRepository.releaseRestaurantPayoutSchedule(
+                subscription.restaurantId,
+                lockToken,
+              );
+            }
+            const storedInvoice = this.hydrateStoredPayoutInvoiceSnapshot(
+              stored.snapshot,
+            );
+            const sent = await this.deliverWeeklyPayoutInvoice(
+              systemUser,
+              storedInvoice,
+              storedInvoice.restaurant.billingEmail ?? '',
+              stored.id,
+            );
+            if (sent) results.sent += 1;
+            else results.skipped += 1;
+            continue;
+          }
+
+          if (!recipientEmail) {
+            await this.persistWeeklyPayoutInvoice(systemUser, invoice, {
+              status: GeneratedInvoiceStatus.SENT,
+              lockToken: supportsScheduleLock ? lockToken : undefined,
+              finalizedAt: period.to,
+              automaticPayoutEligible: true,
+            });
+            results.skipped += 1;
+            continue;
+          }
+
+          const finalized = await this.persistWeeklyPayoutInvoice(
+            systemUser,
+            invoice,
+            {
+              status: GeneratedInvoiceStatus.SENT,
+              recipientEmail,
+              lockToken: supportsScheduleLock ? lockToken : undefined,
+              finalizedAt: period.to,
+              automaticPayoutEligible: true,
+            },
+          );
+          if (!finalized) {
+            throw new InternalServerErrorException(
+              'Payout invoice persistence is not configured',
+            );
+          }
+          await this.deliverWeeklyPayoutInvoice(
+            systemUser,
+            this.hydrateStoredPayoutInvoiceSnapshot(finalized.invoice.snapshot),
+            recipientEmail,
+            finalized.invoice.id,
+          );
+          results.sent += 1;
+        } catch (error) {
+          if (supportsScheduleLock) {
+            await this.packagePlansRepository.releaseRestaurantPayoutSchedule(
+              subscription.restaurantId,
+              lockToken,
+            );
+          }
+          throw error;
+        }
+      }
+      if (subscriptions.length < 100) break;
+      cursor = subscriptions.at(-1)?.id;
+    }
+
+    return results;
+  }
+
+  private async findStoredPayoutInvoice(
+    query: WeeklyRestaurantPayoutInvoiceQueryDto,
+  ) {
+    if (
+      typeof this.packagePlansRepository.findFinalizedPayoutInvoice !==
+      'function'
+    ) {
+      return null;
+    }
+    const restaurant =
+      await this.packagePlansRepository.findRestaurantPayoutScope(
+        query.restaurantId,
+      );
+    if (!restaurant) throw new NotFoundException('Restaurant not found');
+    const subscription =
+      await this.packagePlansRepository.findActiveRestaurantSubscription(
+        restaurant.id,
+      );
+    const plan = subscription
+      ? this.resolveSubscriptionInvoicePlan(subscription)
+      : null;
+    const period = this.resolvePayoutInvoicePeriod(
+      query,
+      plan?.payoutCycle,
+      this.resolveRestaurantPayoutTimezone(restaurant),
+    );
+    return this.packagePlansRepository.findFinalizedPayoutInvoice(
+      this.buildRegularPayoutSourceKey(restaurant.id, period.from, period.to),
+    );
   }
 
   private async buildWeeklyPayoutInvoice(
@@ -1482,8 +2013,17 @@ export class PackagePlansService {
     const plan = subscription
       ? this.resolveSubscriptionInvoicePlan(subscription)
       : null;
-    const period = this.resolvePayoutInvoicePeriod(query, plan?.payoutCycle);
-    const sourceKey = `${restaurant.id}:${period.from.toISOString()}:${period.to.toISOString()}`;
+    const payoutTimezone = this.resolveRestaurantPayoutTimezone(restaurant);
+    const period = this.resolvePayoutInvoicePeriod(
+      query,
+      plan?.payoutCycle,
+      payoutTimezone,
+    );
+    const sourceKey = this.buildRegularPayoutSourceKey(
+      restaurant.id,
+      period.from,
+      period.to,
+    );
     const orders = await this.packagePlansRepository.listPaidRestaurantOrders(
       restaurant.id,
       period.from,
@@ -1491,12 +2031,20 @@ export class PackagePlansService {
       true,
     );
     const specialPayouts = await this.listSpecialPayoutSummary(restaurant.id);
-    const defaultCurrency = await this.resolveDefaultCurrency();
-    const billingMonths = this.listPayoutBillingMonths(period, orders);
+    const [defaultCurrency, platformLegalAddress] = await Promise.all([
+      this.resolveDefaultCurrency(),
+      this.resolveDeliveryWayLegalAddress(),
+    ]);
+    const billingMonths = this.listPayoutBillingMonths(
+      period,
+      orders,
+      payoutTimezone,
+    );
     const monthlyHistory = await this.listMonthlyBillingHistory(
       restaurant.id,
       billingMonths,
       sourceKey,
+      payoutTimezone,
     );
     const remainingCommissionCaps = new Map<string, Prisma.Decimal | null>();
     const commissionCapsBefore = new Map<string, Prisma.Decimal | null>();
@@ -1524,6 +2072,7 @@ export class PackagePlansService {
       .map((order) => {
         const billingMonth = this.toBillingMonth(
           order.paidAt ?? order.createdAt,
+          payoutTimezone,
         );
         const orderAmount = new Prisma.Decimal(
           order.totalAmount,
@@ -1656,14 +2205,15 @@ export class PackagePlansService {
         monthLineItems.map((item) => item.platformCommissionAmount),
       );
       const monthlyFeeAmount = this.resolveMonthlyPayoutFee(plan);
+      const payoutOpportunities = payoutOpportunitiesInLocalMonth(
+        plan?.payoutCycle ?? PackagePayoutCycle.WEEKLY,
+        month,
+      );
       const monthlyFeeScheduledToDate = this.resolveMonthlyFeeScheduledToDate(
         monthlyFeeAmount,
-        month,
-        period.to,
-      );
-      const monthlyFeeDue = Prisma.Decimal.max(
-        monthlyFeeScheduledToDate.minus(history.monthlyFeeDeductedAmount),
-        new Prisma.Decimal(0),
+        history.feePayoutCount,
+        history.monthlyFeeDeductedAmount,
+        payoutOpportunities,
       );
       const availablePayout = this.sumDecimalValues(
         monthLineItems.map((item) => item.restaurantPayoutAmount),
@@ -1671,10 +2221,15 @@ export class PackagePlansService {
       const monthlyFeeVatMultiplier = new Prisma.Decimal(1).plus(
         new Prisma.Decimal(plan?.vatPercentage ?? 0).div(100),
       );
-      let monthlyFeeDeductedThisPayout = Prisma.Decimal.min(
-        monthlyFeeDue,
-        availablePayout.div(monthlyFeeVatMultiplier),
-      ).toDecimalPlaces(2);
+      let monthlyFeeDeductedThisPayout = allocateMonthlyFee({
+        payoutSequence: history.feePayoutCount + 1,
+        payoutOpportunities,
+        allocatedBefore: history.monthlyFeeDeductedAmount,
+        availableAfterOtherDeductions: availablePayout.div(
+          monthlyFeeVatMultiplier,
+        ),
+        monthlyFee: monthlyFeeAmount,
+      });
 
       for (const item of monthLineItems) {
         if (monthlyFeeDeductedThisPayout.lessThanOrEqualTo(0)) break;
@@ -1689,10 +2244,10 @@ export class PackagePlansService {
         item.monthlyFeeAmount = lineFee;
         item.monthlyFeeVatAmount = lineFeeVat;
         item.vatAmount = item.vatAmount.plus(lineFeeVat).toDecimalPlaces(2);
-        item.restaurantPayoutAmount = item.restaurantPayoutAmount
-          .minus(lineFee)
-          .minus(lineFeeVat)
-          .toDecimalPlaces(2);
+        item.restaurantPayoutAmount = Prisma.Decimal.max(
+          item.restaurantPayoutAmount.minus(lineFee).minus(lineFeeVat),
+          new Prisma.Decimal(0),
+        ).toDecimalPlaces(2);
         monthlyFeeDeductedThisPayout =
           monthlyFeeDeductedThisPayout.minus(lineFee);
       }
@@ -1766,9 +2321,18 @@ export class PackagePlansService {
     const monthlyFeeOutstandingAmount = this.sumDecimalValues(
       monthlyBilling.map((item) => item.monthlyFeeOutstandingAmount),
     );
-    const restaurantPayoutAmount = this.sumDecimalValues(
-      lineItems.map((item) => item.restaurantPayoutAmount),
-    );
+    // The payout summary is an aggregate settlement. Offline-order commission and
+    // VAT are liabilities against platform-held funds, so calculating per-row and
+    // clamping each row would overstate the final payout.
+    const restaurantPayoutAmount = Prisma.Decimal.max(
+      grossAmount
+        .minus(platformCommissionAmount)
+        .minus(restaurantTransactionFeeAmount)
+        .minus(vatAmount)
+        .minus(previousPayoutAmount)
+        .minus(monthlyFeeDeductedAmount),
+      new Prisma.Decimal(0),
+    ).toDecimalPlaces(2);
     const currency = defaultCurrency;
 
     return {
@@ -1777,9 +2341,12 @@ export class PackagePlansService {
         period.from,
         period.to,
       ),
+      shopId: restaurant.id,
+      platformLegalAddress,
       restaurant: {
         id: restaurant.id,
         name: restaurant.name,
+        timezone: payoutTimezone,
         slug: restaurant.slug,
         billingEmail: this.resolveRestaurantPayoutEmail(restaurant),
         address: this.resolveRestaurantPayoutAddress(restaurant),
@@ -1789,14 +2356,35 @@ export class PackagePlansService {
       subscription: subscription
         ? {
             id: subscription.id,
+            packagePlanId: plan?.id ?? subscription.packagePlanId,
+            billingModel: plan?.billingModel ?? PackageBillingModel.PLAN,
             billingInterval: plan?.billingInterval ?? BillingInterval.MONTHLY,
             payoutCycle: plan?.payoutCycle ?? PackagePayoutCycle.WEEKLY,
+            commissionType:
+              plan?.commissionType ?? PackageCommissionType.PERCENTAGE,
+            commissionPercentage: Number(plan?.commissionPercentage ?? 0),
+            commissionFixedAmount: Number(plan?.commissionFixedAmount ?? 0),
+            commissionCapAmount:
+              plan?.commissionCapAmount === null ||
+              plan?.commissionCapAmount === undefined
+                ? null
+                : Number(plan.commissionCapAmount),
+            vatPercentage: Number(plan?.vatPercentage ?? 0),
+            monthlyFeeAmount: Number(this.resolveMonthlyPayoutFee(plan)),
           }
         : null,
       issuedAt: new Date(),
       period,
       lineItems: lineItems.map((item) => ({
         ...item,
+        branch: item.branch
+          ? {
+              id: item.branch.id,
+              name: item.branch.name,
+              ownerName: this.resolveBranchOwnerName(item.branch),
+              address: this.resolveCompactBranchAddress(item.branch.settings),
+            }
+          : null,
         grossAmount: Number(item.grossAmount),
         totalOrderAmount: Number(item.totalOrderAmount),
         platformCommissionAmount: Number(item.platformCommissionAmount),
@@ -1884,11 +2472,92 @@ export class PackagePlansService {
     };
   }
 
-  private async listSpecialPayoutSummary(restaurantId: string) {
+  private async listBoundedRestaurantPayoutHistoryInvoices(
+    restaurantId: string,
+    from: Date,
+    billingMonths: string[],
+    timezone: string,
+  ) {
+    if (
+      typeof this.packagePlansRepository.listRestaurantPayoutInvoicesSince ===
+      'function'
+    ) {
+      return this.packagePlansRepository.listRestaurantPayoutInvoicesSince(
+        restaurantId,
+        from,
+        WALLET_PAYOUT_INVOICE_MAX + 1,
+      );
+    }
+
+    const sortedMonths = [...billingMonths].sort();
+    const lastMonth = sortedMonths.at(-1);
+    const to = lastMonth
+      ? this.resolveBillingMonthPeriod(lastMonth, timezone).to
+      : new Date();
+    return (
+      (await this.packagePlansRepository.listRestaurantMonthlyPayoutInvoices?.(
+        restaurantId,
+        from,
+        to,
+      )) ?? []
+    );
+  }
+
+  private async listBoundedRestaurantWalletPayoutOrders(
+    restaurantId: string,
+    from: Date,
+  ): Promise<RestaurantPayoutOrder[]> {
+    const orders: RestaurantPayoutOrder[] = [];
+    let cursor: string | undefined;
+
+    for (let batch = 0; batch < WALLET_PAYOUT_ORDER_MAX_BATCHES; batch += 1) {
+      const page =
+        await this.packagePlansRepository.listRestaurantWalletPayoutOrders(
+          restaurantId,
+          {
+            from,
+            cursor,
+            take: WALLET_PAYOUT_ORDER_BATCH_SIZE + 1,
+          },
+        );
+      const hasMore = page.length > WALLET_PAYOUT_ORDER_BATCH_SIZE;
+      const boundedPage = page.slice(0, WALLET_PAYOUT_ORDER_BATCH_SIZE);
+      if (
+        boundedPage.some(
+          (order) =>
+            order.transactions.length > WALLET_PAYOUT_TRANSACTION_MAX_PER_ORDER,
+        )
+      ) {
+        throw new InternalServerErrorException(
+          'An order transaction history exceeds the safe processing limit',
+        );
+      }
+      orders.push(...boundedPage);
+      if (!hasMore) return orders;
+      cursor = boundedPage.at(-1)?.id;
+      if (!cursor) break;
+    }
+
+    throw new InternalServerErrorException(
+      'Unsettled payout history exceeds the safe processing limit',
+    );
+  }
+
+  private async listSpecialPayoutSummary(
+    restaurantId: string,
+    from = new Date(0),
+  ) {
     const invoices =
       await this.packagePlansRepository.listRestaurantSpecialPayoutInvoices?.(
         restaurantId,
+        from,
+        WALLET_PAYOUT_INVOICE_MAX + 1,
       );
+    if ((invoices?.length ?? 0) > WALLET_PAYOUT_INVOICE_MAX) {
+      throw new InternalServerErrorException(
+        'Payout invoice history exceeds the safe processing limit',
+      );
+    }
     const payoutAmountsByOrder = new Map<string, Prisma.Decimal>();
     let commissionAmount = new Prisma.Decimal(0);
 
@@ -1930,27 +2599,39 @@ export class PackagePlansService {
     restaurantId: string,
     billingMonths: string[],
     excludeSourceKey?: string,
+    timezone = 'UTC',
+    prefetchedInvoices?: Awaited<
+      ReturnType<PackagePlansRepository['listRestaurantPayoutInvoicesSince']>
+    >,
   ) {
     const history = new Map<string, MonthlyBillingHistory>();
 
     if (
+      !prefetchedInvoices &&
       typeof this.packagePlansRepository.listRestaurantMonthlyPayoutInvoices !==
-      'function'
+        'function'
     ) {
       return history;
     }
 
     for (const month of billingMonths) {
-      const { from, to } = this.resolveBillingMonthPeriod(month);
-      const invoices =
-        await this.packagePlansRepository.listRestaurantMonthlyPayoutInvoices(
-          restaurantId,
-          from,
-          to,
-          excludeSourceKey,
-        );
+      const { from, to } = this.resolveBillingMonthPeriod(month, timezone);
+      const invoices = prefetchedInvoices
+        ? prefetchedInvoices.filter(
+            (invoice) =>
+              (!excludeSourceKey || invoice.sourceKey !== excludeSourceKey) &&
+              (!invoice.periodFrom || invoice.periodFrom < to) &&
+              (!invoice.periodTo || invoice.periodTo > from),
+          )
+        : await this.packagePlansRepository.listRestaurantMonthlyPayoutInvoices(
+            restaurantId,
+            from,
+            to,
+            excludeSourceKey,
+          );
       let commissionDeductedAmount = new Prisma.Decimal(0);
       let monthlyFeeDeductedAmount = new Prisma.Decimal(0);
+      let feePayoutCount = 0;
 
       for (const invoice of invoices) {
         const snapshot = this.asJsonObject(invoice.snapshot);
@@ -1968,9 +2649,12 @@ export class PackagePlansService {
           commissionDeductedAmount = commissionDeductedAmount.plus(
             this.readDecimal(record.commissionDeductedThisPayout),
           );
-          monthlyFeeDeductedAmount = monthlyFeeDeductedAmount.plus(
-            this.readDecimal(record.monthlyFeeDeductedThisPayout),
+          const feeAllocated = this.readDecimal(
+            record.monthlyFeeDeductedThisPayout,
           );
+          monthlyFeeDeductedAmount =
+            monthlyFeeDeductedAmount.plus(feeAllocated);
+          if (!invoice.sourceKey?.includes(':special:')) feePayoutCount += 1;
           continue;
         }
 
@@ -1980,7 +2664,10 @@ export class PackagePlansService {
         for (const item of lineItems) {
           const line = this.asJsonObject(item);
           const paidAt = this.readString(line.paidAt);
-          if (paidAt && this.toBillingMonth(new Date(paidAt)) === month) {
+          if (
+            paidAt &&
+            this.toBillingMonth(new Date(paidAt), timezone) === month
+          ) {
             commissionDeductedAmount = commissionDeductedAmount.plus(
               this.readDecimal(line.platformCommissionAmount),
             );
@@ -1991,6 +2678,7 @@ export class PackagePlansService {
       history.set(month, {
         commissionDeductedAmount: commissionDeductedAmount.toDecimalPlaces(2),
         monthlyFeeDeductedAmount: monthlyFeeDeductedAmount.toDecimalPlaces(2),
+        feePayoutCount,
       });
     }
 
@@ -2005,6 +2693,7 @@ export class PackagePlansService {
       history.get(month) ?? {
         commissionDeductedAmount: new Prisma.Decimal(0),
         monthlyFeeDeductedAmount: new Prisma.Decimal(0),
+        feePayoutCount: 0,
       }
     );
   }
@@ -2012,36 +2701,34 @@ export class PackagePlansService {
   private listPayoutBillingMonths(
     period: { from: Date; to: Date },
     orders: RestaurantPayoutOrder[],
+    timezone = 'UTC',
   ) {
-    const months = new Set<string>();
-    const cursor = new Date(
-      Date.UTC(period.from.getUTCFullYear(), period.from.getUTCMonth(), 1),
-    );
-    const lastInstant = new Date(period.to.getTime() - 1);
-    const end = new Date(
-      Date.UTC(lastInstant.getUTCFullYear(), lastInstant.getUTCMonth(), 1),
-    );
-
-    while (cursor <= end) {
-      months.add(this.toBillingMonth(cursor));
-      cursor.setUTCMonth(cursor.getUTCMonth() + 1);
-    }
+    const months = new Set<string>(listRestaurantLocalMonths(period, timezone));
     for (const order of orders) {
-      months.add(this.toBillingMonth(order.paidAt ?? order.createdAt));
+      months.add(
+        this.toBillingMonth(order.paidAt ?? order.createdAt, timezone),
+      );
     }
 
     return [...months].sort();
   }
 
-  private resolveBillingMonthPeriod(month: string) {
-    const [year, monthNumber] = month.split('-').map(Number);
-    const from = new Date(Date.UTC(year, monthNumber - 1, 1));
-    const to = new Date(Date.UTC(year, monthNumber, 1));
-    return { from, to };
+  private resolveBillingMonthPeriod(month: string, timezone = 'UTC') {
+    return restaurantLocalMonthPeriod(month, timezone);
   }
 
-  private toBillingMonth(date: Date) {
-    return `${date.getUTCFullYear()}-${String(date.getUTCMonth() + 1).padStart(2, '0')}`;
+  private toBillingMonth(date: Date, timezone = 'UTC') {
+    const parts = new Intl.DateTimeFormat('en-CA', {
+      timeZone: timezone,
+      year: 'numeric',
+      month: '2-digit',
+    }).formatToParts(date);
+    const year = parts.find((part) => part.type === 'year')?.value;
+    const month = parts.find((part) => part.type === 'month')?.value;
+    if (!year || !month) {
+      throw new BadRequestException('Unable to resolve payout billing month');
+    }
+    return `${year}-${month}`;
   }
 
   private resolveMonthlyPayoutFee(
@@ -2062,26 +2749,24 @@ export class PackagePlansService {
 
   private resolveMonthlyFeeScheduledToDate(
     monthlyFeeAmount: Prisma.Decimal,
-    month: string,
-    periodTo: Date,
+    feePayoutCount: number,
+    allocatedBefore: Prisma.Decimal,
+    payoutOpportunities: number,
   ) {
     if (monthlyFeeAmount.lessThanOrEqualTo(0)) {
       return new Prisma.Decimal(0);
     }
-
-    const { from, to } = this.resolveBillingMonthPeriod(month);
-    const coveredTo = new Date(Math.min(periodTo.getTime(), to.getTime()));
-    if (coveredTo <= from) return new Prisma.Decimal(0);
-    if (coveredTo >= to) return monthlyFeeAmount;
-
-    const lastCoveredDay = new Date(coveredTo.getTime() - 1).getUTCDate();
-    const installments = Math.min(4, Math.ceil(lastCoveredDay / 7));
-    const regularInstallment = monthlyFeeAmount.div(4).toDecimalPlaces(2);
-
-    if (installments < 4) {
-      return regularInstallment.mul(installments).toDecimalPlaces(2);
-    }
-    return monthlyFeeAmount;
+    return allocatedBefore
+      .plus(
+        allocateMonthlyFee({
+          payoutSequence: feePayoutCount + 1,
+          payoutOpportunities,
+          allocatedBefore,
+          availableAfterOtherDeductions: monthlyFeeAmount,
+          monthlyFee: monthlyFeeAmount,
+        }),
+      )
+      .toDecimalPlaces(2);
   }
 
   private sumDecimalValues(values: Prisma.Decimal[]) {
@@ -2152,17 +2837,45 @@ export class PackagePlansService {
   private resolvePayoutInvoicePeriod(
     query: WeeklyRestaurantPayoutInvoiceQueryDto,
     payoutCycle: PackagePayoutCycle = PackagePayoutCycle.WEEKLY,
+    timezone = 'Europe/Berlin',
   ) {
     const to = query.toDate ? new Date(query.toDate) : new Date();
     const from = query.fromDate
       ? new Date(query.fromDate)
-      : this.resolveLastCompletedPayoutPeriod(payoutCycle, to).from;
+      : this.resolveLastCompletedPayoutPeriod(payoutCycle, to, timezone).from;
 
     if (from >= to) {
       throw new BadRequestException('toDate must be after fromDate');
     }
+    const maximumPeriodMilliseconds = 35 * 24 * 60 * 60 * 1000;
+    if (to.getTime() - from.getTime() > maximumPeriodMilliseconds) {
+      throw new BadRequestException(
+        'Payout invoice periods cannot exceed 35 days',
+      );
+    }
 
     return { from, to };
+  }
+
+  private async resolveInitialManualPayoutStart(
+    restaurantId: string,
+    boundaryTo: Date,
+  ) {
+    const restaurant =
+      await this.packagePlansRepository.findRestaurantPayoutScope(restaurantId);
+    if (!restaurant) throw new NotFoundException('Restaurant not found');
+    const subscription =
+      await this.packagePlansRepository.findActiveRestaurantSubscription(
+        restaurantId,
+      );
+    const plan = subscription
+      ? this.resolveSubscriptionInvoicePlan(subscription)
+      : null;
+    return previousRestaurantPayoutAt(
+      boundaryTo,
+      plan?.payoutCycle ?? PackagePayoutCycle.WEEKLY,
+      this.resolveRestaurantPayoutTimezone(restaurant),
+    );
   }
 
   private buildWeeklyPayoutInvoiceNumber(
@@ -2170,9 +2883,14 @@ export class PackagePlansService {
     from: Date,
     to: Date,
   ) {
-    const fromStamp = from.toISOString().slice(0, 10).replace(/-/g, '');
-    const toStamp = to.toISOString().slice(0, 10).replace(/-/g, '');
-    return `PAYOUT-${restaurantId.slice(-6).toUpperCase()}-${fromStamp}-${toStamp}`;
+    const fromStamp = from.toISOString().replace(/[-:.]/g, '').slice(0, 15);
+    const toStamp = to.toISOString().replace(/[-:.]/g, '').slice(0, 15);
+    const sourceHash = createHash('sha256')
+      .update(this.buildRegularPayoutSourceKey(restaurantId, from, to))
+      .digest('hex')
+      .slice(0, 10)
+      .toUpperCase();
+    return `PAYOUT-${restaurantId.slice(-6).toUpperCase()}-${fromStamp}-${toStamp}-${sourceHash}`;
   }
 
   private buildSpecialPayoutInvoiceNumber(
@@ -2180,8 +2898,28 @@ export class PackagePlansService {
     payoutRequestId: string,
     paidAt: Date,
   ) {
-    const paidStamp = paidAt.toISOString().slice(0, 10).replace(/-/g, '');
-    return `PAYOUT-${restaurantId.slice(-6).toUpperCase()}-SPECIAL-${paidStamp}-${payoutRequestId.slice(-6).toUpperCase()}`;
+    const paidStamp = paidAt.toISOString().replace(/[-:.]/g, '').slice(0, 15);
+    const sourceHash = createHash('sha256')
+      .update(`${restaurantId}:${payoutRequestId}:${paidAt.toISOString()}`)
+      .digest('hex')
+      .slice(0, 10)
+      .toUpperCase();
+    return `PAYOUT-${restaurantId.slice(-6).toUpperCase()}-SPECIAL-${paidStamp}-${sourceHash}`;
+  }
+
+  private resolveRestaurantPayoutTimezone(restaurant: RestaurantPayoutScope) {
+    const settings = this.asJsonObject(restaurant.settings);
+    const timezone =
+      this.readNestedString(settings, ['timezone']) ??
+      this.readNestedString(settings, ['localization', 'timezone']) ??
+      this.readNestedString(settings, ['businessHours', 'timezone']) ??
+      'Europe/Berlin';
+    try {
+      new Intl.DateTimeFormat('en', { timeZone: timezone }).format(new Date());
+      return timezone;
+    } catch {
+      return 'Europe/Berlin';
+    }
   }
 
   private resolveRestaurantPayoutEmail(restaurant: RestaurantPayoutScope) {
@@ -3077,9 +3815,8 @@ export class PackagePlansService {
           ],
           rows: [
             invoice.documentType === 'CREDIT_NOTE'
-              ? `Credit Note Amount: ${this.formatInvoiceMoney(invoice.totals.creditAmount)} ${invoice.totals.currency} remaining credit owed to the restaurant after DeliveryWays fees are deducted.`
+              ? `Credit Note Amount: ${this.formatInvoiceMoney(invoice.totals.creditAmount)} ${invoice.totals.currency} remaining credit owed to the restaurant after DeliveryWay fees are deducted.`
               : `Invoice Amount Due: ${this.formatInvoiceMoney(invoice.totals.amountDue)} ${invoice.totals.currency}`,
-            `Subscription Status: ${invoice.status}`,
             invoice.note ? `Note: ${invoice.note}` : 'Note: N/A',
           ],
         },
@@ -3139,7 +3876,7 @@ export class PackagePlansService {
     invoice: Awaited<
       ReturnType<PackagePlansService['buildWeeklyPayoutInvoice']>
     >,
-  ) {
+  ): InvoicePdfSection {
     if (!invoice.lineItems.length) {
       return {
         title: 'Order Payout Details',
@@ -3154,26 +3891,43 @@ export class PackagePlansService {
       tables: [
         {
           columns: [
-            { header: 'Order ID', width: 106 },
-            { header: 'Paid At', width: 70 },
-            { header: 'Branch', width: 78 },
-            { header: 'Payment', width: 62 },
-            { header: `Gross (${invoice.totals.currency})`, width: 58 },
-            { header: 'Fee', width: 48 },
-            { header: 'Net', width: 58 },
+            { header: 'Order Number', width: 150 },
+            { header: 'Order Date and Time', width: 140 },
+            { header: 'Paid With', width: 100 },
+            {
+              header: `Total (${invoice.totals.currency})`,
+              width: 109,
+              align: 'right',
+            },
           ],
           rows: invoice.lineItems.map((item) => [
             item.orderId,
-            this.formatInvoiceDate(item.paidAt),
-            item.branch?.name ?? 'N/A',
-            item.paymentMethod ?? 'N/A',
-            this.formatInvoiceMoney(item.grossAmount),
-            this.formatInvoiceMoney(item.platformCommissionAmount),
-            this.formatInvoiceMoney(item.restaurantPayoutAmount),
+            this.formatInvoiceDateTime(
+              item.paidAt,
+              invoice.restaurant.timezone,
+            ),
+            this.formatInvoiceLabel(item.paymentMethod ?? 'N/A'),
+            this.formatInvoiceMoney(item.totalOrderAmount),
           ]),
         },
       ],
       rows: [
+        ...[
+          ...new Map(
+            invoice.lineItems
+              .filter((item) => item.branch)
+              .map((item) => [
+                item.branch?.id,
+                [
+                  item.branch?.name,
+                  item.branch?.ownerName,
+                  item.branch?.address,
+                ]
+                  .filter(Boolean)
+                  .join(' · '),
+              ]),
+          ).values(),
+        ].map((branch) => `Branch: ${branch}`),
         `Total Orders: ${invoice.totals.ordersCount}`,
         `Total Successful Order Amount: ${this.formatInvoiceMoney(invoice.totals.totalOrderAmount)} ${invoice.totals.currency}`,
         `Gross Collected: ${this.formatInvoiceMoney(invoice.totals.grossAmount)} ${invoice.totals.currency}`,
@@ -3241,7 +3995,7 @@ export class PackagePlansService {
     return [
       `Hi ${invoice.restaurant?.name ?? invoice.tenant.name},`,
       '',
-      `Please find attached DeliveryWays ${this.formatSubscriptionDocumentType(invoice.documentType).toLowerCase()} ${invoice.invoiceNumber}.`,
+      `Please find attached DeliveryWay ${this.formatSubscriptionDocumentType(invoice.documentType).toLowerCase()} ${invoice.invoiceNumber}.`,
       '',
       `Package: ${invoice.packagePlan.name}`,
       `Service Period: ${this.formatInvoiceDate(invoice.servicePeriod.from)} - ${this.formatInvoiceDate(invoice.servicePeriod.to)}`,
@@ -3254,11 +4008,11 @@ export class PackagePlansService {
       `Fees Total: ${this.formatInvoiceMoney(invoice.totals.totalFeesAmount)} ${invoice.totals.currency}`,
       `Online Payment Credit: -${this.formatInvoiceMoney(invoice.totals.onlinePaymentCreditAmount)} ${invoice.totals.currency}`,
       invoice.documentType === 'CREDIT_NOTE'
-        ? `Credit Note Amount: ${this.formatInvoiceMoney(invoice.totals.creditAmount)} ${invoice.totals.currency} remaining credit owed to the restaurant after DeliveryWays fees are deducted.`
+        ? `Credit Note Amount: ${this.formatInvoiceMoney(invoice.totals.creditAmount)} ${invoice.totals.currency} remaining credit owed to the restaurant after DeliveryWay fees are deducted.`
         : `Invoice Amount Due: ${this.formatInvoiceMoney(invoice.totals.amountDue)} ${invoice.totals.currency}`,
       `Payment Status: ${invoice.paymentStatus}`,
       '',
-      'DeliveryWays',
+      'DeliveryWay',
     ].join('\n');
   }
 
@@ -3268,13 +4022,16 @@ export class PackagePlansService {
     >,
   ) {
     return InvoicePdfBuilder.build({
-      title: `${this.formatInvoiceLabel(invoice.subscription?.payoutCycle ?? PackagePayoutCycle.WEEKLY)} Payout Invoice ${invoice.invoiceNumber}`,
+      title: `DeliveryWay ${this.formatInvoiceLabel(invoice.subscription?.payoutCycle ?? PackagePayoutCycle.WEEKLY)} Payout`,
       subtitle: invoice.restaurant.name,
       invoiceNumber: invoice.invoiceNumber,
       issuedAt: invoice.issuedAt,
       brandName: invoice.restaurant.name,
-      headerLines: this.deliveryWaysCompanyHeaderLines(),
+      headerLines: this.deliveryWaysCompanyHeaderLines(
+        invoice.platformLegalAddress,
+      ),
       meta: [
+        { label: 'Shop ID', value: invoice.shopId ?? invoice.restaurant.id },
         {
           label: 'Payout Cycle',
           value: this.formatInvoiceLabel(
@@ -3283,11 +4040,17 @@ export class PackagePlansService {
         },
         {
           label: 'Payout From',
-          value: this.formatInvoiceDate(invoice.period.from),
+          value: this.formatInvoiceDate(
+            invoice.period.from,
+            invoice.restaurant.timezone,
+          ),
         },
         {
           label: 'Payout To',
-          value: this.formatInvoiceDate(invoice.period.to),
+          value: this.formatPayoutPeriodEnd(
+            invoice.period.to,
+            invoice.restaurant.timezone,
+          ),
         },
         { label: 'Orders Count', value: invoice.totals.ordersCount },
         { label: 'Currency', value: invoice.totals.currency },
@@ -3357,7 +4120,10 @@ export class PackagePlansService {
               ],
             },
           ],
-          rows: [invoice.note],
+          rows: [
+            invoice.note,
+            'Accounting invariant: payout due equals gross collected minus commission, VAT, restaurant-paid transaction fees, monthly fees, and prior payouts.',
+          ],
         },
         {
           title: 'Monthly Billing Status',
@@ -3407,9 +4173,9 @@ export class PackagePlansService {
     return [
       `Hi ${invoice.restaurant.name},`,
       '',
-      `Please find attached DeliveryWays payout invoice ${invoice.invoiceNumber}.`,
+      `Please find attached DeliveryWay payout invoice ${invoice.invoiceNumber}.`,
       '',
-      `Payout Period: ${this.formatInvoiceDate(invoice.period.from)} - ${this.formatInvoiceDate(invoice.period.to)}`,
+      `Payout Period: ${this.formatInvoiceDate(invoice.period.from, invoice.restaurant.timezone)} - ${this.formatPayoutPeriodEnd(invoice.period.to, invoice.restaurant.timezone)}`,
       `Gross Collected: ${this.formatInvoiceMoney(invoice.totals.grossAmount)} ${invoice.totals.currency}`,
       `Platform Commission: ${this.formatInvoiceMoney(invoice.totals.platformCommissionAmount)} ${invoice.totals.currency}`,
       `Restaurant-paid Transaction Fees: ${this.formatInvoiceMoney(invoice.totals.restaurantTransactionFeeAmount)} ${invoice.totals.currency}`,
@@ -3418,7 +4184,7 @@ export class PackagePlansService {
       `VAT (${invoice.totals.vatPercentage}%): ${this.formatInvoiceMoney(invoice.totals.vatAmount)} ${invoice.totals.currency}`,
       `Restaurant Payout Due: ${this.formatInvoiceMoney(invoice.totals.restaurantPayoutAmount)} ${invoice.totals.currency}`,
       '',
-      'DeliveryWays',
+      'DeliveryWay',
     ].join('\n');
   }
 
@@ -3477,7 +4243,7 @@ export class PackagePlansService {
     const content = this.generateSubscriptionInvoicePdf(invoice);
     await this.mailerService.sendEmail(
       recipientEmail,
-      `DeliveryWays ${this.formatSubscriptionDocumentType(
+      `DeliveryWay ${this.formatSubscriptionDocumentType(
         invoice.documentType,
       ).toLowerCase()} ${invoice.invoiceNumber}`,
       this.buildSubscriptionInvoiceEmailBody(invoice),
@@ -3505,35 +4271,124 @@ export class PackagePlansService {
       ReturnType<PackagePlansService['buildWeeklyPayoutInvoice']>
     >,
     recipientEmail: string,
+    generatedInvoiceId: string,
   ) {
     if (!this.mailerService) {
       throw new InternalServerErrorException(
         'Mailer service is not configured',
       );
     }
+    if (
+      typeof this.packagePlansRepository.claimPayoutInvoiceEmail !== 'function'
+    ) {
+      await this.mailerService.sendEmail(
+        recipientEmail,
+        `DeliveryWay payout invoice ${invoice.invoiceNumber}`,
+        this.buildWeeklyPayoutInvoiceEmailBody(invoice),
+        {
+          attachments: [
+            {
+              filename: `${invoice.invoiceNumber}.pdf`,
+              content: this.generateWeeklyPayoutInvoicePdf(invoice),
+              contentType: 'application/pdf',
+            },
+          ],
+        },
+      );
+      return true;
+    }
 
-    const fileName = `${invoice.invoiceNumber}.pdf`;
-    const content = this.generateWeeklyPayoutInvoicePdf(invoice);
-    await this.mailerService.sendEmail(
-      recipientEmail,
-      `DeliveryWays payout invoice ${invoice.invoiceNumber}`,
-      this.buildWeeklyPayoutInvoiceEmailBody(invoice),
-      {
-        attachments: [
-          {
-            filename: fileName,
-            content,
-            contentType: 'application/pdf',
-          },
-        ],
-      },
+    const claimed = await this.packagePlansRepository.claimPayoutInvoiceEmail(
+      generatedInvoiceId,
+      new Date(),
     );
+    if (!claimed || !claimed.claimToken) return false;
+    const deliveryRecipient = claimed.recipientEmail;
+    let fileName: string;
+    let content: Buffer;
 
-    await this.persistWeeklyPayoutInvoice(user, invoice, {
-      eventType: GeneratedInvoiceEventType.EMAILED,
-      recipientEmail,
-      status: GeneratedInvoiceStatus.SENT,
-    });
+    try {
+      fileName = `${invoice.invoiceNumber}.pdf`;
+      content = this.generateWeeklyPayoutInvoicePdf(invoice);
+    } catch (error) {
+      await this.packagePlansRepository.markPayoutInvoiceEmailFailed({
+        outboxId: claimed.id,
+        claimToken: claimed.claimToken,
+        attempts: claimed.attempts,
+        failedAt: new Date(),
+        error:
+          error instanceof Error
+            ? error.message
+            : 'Email preparation failed before SMTP send',
+      });
+      throw error;
+    }
+
+    const startedAt = new Date();
+    const sending =
+      await this.packagePlansRepository.markPayoutInvoiceEmailSending({
+        outboxId: claimed.id,
+        claimToken: claimed.claimToken,
+        startedAt,
+      });
+    if (sending.count !== 1) {
+      throw new Error(
+        'Payout email preparation lease expired before SMTP send',
+      );
+    }
+
+    try {
+      await this.mailerService.sendEmail(
+        deliveryRecipient,
+        `DeliveryWay payout invoice ${invoice.invoiceNumber}`,
+        this.buildWeeklyPayoutInvoiceEmailBody(invoice),
+        {
+          attachments: [
+            {
+              filename: fileName,
+              content,
+              contentType: 'application/pdf',
+            },
+          ],
+          messageId: `<${claimed.providerMessageKey}>`,
+        },
+      );
+      const sentAt = new Date();
+      const markedSent =
+        await this.packagePlansRepository.markPayoutInvoiceEmailSent({
+          outboxId: claimed.id,
+          generatedInvoiceId,
+          recipientEmail: deliveryRecipient,
+          actorId: user.uid,
+          claimToken: claimed.claimToken,
+          providerMessageKey: claimed.providerMessageKey,
+          sentAt,
+        });
+      if (!markedSent) {
+        await this.packagePlansRepository.markPayoutInvoiceEmailUnknown({
+          outboxId: claimed.id,
+          claimToken: claimed.claimToken,
+          detectedAt: sentAt,
+          error:
+            'SMTP accepted the message but the accepted outcome could not be recorded',
+        });
+        throw new Error(
+          'Payout email delivery requires reconciliation before any resend',
+        );
+      }
+      return true;
+    } catch (error) {
+      await this.packagePlansRepository.markPayoutInvoiceEmailUnknown({
+        outboxId: claimed.id,
+        claimToken: claimed.claimToken,
+        detectedAt: new Date(),
+        error:
+          error instanceof Error
+            ? error.message
+            : 'SMTP delivery outcome is unknown',
+      });
+      throw error;
+    }
   }
 
   private ensureInvoiceAutomationConfigured() {
@@ -3583,6 +4438,109 @@ export class PackagePlansService {
     });
   }
 
+  private buildWeeklyPayoutAllocations(
+    invoice: Awaited<
+      ReturnType<PackagePlansService['buildWeeklyPayoutInvoice']>
+    >,
+  ) {
+    if (!invoice.subscription) return [];
+    const allocations: MonthlyPayoutAllocationInput[] = [];
+    const sourceKey = this.buildWeeklyPayoutInvoiceSourceKey(invoice);
+    const isSpecialPayout = sourceKey.includes(':special:');
+    for (const rawMonth of invoice.monthlyBilling.months) {
+      const month = rawMonth as {
+        month: string;
+        commissionDeductedThisPayout: number;
+        monthlyFeeDeductedThisPayout: number;
+      };
+      const monthLines = invoice.lineItems.filter(
+        (line) => line.billingMonth === month.month,
+      );
+      const grossCommissionableAmount = this.sumDecimalValues(
+        monthLines.map((line) => new Prisma.Decimal(line.totalOrderAmount)),
+      );
+      const availablePayoutAmount = this.sumDecimalValues(
+        monthLines.map((line) =>
+          new Prisma.Decimal(line.restaurantPayoutAmount)
+            .plus(line.platformCommissionAmount)
+            .plus(line.monthlyFeeAmount),
+        ),
+      );
+      const monthlyFeeVatMultiplier = new Prisma.Decimal(1).plus(
+        new Prisma.Decimal(invoice.subscription.vatPercentage).div(100),
+      );
+      const availableForMonthlyFeeAmount = this.sumDecimalValues(
+        monthLines.map((line) =>
+          new Prisma.Decimal(line.restaurantPayoutAmount)
+            .plus(line.monthlyFeeAmount)
+            .plus(line.monthlyFeeVatAmount),
+        ),
+      )
+        .div(monthlyFeeVatMultiplier)
+        .toDecimalPlaces(2);
+      const allocationSourceKey = [sourceKey, month.month].join(':');
+      const snapshotHash = createHash('sha256')
+        .update(
+          JSON.stringify({
+            allocationSourceKey,
+            commission: month.commissionDeductedThisPayout,
+            monthlyFee: month.monthlyFeeDeductedThisPayout,
+            payoutCycle: invoice.subscription.payoutCycle,
+            payoutOpportunities: payoutOpportunitiesInLocalMonth(
+              invoice.subscription.payoutCycle,
+              month.month,
+            ),
+            payout: availablePayoutAmount.toString(),
+          }),
+        )
+        .digest('hex');
+      allocations.push({
+        tenantId: invoice.tenant.id,
+        restaurantId: invoice.restaurant.id,
+        subscriptionId: invoice.subscription.id,
+        localMonth: month.month,
+        timezone: invoice.restaurant.timezone,
+        currency: invoice.totals.currency,
+        sourceKey: allocationSourceKey,
+        grossCommissionableAmount,
+        commissionableOrderCount: monthLines.length,
+        availablePayoutAmount,
+        availableForMonthlyFeeAmount,
+        packagePlanId: invoice.subscription.packagePlanId,
+        billingModel: invoice.subscription.billingModel,
+        commissionType: invoice.subscription.commissionType,
+        commissionCapAmount:
+          invoice.subscription.commissionCapAmount === null
+            ? null
+            : new Prisma.Decimal(invoice.subscription.commissionCapAmount),
+        commissionPercentage: new Prisma.Decimal(
+          invoice.subscription.commissionPercentage,
+        ),
+        commissionFixedAmount: new Prisma.Decimal(
+          invoice.subscription.commissionFixedAmount,
+        ),
+        vatPercentage: new Prisma.Decimal(invoice.subscription.vatPercentage),
+        monthlyFeeAmount: new Prisma.Decimal(
+          invoice.subscription.monthlyFeeAmount,
+        ),
+        payoutCycle: invoice.subscription.payoutCycle,
+        payoutOpportunities: payoutOpportunitiesInLocalMonth(
+          invoice.subscription.payoutCycle,
+          month.month,
+        ),
+        snapshotHash,
+        expectedCommissionAmount: new Prisma.Decimal(
+          month.commissionDeductedThisPayout,
+        ),
+        expectedMonthlyFeeAmount: new Prisma.Decimal(
+          month.monthlyFeeDeductedThisPayout,
+        ),
+        isSpecialPayout,
+      });
+    }
+    return allocations;
+  }
+
   private async persistWeeklyPayoutInvoice(
     user: AuthUserContext,
     invoice: Awaited<
@@ -3592,9 +4550,75 @@ export class PackagePlansService {
       eventType?: GeneratedInvoiceEventType;
       recipientEmail?: string;
       status?: GeneratedInvoiceStatus;
+      lockToken?: string;
+      finalizedAt?: Date;
+      automaticPayoutEligible?: boolean;
     } = {},
   ) {
     if (!this.invoiceRecordsService) return;
+
+    if (options.status === GeneratedInvoiceStatus.SENT) {
+      if (
+        typeof this.packagePlansRepository.finalizePayoutInvoice !== 'function'
+      ) {
+        for (const allocation of this.buildWeeklyPayoutAllocations(invoice)) {
+          await this.packagePlansRepository.allocateMonthlyPayout?.(allocation);
+        }
+        const persisted = await this.invoiceRecordsService.persist({
+          invoiceNumber: invoice.invoiceNumber,
+          kind: GeneratedInvoiceKind.WEEKLY_PAYOUT,
+          status: options.status,
+          sourceKey: this.buildWeeklyPayoutInvoiceSourceKey(invoice),
+          tenantId: invoice.tenant.id,
+          restaurantId: invoice.restaurant.id,
+          periodFrom: invoice.period.from,
+          periodTo: invoice.period.to,
+          currency: invoice.totals.currency,
+          totalAmount: invoice.totals.restaurantPayoutAmount,
+          snapshot: invoice as unknown as Prisma.InputJsonValue,
+          actorId: user.uid,
+          recipientEmail: options.recipientEmail,
+        });
+        if (
+          options.lockToken &&
+          options.finalizedAt &&
+          typeof this.packagePlansRepository
+            .finalizeRestaurantPayoutSchedule === 'function'
+        ) {
+          await this.packagePlansRepository.finalizeRestaurantPayoutSchedule({
+            restaurantId: invoice.restaurant.id,
+            lockToken: options.lockToken,
+            finalizedAt: options.finalizedAt,
+          });
+        }
+        return {
+          invoice: {
+            id: persisted?.id ?? invoice.invoiceNumber,
+            snapshot: invoice as unknown as Prisma.JsonValue,
+          },
+          outbox: null,
+          created: true,
+        };
+      }
+      return this.packagePlansRepository.finalizePayoutInvoice({
+        invoiceNumber: invoice.invoiceNumber,
+        sourceKey: this.buildWeeklyPayoutInvoiceSourceKey(invoice),
+        tenantId: invoice.tenant.id,
+        restaurantId: invoice.restaurant.id,
+        subscriptionId: invoice.subscription?.id ?? null,
+        periodFrom: invoice.period.from,
+        periodTo: invoice.period.to,
+        currency: invoice.totals.currency,
+        totalAmount: new Prisma.Decimal(invoice.totals.restaurantPayoutAmount),
+        snapshot: invoice as unknown as Prisma.InputJsonValue,
+        actorId: user.uid,
+        lockToken: options.lockToken,
+        finalizedAt: options.finalizedAt ?? invoice.period.to,
+        recipientEmail: options.recipientEmail,
+        automaticPayoutEligible: options.automaticPayoutEligible ?? false,
+        allocations: this.buildWeeklyPayoutAllocations(invoice),
+      });
+    }
 
     await this.invoiceRecordsService.persist({
       invoiceNumber: invoice.invoiceNumber,
@@ -3629,48 +4653,28 @@ export class PackagePlansService {
   ) {
     return (
       invoice.sourceKey ??
-      `${invoice.restaurant.id}:${invoice.period.from.toISOString()}:${invoice.period.to.toISOString()}`
+      this.buildRegularPayoutSourceKey(
+        invoice.restaurant.id,
+        invoice.period.from,
+        invoice.period.to,
+      )
     );
+  }
+
+  private buildRegularPayoutSourceKey(
+    restaurantId: string,
+    from: Date,
+    to: Date,
+  ) {
+    return `payout:regular:${restaurantId}:${from.toISOString()}:${to.toISOString()}`;
   }
 
   private resolveLastCompletedPayoutPeriod(
     payoutCycle: PackagePayoutCycle,
     now: Date,
+    timezone = 'Europe/Berlin',
   ) {
-    const startOfToday = new Date(
-      Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()),
-    );
-    let to = new Date(startOfToday);
-    let from = new Date(to);
-
-    switch (payoutCycle) {
-      case PackagePayoutCycle.DAILY:
-        from.setUTCDate(from.getUTCDate() - 1);
-        break;
-      case PackagePayoutCycle.BIWEEKLY:
-        {
-          const anchor = Date.UTC(1970, 0, 5);
-          const cycleMilliseconds = 14 * 24 * 60 * 60 * 1000;
-          const completedCycles = Math.floor(
-            (startOfToday.getTime() - anchor) / cycleMilliseconds,
-          );
-          to = new Date(anchor + completedCycles * cycleMilliseconds);
-          from = new Date(to.getTime() - cycleMilliseconds);
-        }
-        break;
-      case PackagePayoutCycle.MONTHLY:
-        to = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1));
-        from = new Date(Date.UTC(to.getUTCFullYear(), to.getUTCMonth() - 1, 1));
-        break;
-      case PackagePayoutCycle.WEEKLY:
-      default:
-        to.setUTCDate(to.getUTCDate() - ((to.getUTCDay() + 6) % 7));
-        from = new Date(to);
-        from.setUTCDate(from.getUTCDate() - 7);
-        break;
-    }
-
-    return { from, to };
+    return lastCompletedRestaurantPayoutPeriod(payoutCycle, now, timezone);
   }
 
   private asJsonObject(value: Prisma.JsonValue | null) {
@@ -3749,11 +4753,78 @@ export class PackagePlansService {
     return null;
   }
 
-  private deliveryWaysCompanyHeaderLines() {
-    return [
-      'DeliveryWays company address: configure legal address',
-      'DATEV account mapping: revenue/debtor/tax placeholders',
-    ];
+  private deliveryWaysCompanyHeaderLines(legalAddress?: string | null) {
+    return legalAddress ? [legalAddress] : [];
+  }
+
+  private async resolveDeliveryWayLegalAddress() {
+    const settings = await this.globalSettingsService?.getSettings();
+    const landing = settings?.data?.landingPageSettings;
+    const profile = landing?.legalProfile;
+    const address = profile?.businessAddress;
+    if (!address) return landing?.address?.trim() || null;
+
+    const parts = [
+      [address.street, address.shopNumber].filter(Boolean).join(' '),
+      [address.postalCode, address.city].filter(Boolean).join(' '),
+      address.country,
+    ].filter((part): part is string => Boolean(part));
+    return parts.join(', ') || landing?.address?.trim() || null;
+  }
+
+  private resolveBranchOwnerName(branch: RestaurantPayoutOrder['branch']) {
+    const profile = branch?.manager?.profile;
+    const name = [profile?.firstName, profile?.lastName]
+      .map((part) => part?.trim())
+      .filter(Boolean)
+      .join(' ');
+    return name || null;
+  }
+
+  private resolveCompactBranchAddress(settings: Prisma.JsonValue | null) {
+    const root = this.asJsonObject(settings);
+    const address = this.asJsonObject(
+      this.readFirstPath(root, [
+        ['legalProfile', 'businessAddress'],
+        ['businessAddress'],
+        ['address'],
+      ]),
+    );
+    const street = [address.street, address.shopNumber]
+      .map((value) => this.readStringValue(value))
+      .filter(Boolean)
+      .join(' ');
+    const city = [address.postalCode, address.city]
+      .map((value) => this.readStringValue(value))
+      .filter(Boolean)
+      .join(' ');
+    return [street, city].filter(Boolean).join(', ') || null;
+  }
+
+  private formatPayoutPeriodEnd(value: Date, timeZone = 'UTC') {
+    return this.formatInvoiceDate(new Date(value.getTime() - 1), timeZone);
+  }
+
+  private buildPayoutExportFileName(
+    invoice: Awaited<
+      ReturnType<PackagePlansService['buildWeeklyPayoutInvoice']>
+    >,
+  ) {
+    const periodFrom = this.formatPayoutExportDate(
+      invoice.period.from,
+      invoice.restaurant.timezone,
+    );
+    const periodTo = this.formatPayoutExportDate(
+      new Date(invoice.period.to.getTime() - 1),
+      invoice.restaurant.timezone,
+    );
+    return (
+      [
+        'deliveryway-payout',
+        `shop-${invoice.shopId ?? invoice.restaurant.id}`,
+        `${periodFrom}_to_${periodTo}`,
+      ].join('_') + '.pdf'
+    );
   }
 
   private buildDatevCsv(
@@ -3825,8 +4896,8 @@ export class PackagePlansService {
     const restaurant = this.asJsonObject(snapshot.restaurant ?? null);
     const restaurantName = this.readStringValue(restaurant.name);
     return restaurantName
-      ? `DeliveryWays ${invoiceNumber} ${restaurantName}`
-      : `DeliveryWays ${invoiceNumber}`;
+      ? `DeliveryWay ${invoiceNumber} ${restaurantName}`
+      : `DeliveryWay ${invoiceNumber}`;
   }
 
   private csvEscape(value: string) {
@@ -3853,8 +4924,42 @@ export class PackagePlansService {
       .join(' ');
   }
 
-  private formatInvoiceDate(value: Date | null | undefined) {
-    return value ? value.toISOString().slice(0, 10) : 'N/A';
+  private formatInvoiceDate(value: Date | null | undefined, timeZone = 'UTC') {
+    if (!value) return 'N/A';
+    return new Intl.DateTimeFormat('de-DE', {
+      timeZone,
+      day: '2-digit',
+      month: '2-digit',
+      year: 'numeric',
+    }).format(value);
+  }
+
+  private formatPayoutExportDate(value: Date, timeZone: string) {
+    const parts = new Intl.DateTimeFormat('en-CA', {
+      timeZone,
+      day: '2-digit',
+      month: '2-digit',
+      year: 'numeric',
+    }).formatToParts(value);
+    const part = (type: Intl.DateTimeFormatPartTypes) =>
+      parts.find((item) => item.type === type)?.value ?? '';
+    return `${part('year')}-${part('month')}-${part('day')}`;
+  }
+
+  private formatInvoiceDateTime(
+    value: Date | null | undefined,
+    timeZone: string,
+  ) {
+    if (!value) return 'N/A';
+    return new Intl.DateTimeFormat('de-DE', {
+      timeZone,
+      day: '2-digit',
+      month: '2-digit',
+      year: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false,
+    }).format(value);
   }
 
   private parseStoredInvoiceDate(value: unknown) {
@@ -3866,6 +4971,31 @@ export class PackagePlansService {
     }
 
     return date;
+  }
+
+  private hydrateStoredPayoutInvoiceSnapshot(snapshot: Prisma.JsonValue) {
+    const invoice = snapshot as unknown as Awaited<
+      ReturnType<PackagePlansService['buildWeeklyPayoutInvoice']>
+    >;
+    return {
+      ...invoice,
+      monthlyBilling: invoice.monthlyBilling ?? { months: [] },
+      totals: {
+        ...invoice.totals,
+        monthlyFeeDeductedAmount: invoice.totals.monthlyFeeDeductedAmount ?? 0,
+        monthlyFeeOutstandingAmount:
+          invoice.totals.monthlyFeeOutstandingAmount ?? 0,
+      },
+      issuedAt: this.parseStoredInvoiceDate(invoice.issuedAt),
+      period: {
+        from: this.parseStoredInvoiceDate(invoice.period.from),
+        to: this.parseStoredInvoiceDate(invoice.period.to),
+      },
+      lineItems: invoice.lineItems.map((item) => ({
+        ...item,
+        paidAt: item.paidAt ? this.parseStoredInvoiceDate(item.paidAt) : null,
+      })),
+    };
   }
 
   private formatCommissionSummary(

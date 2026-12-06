@@ -4,6 +4,7 @@ import {
   PaymentMethod,
   PaymentStatus,
   PaymentTransactionType,
+  PackagePayoutCycle,
   Prisma,
   RestaurantPayoutRequestStatus,
   RestaurantWalletTransactionType,
@@ -74,9 +75,15 @@ describe('PaymentsService', () => {
       monthlyFeeDeductedThisMonth?: number;
       monthlyFeeOutstandingAmount?: number;
       previousPayoutAmount?: number;
+      priorPeriodEligiblePayoutAmount?: number;
+      currentPeriodEligiblePayoutAmount?: number;
+      availabilityAdjustmentAmount?: number;
+      availabilityLimitingReason?: string | null;
       totalDeductionsAmount?: number;
       restaurantPayoutAmount: number;
       currency: string;
+      payoutCycle?: string | null;
+      nextPayoutAt?: Date | null;
       activePlan?: {
         subscriptionId: string;
         id: string;
@@ -170,6 +177,15 @@ describe('PaymentsService', () => {
         findMany: jest.fn(),
         findUnique: jest.fn(),
         create: jest.fn(),
+      },
+      walletAccount: {
+        aggregate: jest.fn().mockResolvedValue({
+          _count: { _all: 0 },
+          _sum: { balance: null },
+        }),
+      },
+      automaticPayoutTransfer: {
+        findFirst: jest.fn().mockResolvedValue(null),
       },
       restaurantPayoutRequest: {
         create: jest.fn(),
@@ -301,6 +317,11 @@ describe('PaymentsService', () => {
         return undefined;
       }),
     };
+    const automaticPayoutDispatcher = {
+      executeManualPayout: jest.fn(),
+      listUnknownPayouts: jest.fn(),
+      reconcileUnknownPayout: jest.fn(),
+    };
 
     const service = new PaymentsService(
       paymentsRepository as never,
@@ -315,6 +336,8 @@ describe('PaymentsService', () => {
       packagePlansService as never,
       paypalOrdersService as never,
       configService as never,
+      undefined,
+      automaticPayoutDispatcher as never,
     );
 
     return {
@@ -326,6 +349,7 @@ describe('PaymentsService', () => {
       paypalPayoutsService,
       paypalOrdersService,
       payoutCredentialsService,
+      automaticPayoutDispatcher,
       loyaltyWalletService,
       globalSettingsService,
       mailerService,
@@ -1429,6 +1453,67 @@ describe('PaymentsService', () => {
     });
   });
 
+  it('fails closed when the legacy Stripe transfer key is missing', async () => {
+    const { service } = makeService();
+    const createProviderPayout = jest.spyOn(
+      service,
+      'createRestaurantProviderPayout',
+    );
+
+    await expect(
+      service.createRestaurantStripeTransfer(
+        { uid: 'super-1', role: UserRoleEnum.SUPER_ADMIN } as never,
+        'restaurant-1',
+        { amount: 125 } as never,
+      ),
+    ).rejects.toThrow(
+      'A stable idempotency key is required for provider payouts',
+    );
+    expect(createProviderPayout).not.toHaveBeenCalled();
+  });
+
+  it('reuses the same logical payout after a lost legacy Stripe response', async () => {
+    const { service } = makeService();
+    const delivered = {
+      data: { id: 'request-1', paymentReference: 'tr_123' },
+      message: 'Restaurant provider payout completed successfully',
+    };
+    const createProviderPayout = jest
+      .spyOn(service, 'createRestaurantProviderPayout')
+      .mockResolvedValue(delivered as never);
+    const user = {
+      uid: 'super-1',
+      role: UserRoleEnum.SUPER_ADMIN,
+    } as never;
+    const dto = {
+      amount: 125,
+      currency: 'EUR',
+      idempotencyKey: 'response-loss-2026-11-20',
+    };
+
+    await service.createRestaurantStripeTransfer(user, 'restaurant-1', dto);
+    const replay = await service.createRestaurantStripeTransfer(
+      user,
+      'restaurant-1',
+      dto,
+    );
+
+    expect(createProviderPayout).toHaveBeenCalledTimes(2);
+    expect(createProviderPayout).toHaveBeenNthCalledWith(
+      1,
+      user,
+      'restaurant-1',
+      expect.objectContaining({ idempotencyKey: dto.idempotencyKey }),
+    );
+    expect(createProviderPayout).toHaveBeenNthCalledWith(
+      2,
+      user,
+      'restaurant-1',
+      expect.objectContaining({ idempotencyKey: dto.idempotencyKey }),
+    );
+    expect(replay).toEqual(delivered);
+  });
+
   it('debits the restaurant wallet when a platform-collected order is refunded', async () => {
     const {
       service,
@@ -1491,7 +1576,7 @@ describe('PaymentsService', () => {
     );
     expect(transactionTx.restaurantWalletAccount.update).toHaveBeenCalledWith({
       where: { id: 'wallet-1' },
-      data: { balance: new Prisma.Decimal(13) },
+      data: { balance: { decrement: new Prisma.Decimal(10) } },
     });
     expect(
       transactionTx.restaurantWalletTransaction.create,
@@ -1819,6 +1904,10 @@ describe('PaymentsService', () => {
       monthlyFeeDeductedThisMonth: null,
       monthlyFeeOutstandingAmount: null,
       previousPayoutAmount: 0,
+      priorPeriodEligiblePayoutAmount: null,
+      currentPeriodEligiblePayoutAmount: null,
+      availabilityAdjustmentAmount: null,
+      availabilityLimitingReason: null,
       totalDeductionsAmount: 130.9,
       availablePayoutBalance: 769.1,
       activePlan: {
@@ -1833,6 +1922,8 @@ describe('PaymentsService', () => {
         vatPercentage: 19,
         payoutCycle: 'WEEKLY',
       },
+      payoutCycle: null,
+      nextPayoutAt: null,
       currency: 'PKR',
       customerWalletExposure: {
         accountCount: 3,
@@ -2072,6 +2163,115 @@ describe('PaymentsService', () => {
         },
       ),
     ).rejects.toThrow('Only Super Admin can update restaurant payment methods');
+  });
+
+  it('returns an explicit availability adjustment when available is below current-period eligibility', async () => {
+    const nextPayoutAt = new Date('2026-07-08T00:00:00.000Z');
+    const { service, prisma } = makeService('development', {
+      grossAmount: 1000,
+      totalOrderAmount: 1000,
+      platformCollectedAmount: 800,
+      platformCommissionAmount: 40,
+      restaurantTransactionFeeAmount: 10,
+      vatPercentage: 19,
+      vatAmount: 9.5,
+      billingPeriodSummary: {
+        ordersCount: 2,
+        totalOrderAmount: 1000,
+        platformCollectedAmount: 800,
+        platformCommissionAmount: 40,
+        restaurantTransactionFeeAmount: 10,
+        vatAmount: 9.5,
+        previousPayoutAmount: 0,
+      },
+      monthlyFeeAmount: 159,
+      monthlyFeeScheduledToDate: 79.5,
+      monthlyFeeDeductedBefore: 39.75,
+      monthlyFeeDeductedAmount: 39.75,
+      monthlyFeeDeductedThisMonth: 39.75,
+      monthlyFeeOutstandingAmount: 119.25,
+      priorPeriodEligiblePayoutAmount: 100,
+      currentPeriodEligiblePayoutAmount: 740.5,
+      availabilityAdjustmentAmount: -240.5,
+      availabilityLimitingReason: 'LEDGER_BALANCE_LIMIT',
+      restaurantPayoutAmount: 600,
+      currency: 'EUR',
+      payoutCycle: PackagePayoutCycle.WEEKLY,
+      nextPayoutAt,
+    });
+    prisma.restaurant.findFirst.mockResolvedValue({
+      id: 'restaurant-1',
+      tenantId: 'tenant-1',
+      settings: {
+        payments: {
+          payoutProviders: {
+            configurations: {
+              STRIPE: {
+                provider: RestaurantPayoutProvider.STRIPE,
+                enabled: true,
+                approvedAt: '2026-06-01T00:00:00.000Z',
+                approvedBy: 'super-admin-1',
+                publicDetails: { accountId: 'acct_123' },
+              },
+            },
+          },
+        },
+      },
+    });
+    prisma.restaurantWalletAccount.upsert.mockResolvedValue({
+      id: 'wallet-1',
+      tenantId: 'tenant-1',
+      restaurantId: 'restaurant-1',
+      balance: new Prisma.Decimal(1200),
+      currency: 'EUR',
+    });
+    prisma.restaurantWalletTransaction.findMany.mockResolvedValue([]);
+    prisma.walletAccount.aggregate.mockResolvedValue({
+      _count: { _all: 3 },
+      _sum: { balance: new Prisma.Decimal(125) },
+    });
+    prisma.automaticPayoutTransfer.findFirst.mockResolvedValue(null);
+
+    const result = await service.getRestaurantWallet(
+      { uid: 'admin-1', role: UserRoleEnum.SUPER_ADMIN } as never,
+      'restaurant-1',
+    );
+
+    expect(result.data).toMatchObject({
+      ledgerBalance: 1200,
+      availablePayout: 600,
+      customerWalletExposure: { accountCount: 3, totalBalance: 125 },
+      currentPeriodNetContributionAmount: 740.5,
+      carryForwardAvailableAmount: 100,
+      priorPeriodEligiblePayoutAmount: 100,
+      currentPeriodEligiblePayoutAmount: 740.5,
+      availabilityAdjustmentAmount: -240.5,
+      availabilityLimitingReason: 'LEDGER_BALANCE_LIMIT',
+      payoutReconciliation: {
+        priorPeriodEligibleAmount: 100,
+        currentPeriodEligibleAmount: 740.5,
+        availabilityAdjustmentAmount: -240.5,
+        availablePayoutAmount: 600,
+        limitingReason: 'LEDGER_BALANCE_LIMIT',
+      },
+      payoutCycle: PackagePayoutCycle.WEEKLY,
+      nextPayoutAt,
+      automaticPayout: {
+        enabled: true,
+        provider: RestaurantPayoutProvider.STRIPE,
+        status: 'READY',
+        reason: null,
+      },
+      monthlyFee: {
+        configuredAmount: 159,
+        scheduledToDateAmount: 79.5,
+        deductedThisMonthAmount: 39.75,
+        dueNextPayoutAmount: 39.75,
+        outstandingAmount: 119.25,
+      },
+    });
+    expect(prisma.walletAccount.aggregate).toHaveBeenCalledTimes(1);
+    expect(prisma.automaticPayoutTransfer.findFirst).toHaveBeenCalledTimes(1);
   });
 
   it('blocks Payment Settings staff outside assigned restaurants', async () => {
@@ -2939,7 +3139,7 @@ describe('PaymentsService', () => {
 
     expect(prisma.restaurantWalletAccount.update).toHaveBeenCalledWith({
       where: { id: 'wallet-1' },
-      data: { balance: new Prisma.Decimal(500) },
+      data: { balance: { decrement: new Prisma.Decimal(500) } },
     });
     const walletTransactionCreateCalls = prisma.restaurantWalletTransaction
       .create.mock.calls as Array<
@@ -3084,10 +3284,9 @@ describe('PaymentsService', () => {
     });
   });
 
-  it('debits the wallet once after an approved Stripe provider payout succeeds', async () => {
-    const { service, prisma, stripePaymentsService, transactionTx } =
-      makeService();
-    const approvedRequest = {
+  it('delegates provider payouts to the durable executor', async () => {
+    const { service, prisma, automaticPayoutDispatcher } = makeService();
+    const paidRequest = {
       id: 'request-auto-1',
       walletAccountId: 'wallet-1',
       tenantId: 'tenant-1',
@@ -3095,23 +3294,20 @@ describe('PaymentsService', () => {
       branchId: null,
       requestedBy: 'super-1',
       reviewedBy: 'super-1',
-      paidBy: null,
-      status: RestaurantPayoutRequestStatus.APPROVED,
+      paidBy: 'super-1',
+      status: RestaurantPayoutRequestStatus.PAID,
       amount: new Prisma.Decimal(250),
       currency: 'EUR',
-      bankDetails: {
-        provider: 'STRIPE',
-        idempotencyKey: 'AUTO:STRIPE:payout-1',
-      },
+      bankDetails: { provider: 'STRIPE' },
       note: null,
       rejectionReason: null,
       approvalNote: null,
-      paymentReference: null,
-      paidNote: null,
+      paymentReference: 'tr_123',
+      paidNote: 'Provider payout completed',
       approvedAt: new Date(),
       rejectedAt: null,
-      paidAt: null,
-      walletTransactionId: null,
+      paidAt: new Date(),
+      walletTransactionId: 'wallet-tx-auto-1',
       createdAt: new Date(),
       updatedAt: new Date(),
     };
@@ -3140,35 +3336,12 @@ describe('PaymentsService', () => {
       tenantId: 'tenant-1',
       restaurantId: 'restaurant-1',
       balance: new Prisma.Decimal(1000),
+      reservedPayoutBalance: new Prisma.Decimal(0),
       currency: 'EUR',
     });
-    prisma.restaurantPayoutRequest.findFirst.mockResolvedValue(null);
-    prisma.restaurantPayoutRequest.create.mockResolvedValue(approvedRequest);
-    prisma.restaurantPayoutRequest.findUnique.mockResolvedValue({
-      ...approvedRequest,
-      walletAccount: {
-        id: 'wallet-1',
-        balance: new Prisma.Decimal(1000),
-      },
-    });
-    prisma.restaurantWalletTransaction.findUnique.mockResolvedValue(null);
-    prisma.restaurantWalletTransaction.create.mockResolvedValue({
-      id: 'wallet-tx-auto-1',
-    });
-    prisma.restaurantPayoutRequest.update.mockResolvedValue({
-      ...approvedRequest,
-      status: RestaurantPayoutRequestStatus.PAID,
-      paidBy: 'super-1',
-      paidAt: new Date(),
-      paymentReference: 'tr_123',
-      walletTransactionId: 'wallet-tx-auto-1',
-    });
-    Object.assign(transactionTx, {
-      restaurantPayoutRequest: prisma.restaurantPayoutRequest,
-      restaurantWalletAccount: prisma.restaurantWalletAccount,
-      restaurantWalletTransaction: prisma.restaurantWalletTransaction,
-    });
-    stripePaymentsService.createTransfer.mockResolvedValue({ id: 'tr_123' });
+    automaticPayoutDispatcher.executeManualPayout.mockResolvedValue(
+      paidRequest,
+    );
 
     const result = await service.createRestaurantProviderPayout(
       { uid: 'super-1', role: UserRoleEnum.SUPER_ADMIN } as never,
@@ -3181,24 +3354,23 @@ describe('PaymentsService', () => {
       },
     );
 
-    expect(stripePaymentsService.createTransfer).toHaveBeenCalledWith(
+    expect(automaticPayoutDispatcher.executeManualPayout).toHaveBeenCalledWith(
       expect.objectContaining({
-        amount: 250,
+        restaurantId: 'restaurant-1',
+        provider: RestaurantPayoutProvider.STRIPE,
+        amount: new Prisma.Decimal(250),
         currency: 'EUR',
-        destinationAccountId: 'acct_123',
         idempotencyKey: 'payout-1',
       }),
-      expect.objectContaining({ secretKey: 'sk_test_platform' }),
     );
-    expect(prisma.restaurantWalletAccount.update).toHaveBeenCalledWith({
-      where: { id: 'wallet-1' },
-      data: { balance: new Prisma.Decimal(750) },
-    });
     expect(result.data.status).toBe(RestaurantPayoutRequestStatus.PAID);
+    expect(result.message).toBe(
+      'Restaurant provider payout completed successfully',
+    );
   });
 
-  it('returns an already-paid provider payout without transferring again', async () => {
-    const { service, prisma, stripePaymentsService } = makeService();
+  it('returns the same delivered API contract for an idempotent replay', async () => {
+    const { service, prisma, automaticPayoutDispatcher } = makeService();
     prisma.restaurant.findFirst.mockResolvedValue({
       id: 'restaurant-1',
       tenantId: 'tenant-1',
@@ -3210,7 +3382,6 @@ describe('PaymentsService', () => {
                 provider: 'STRIPE',
                 enabled: true,
                 publicDetails: { accountId: 'acct_123' },
-                encryptedCredentials: null,
                 approvedAt: '2026-07-25T00:00:00.000Z',
                 approvedBy: 'super-1',
               },
@@ -3222,20 +3393,52 @@ describe('PaymentsService', () => {
     prisma.restaurantWalletAccount.upsert.mockResolvedValue({
       id: 'wallet-1',
       balance: new Prisma.Decimal(750),
+      reservedPayoutBalance: new Prisma.Decimal(0),
       currency: 'EUR',
     });
-    prisma.restaurantPayoutRequest.findFirst.mockResolvedValue({
+    automaticPayoutDispatcher.executeManualPayout.mockResolvedValue({
       id: 'request-auto-1',
+      walletAccountId: 'wallet-1',
+      tenantId: 'tenant-1',
+      restaurantId: 'restaurant-1',
+      branchId: null,
+      requestedBy: 'super-1',
+      reviewedBy: 'super-1',
+      paidBy: 'super-1',
       status: RestaurantPayoutRequestStatus.PAID,
       amount: new Prisma.Decimal(250),
       currency: 'EUR',
-      bankDetails: {
-        provider: 'STRIPE',
-        idempotencyKey: 'AUTO:STRIPE:payout-1',
-      },
+      bankDetails: { provider: 'STRIPE' },
+      note: null,
+      rejectionReason: null,
+      approvalNote: null,
+      paymentReference: 'tr_123',
+      paidNote: 'Provider payout completed',
+      approvedAt: new Date(),
+      rejectedAt: null,
+      paidAt: new Date(),
+      walletTransactionId: 'wallet-tx-auto-1',
+      createdAt: new Date(),
+      updatedAt: new Date(),
     });
 
-    const result = await service.createRestaurantProviderPayout(
+    const first = await service.createRestaurantProviderPayout(
+      { uid: 'super-1', role: UserRoleEnum.SUPER_ADMIN } as never,
+      'restaurant-1',
+      {
+        provider: RestaurantPayoutProvider.STRIPE,
+        amount: 250,
+        currency: 'EUR',
+        idempotencyKey: 'payout-1',
+      },
+    );
+    prisma.restaurantWalletAccount.upsert.mockResolvedValue({
+      id: 'wallet-1',
+      balance: new Prisma.Decimal(0),
+      reservedPayoutBalance: new Prisma.Decimal(0),
+      currency: 'EUR',
+    });
+    const replay = await service.createRestaurantProviderPayout(
       { uid: 'super-1', role: UserRoleEnum.SUPER_ADMIN } as never,
       'restaurant-1',
       {
@@ -3246,8 +3449,10 @@ describe('PaymentsService', () => {
       },
     );
 
-    expect(stripePaymentsService.createTransfer).not.toHaveBeenCalled();
-    expect(prisma.restaurantWalletAccount.update).not.toHaveBeenCalled();
-    expect(result.message).toBe('Restaurant payout was already completed');
+    expect(automaticPayoutDispatcher.executeManualPayout).toHaveBeenCalledTimes(
+      2,
+    );
+    expect(first).toEqual(replay);
+    expect(replay.data.paymentReference).toBe('tr_123');
   });
 });

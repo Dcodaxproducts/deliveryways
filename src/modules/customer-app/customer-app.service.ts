@@ -350,6 +350,24 @@ export class CustomerAppService {
       branches: Array<{ id: string; name: string }>;
     };
     const defaultBranch = restaurantContext.branches[0] ?? null;
+    const faviconUrl = await this.storageService.resolveTrustedPublicViewUrl(
+      getBrandingFaviconUrl(restaurant.branding),
+      restaurant.tenantId,
+      restaurant.id,
+    );
+    const branding = this.asObject(restaurant.branding);
+    const brandingAssets = this.asObject(branding.assets);
+    const brandingLogos = this.asObject(brandingAssets.logos);
+    const projectedBranding = faviconUrl
+      ? {
+          ...branding,
+          assets: {
+            ...brandingAssets,
+            faviconUrl,
+            logos: { ...brandingLogos, faviconUrl },
+          },
+        }
+      : branding;
 
     return {
       data: {
@@ -365,16 +383,12 @@ export class CustomerAppService {
         customDomain: restaurant.customDomain,
         customDomainVerified: Boolean(restaurant.customDomainVerifiedAt),
         logoUrl: await this.resolveMediaUrl(restaurant.logoUrl),
-        branding: restaurant.branding,
+        branding: projectedBranding,
         brandingVersion: createBrandingVersion(
           restaurant.id,
           restaurant.branding,
         ),
-        faviconUrl: await this.storageService.resolveTrustedPublicViewUrl(
-          getBrandingFaviconUrl(restaurant.branding),
-          restaurant.tenantId,
-          restaurant.id,
-        ),
+        faviconUrl,
       },
       message: 'Domain context resolved successfully',
     };
@@ -820,23 +834,8 @@ export class CustomerAppService {
       user,
     );
     const { items, total } =
-      await this.customerAppRepository.listCuisineCategories(resolvedQuery, {
-        includeItems: true,
-      });
-    const visibleCuisines = items
-      .map((item) => {
-        const visibleItemCount = Array.isArray(item.items)
-          ? this.filterAvailableMenuItems(
-              item.items as PublicMenuItemScheduleCarrier[],
-            ).length
-          : item._count.items;
-        return {
-          ...item,
-          items: undefined,
-          _count: { items: visibleItemCount },
-        };
-      })
-      .filter((item) => item._count.items > 0);
+      await this.customerAppRepository.listCuisineCategories(resolvedQuery);
+    const visibleCuisines = items.filter((item) => item._count.items > 0);
     const translationContext = await this.loadTranslationContext(
       resolvedQuery.restaurantId,
       resolvedQuery.locale,
@@ -884,11 +883,7 @@ export class CustomerAppService {
         cuisineId,
         resolvedQuery,
       );
-    const visibleItems = items.filter((item) =>
-      this.isMenuItemAvailableForCurrentSchedule(
-        item as PublicMenuItemScheduleCarrier,
-      ),
-    );
+    const visibleItems = items;
     const promotionContext = await this.loadPromotionContext(
       resolvedQuery.restaurantId,
       resolvedQuery.branchId,
@@ -927,7 +922,7 @@ export class CustomerAppService {
         ),
       },
       message: 'Cuisine items fetched successfully',
-      meta: buildPaginationMeta(query, Math.min(total, visibleItems.length)),
+      meta: buildPaginationMeta(query, total),
     };
   }
 
@@ -959,23 +954,8 @@ export class CustomerAppService {
         categoryIds: promotionContext.hasBroadHappyHour
           ? []
           : promotionContext.categoryIds,
-        includeItems: true,
       });
-    const visibleCuisines = items
-      .map((item) => {
-        const visibleItemCount = Array.isArray(item.items)
-          ? this.filterAvailableMenuItems(
-              item.items as PublicMenuItemScheduleCarrier[],
-            ).length
-          : item._count.items;
-
-        return {
-          ...item,
-          items: undefined,
-          _count: { items: visibleItemCount },
-        };
-      })
-      .filter((item) => item._count.items > 0);
+    const visibleCuisines = items.filter((item) => item._count.items > 0);
     const translationContext = await this.loadTranslationContext(
       resolvedQuery.restaurantId,
       resolvedQuery.locale,

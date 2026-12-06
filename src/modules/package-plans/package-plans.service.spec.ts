@@ -17,6 +17,7 @@ import {
   SubscriptionStatus,
 } from '@prisma/client';
 import { PackagePlansService } from './package-plans.service';
+import { PayoutInvoiceEmailReconciliationAction } from './dto';
 
 describe('PackagePlansService', () => {
   const superAdmin = { uid: 'admin-1', role: 'SUPER_ADMIN' } as never;
@@ -120,7 +121,20 @@ describe('PackagePlansService', () => {
     totalAmount: new Prisma.Decimal(1000),
     paidAt: new Date('2026-06-09T10:00:00.000Z'),
     createdAt: new Date('2026-06-09T09:55:00.000Z'),
-    branch: { id: 'branch-1', name: 'Main' },
+    branch: {
+      id: 'branch-1',
+      name: 'Main',
+      settings: {
+        address: {
+          street: 'Katernberger Str.',
+          shopNumber: '7-9',
+          postalCode: '45327',
+          city: 'Essen',
+          country: 'Germany',
+        },
+      },
+      manager: { profile: { firstName: 'Mina', lastName: 'Owner' } },
+    },
     transactions: [
       {
         id: 'txn-1',
@@ -774,7 +788,7 @@ describe('PackagePlansService', () => {
     });
   });
 
-  it('separates current invoice-period totals from lifetime payout history', async () => {
+  it('carries all eligible funds forward from the durable unsettled boundary', async () => {
     const repository = {
       findRestaurantPayoutScope: jest.fn().mockResolvedValue({
         id: 'restaurant-1',
@@ -786,6 +800,9 @@ describe('PackagePlansService', () => {
         tenant: { id: 'tenant-1', name: 'Tenant One', slug: 'tenant-one' },
       }),
       findActiveRestaurantSubscription: jest.fn().mockResolvedValue(null),
+      findRestaurantPayoutSchedule: jest.fn().mockResolvedValue({
+        lastFinalizedAt: new Date('2026-08-01T00:00:00.000Z'),
+      }),
       listRestaurantWalletPayoutOrders: jest.fn().mockResolvedValue([
         makePaidOrder({
           id: 'order-august',
@@ -837,8 +854,8 @@ describe('PackagePlansService', () => {
 
     expect(result.totalOrderAmount).toBe(200);
     expect(result.billingPeriod).toEqual({
-      from: new Date('2026-09-01T00:00:00.000Z'),
-      to: new Date('2026-10-01T00:00:00.000Z'),
+      from: new Date('2026-08-31T22:00:00.000Z'),
+      to: new Date('2026-09-30T22:00:00.000Z'),
     });
     expect(result.billingPeriodSummary).toMatchObject({
       ordersCount: 1,
@@ -846,6 +863,17 @@ describe('PackagePlansService', () => {
       platformCollectedAmount: 100,
     });
     expect(result.restaurantPayoutAmount).toBe(200);
+    expect(result.priorPeriodEligiblePayoutAmount).toBe(100);
+    expect(result.currentPeriodEligiblePayoutAmount).toBe(100);
+    expect(result.availabilityAdjustmentAmount).toBe(0);
+    expect(result.unsettledFrom).toEqual(new Date('2026-08-01T00:00:00.000Z'));
+    expect(repository.listRestaurantWalletPayoutOrders).toHaveBeenCalledWith(
+      'restaurant-1',
+      expect.objectContaining({
+        from: new Date('2026-08-01T00:00:00.000Z'),
+        take: 501,
+      }),
+    );
   });
 
   it('carries the remaining monthly fee into the current wallet payout', async () => {
@@ -931,7 +959,18 @@ describe('PackagePlansService', () => {
     });
     expect(repository.listRestaurantWalletPayoutOrders).toHaveBeenCalledWith(
       'restaurant-1',
+      {
+        from: new Date(0),
+        cursor: undefined,
+        take: 501,
+      },
     );
+    expect(repository.listRestaurantWalletPayoutOrders).toHaveBeenCalledTimes(
+      1,
+    );
+    expect(
+      repository.listRestaurantMonthlyPayoutInvoices,
+    ).toHaveBeenCalledTimes(1);
   });
 
   it('reduces provider-collected payout and commission after a refund', async () => {
@@ -1245,7 +1284,7 @@ describe('PackagePlansService', () => {
     expect(pdfText).not.toContain('Order ID | Date | Paid By');
   });
 
-  it('generates restaurant subscription invoice PDF', async () => {
+  it('generates a subscription invoice PDF without subscription status', async () => {
     const repository = {
       findSubscriptionById: jest.fn().mockResolvedValue(makeSubscription()),
       listPaidRestaurantOrders: jest.fn().mockResolvedValue([]),
@@ -1269,6 +1308,18 @@ describe('PackagePlansService', () => {
     expect(result.fileName).toBe('SUB-INV-12345678-20260701.pdf');
     expect(result.mimeType).toBe('application/pdf');
     expect(result.content.subarray(0, 8).toString('utf8')).toBe('%PDF-1.4');
+
+    const pdfText = result.content.toString('utf8');
+    expect(pdfText).not.toContain('Subscription Status');
+    expect(pdfText).not.toContain('Abonnementstatus');
+    expect(pdfText).not.toContain(SubscriptionStatus.ACTIVE);
+    expect(pdfText).toContain('Invoice Payment Status');
+    expect(pdfText).toContain(PaymentStatus.PENDING);
+    expect(pdfText).toContain('Invoice Amount Due');
+    expect(pdfText).toContain('VAT');
+    expect(pdfText).toContain('750.00');
+    expect(pdfText).toContain('Tax ID');
+    expect(pdfText).toContain('SUB-INV-12345678-20260701');
     expect(invoiceRecordsService.persist).toHaveBeenCalledWith(
       expect.objectContaining({
         invoiceNumber: 'SUB-INV-12345678-20260701',
@@ -1334,8 +1385,8 @@ describe('PackagePlansService', () => {
 
     expect(mailerService.sendEmail).toHaveBeenCalledWith(
       'billing@pizza.test',
-      'DeliveryWays invoice SUB-INV-12345678-20260701',
-      expect.stringContaining('Please find attached DeliveryWays invoice'),
+      'DeliveryWay invoice SUB-INV-12345678-20260701',
+      expect.stringContaining('Please find attached DeliveryWay invoice'),
       expect.objectContaining({
         attachments: [
           expect.objectContaining({
@@ -1444,6 +1495,68 @@ describe('PackagePlansService', () => {
         restaurantPayoutAmount: 942.5,
         currency: 'PKR',
       },
+    });
+  });
+
+  it('reconciles mixed payment payout totals against all commission and VAT liabilities', async () => {
+    const subscription = makeSubscription({
+      planSnapshot: {
+        ...makeSubscription().planSnapshot,
+        planPrice: 0,
+        commissionPercentage: 5,
+        vatPercentage: 19,
+      },
+      packagePlan: makePlan({
+        planPrice: new Prisma.Decimal(0),
+        commissionPercentage: new Prisma.Decimal(5),
+        vatPercentage: new Prisma.Decimal(19),
+      }),
+    });
+    const repository = {
+      findRestaurantPayoutScope: jest.fn().mockResolvedValue({
+        id: 'restaurant-1',
+        tenantId: 'tenant-1',
+        name: 'Pizza House',
+        slug: 'pizza-house',
+        supportContact: { email: 'support@pizza.test' },
+        settings: { billing: { email: 'billing@pizza.test' } },
+        tenant: { id: 'tenant-1', name: 'Tenant One', slug: 'tenant-one' },
+      }),
+      findActiveRestaurantSubscription: jest
+        .fn()
+        .mockResolvedValue(subscription),
+      listPaidRestaurantOrders: jest.fn().mockResolvedValue([
+        makePaidOrder({
+          totalAmount: new Prisma.Decimal('173.50'),
+          transactions: [
+            {
+              ...makePaidOrder().transactions[0],
+              amount: new Prisma.Decimal('173.50'),
+            },
+          ],
+        }),
+        makePaidOrder({
+          id: 'order-cod',
+          paymentMethod: PaymentMethod.COD,
+          totalAmount: new Prisma.Decimal('150.60'),
+          transactions: [],
+        }),
+      ]),
+    };
+    const service = new PackagePlansService(repository as never);
+
+    const result = await service.getWeeklyPayoutInvoice(superAdmin, {
+      restaurantId: 'restaurant-1',
+      fromDate: '2026-11-09T00:00:00.000Z',
+      toDate: '2026-11-16T00:00:00.000Z',
+    });
+
+    expect(result.data.totals).toMatchObject({
+      totalOrderAmount: 324.1,
+      grossAmount: 173.5,
+      platformCommissionAmount: 16.21,
+      vatAmount: 3.08,
+      restaurantPayoutAmount: 154.21,
     });
   });
 
@@ -1579,7 +1692,9 @@ describe('PackagePlansService', () => {
         .fn()
         .mockImplementation((_restaurantId: string, monthFrom: Date) =>
           Promise.resolve(
-            monthFrom.getUTCMonth() === 5 ? [monthlyHistory] : [],
+            monthFrom.toISOString() === '2026-05-31T22:00:00.000Z'
+              ? [monthlyHistory]
+              : [],
           ),
         ),
     };
@@ -1738,7 +1853,13 @@ describe('PackagePlansService', () => {
       listRestaurantMonthlyPayoutInvoices: jest
         .fn()
         .mockResolvedValueOnce([])
-        .mockResolvedValueOnce(history(159)),
+        .mockImplementation((_restaurantId: string, monthFrom: Date) =>
+          Promise.resolve(
+            monthFrom.toISOString() === '2026-05-31T22:00:00.000Z'
+              ? history(159)
+              : [],
+          ),
+        ),
     };
     const service = new PackagePlansService(repository as never);
 
@@ -1774,22 +1895,73 @@ describe('PackagePlansService', () => {
       findActiveRestaurantSubscription: jest
         .fn()
         .mockResolvedValue(makeSubscription()),
-      listPaidRestaurantOrders: jest.fn().mockResolvedValue([makePaidOrder()]),
+      listPaidRestaurantOrders: jest.fn().mockResolvedValue([
+        makePaidOrder({
+          paidAt: new Date('2026-11-10T10:00:00.000Z'),
+          createdAt: new Date('2026-11-10T09:55:00.000Z'),
+        }),
+      ]),
     };
-    const service = new PackagePlansService(repository as never);
+    const globalSettingsService = {
+      getDefaultCurrencyCode: jest.fn().mockResolvedValue('EUR'),
+      getSettings: jest.fn().mockResolvedValue({
+        data: {
+          landingPageSettings: {
+            address: null,
+            legalProfile: {
+              businessAddress: {
+                street: 'Legal Street',
+                shopNumber: '9',
+                postalCode: '10117',
+                city: 'Berlin',
+                country: 'Germany',
+              },
+            },
+          },
+        },
+      }),
+    };
+    const service = new PackagePlansService(
+      repository as never,
+      undefined,
+      globalSettingsService as never,
+    );
 
     const result = await service.downloadWeeklyPayoutInvoicePdf(superAdmin, {
       restaurantId: 'restaurant-1',
-      fromDate: '2026-06-04T00:00:00.000Z',
-      toDate: '2026-06-11T00:00:00.000Z',
+      fromDate: '2026-11-08T23:00:00.000Z',
+      toDate: '2026-11-15T23:00:00.000Z',
     });
     const pdfText = result.content.toString('utf8');
 
     expect(pdfText).toContain('Order Payout Details');
-    expect(pdfText).toContain('Order ID');
+    expect(pdfText).toContain('Order Number');
     expect(pdfText).toContain('order-1');
-    expect(pdfText).toContain('Gross');
-    expect(pdfText).toContain('Net');
+    expect(result.fileName).toBe(
+      'deliveryway-payout_shop-restaurant-1_2026-11-09_to_2026-11-15.pdf',
+    );
+    expect(result.metadata).toEqual({
+      shopId: 'restaurant-1',
+      periodFrom: '2026-11-09',
+      periodTo: '2026-11-15',
+    });
+    expect(pdfText).toContain('DeliveryWay Weekly Payout');
+    expect(pdfText).toContain('Legal Street 9, 10117 Berlin, Germany');
+    expect(pdfText).not.toContain('DATEV');
+    expect(pdfText).not.toContain('configure legal address');
+    expect(pdfText).toContain('Order Number');
+    expect(pdfText).toContain('Order Date and Time');
+    expect(pdfText).toContain('Paid With');
+    expect(pdfText).toContain('Total \\(EUR\\)');
+    expect(pdfText).toContain('10.11.2026, 11:00');
+    expect(pdfText).toContain('Stripe');
+    expect(pdfText).toContain('Mina Owner');
+    expect(pdfText).toContain('Katernberger Str. 7-9, 45327 Essen');
+    expect(pdfText).not.toContain('Germany ·');
+    expect(pdfText).toContain('09.11.2026');
+    expect(pdfText).toContain('15.11.2026');
+    expect(pdfText).not.toContain('DeliveryWays');
+    expect(pdfText).toContain('Accounting invariant');
   });
 
   it('rebuilds a detailed payout PDF from a stored JSON snapshot', async () => {
@@ -1829,6 +2001,69 @@ describe('PackagePlansService', () => {
     expect(pdfText).toContain('Platform Commission');
   });
 
+  it('invoices monthly plans monthly for every payout cadence', async () => {
+    const cycles = [
+      PackagePayoutCycle.DAILY,
+      PackagePayoutCycle.WEEKLY,
+      PackagePayoutCycle.BIWEEKLY,
+      PackagePayoutCycle.MONTHLY,
+    ];
+    const subscriptions = cycles.map((payoutCycle, index) =>
+      makeSubscription({
+        id: 'subscription-' + String(index + 1).padStart(8, '0'),
+        nextBillingAt: new Date('2026-07-01T00:00:00.000Z'),
+        payoutCycleOverride: payoutCycle,
+        planSnapshot: {
+          ...makeSubscription().planSnapshot,
+          billingInterval: BillingInterval.MONTHLY,
+          payoutCycle,
+        },
+        packagePlan: makePlan({
+          billingInterval: BillingInterval.MONTHLY,
+          payoutCycle,
+        }),
+      }),
+    );
+    const repository = {
+      listDueSubscriptions: jest.fn().mockResolvedValue(subscriptions),
+      findSubscriptionById: jest.fn((id: string) =>
+        Promise.resolve(subscriptions.find((item) => item.id === id)),
+      ),
+      listPaidRestaurantOrders: jest.fn().mockResolvedValue([]),
+      settleSubscriptionInvoiceFromWallet: jest.fn().mockResolvedValue({
+        appliedAmount: new Prisma.Decimal(0),
+        balanceAfter: new Prisma.Decimal(0),
+        walletAccountId: 'restaurant-wallet-1',
+        walletTransactionId: null,
+      }),
+      updateSubscription: jest
+        .fn()
+        .mockImplementation((id: string) =>
+          Promise.resolve(subscriptions.find((item) => item.id === id)),
+        ),
+    };
+    const service = new PackagePlansService(
+      repository as never,
+      { sendEmail: jest.fn().mockResolvedValue(undefined) } as never,
+      undefined,
+      {
+        hasEmailed: jest.fn().mockResolvedValue(false),
+        persist: jest.fn().mockResolvedValue({ id: 'invoice-record' }),
+      } as never,
+    );
+
+    await service.emailDueSubscriptionInvoices(
+      new Date('2026-07-01T02:00:00.000Z'),
+    );
+
+    for (const subscription of subscriptions) {
+      expect(repository.updateSubscription).toHaveBeenCalledWith(
+        subscription.id,
+        { nextBillingAt: new Date('2026-08-01T00:00:00.000Z') },
+      );
+    }
+  });
+
   it('auto-emails due subscription invoices once and advances next billing date', async () => {
     const subscription = makeSubscription({
       nextBillingAt: new Date('2026-07-01T00:00:00.000Z'),
@@ -1864,7 +2099,7 @@ describe('PackagePlansService', () => {
     expect(result).toEqual({ sent: 1, skipped: 0 });
     expect(mailerService.sendEmail).toHaveBeenCalledWith(
       'billing@pizza.test',
-      'DeliveryWays invoice SUB-INV-12345678-20260701',
+      'DeliveryWay invoice SUB-INV-12345678-20260701',
       expect.any(String),
       expect.any(Object),
     );
@@ -2276,13 +2511,13 @@ describe('PackagePlansService', () => {
     expect(result).toEqual({ sent: 1, skipped: 0 });
     expect(repository.listPaidRestaurantOrders).toHaveBeenCalledWith(
       'restaurant-1',
-      new Date('2026-06-29T00:00:00.000Z'),
-      new Date('2026-07-06T00:00:00.000Z'),
+      new Date('2026-06-28T22:00:00.000Z'),
+      new Date('2026-07-05T22:00:00.000Z'),
       true,
     );
     expect(invoiceRecordsService.hasRecord).toHaveBeenCalledWith(
       'WEEKLY_PAYOUT',
-      'restaurant-1:2026-06-29T00:00:00.000Z:2026-07-06T00:00:00.000Z',
+      'payout:regular:restaurant-1:2026-06-28T22:00:00.000Z:2026-07-05T22:00:00.000Z',
     );
     expect(mailerService.sendEmail).toHaveBeenCalledWith(
       'billing@pizza.test',
@@ -2296,9 +2531,116 @@ describe('PackagePlansService', () => {
     ).resolves.toEqual({ sent: 0, skipped: 1 });
     expect(invoiceRecordsService.hasRecord).toHaveBeenLastCalledWith(
       'WEEKLY_PAYOUT',
-      'restaurant-1:2026-06-29T00:00:00.000Z:2026-07-06T00:00:00.000Z',
+      'payout:regular:restaurant-1:2026-06-28T22:00:00.000Z:2026-07-05T22:00:00.000Z',
     );
     expect(mailerService.sendEmail).toHaveBeenCalledTimes(1);
+  });
+
+  it('waits a full local week after a manual payout and uses contiguous boundaries', async () => {
+    const subscription = makeCommissionOnlySubscription();
+    const acquireRestaurantPayoutSchedule = jest
+      .fn()
+      .mockResolvedValueOnce({
+        lastFinalizedAt: new Date('2026-07-05T10:00:00.000Z'),
+      })
+      .mockResolvedValueOnce({
+        lastFinalizedAt: new Date('2026-07-05T10:00:00.000Z'),
+      });
+    const finalizedScheduleInputs: Array<{
+      restaurantId: string;
+      lockToken: string;
+      finalizedAt: Date;
+    }> = [];
+    const repository = {
+      listActiveRestaurantSubscriptionsForPayouts: jest
+        .fn()
+        .mockResolvedValue([subscription]),
+      findRestaurantPayoutScope: jest.fn().mockResolvedValue({
+        id: 'restaurant-1',
+        tenantId: 'tenant-1',
+        name: 'Pizza House',
+        slug: 'pizza-house',
+        supportContact: { email: 'support@pizza.test' },
+        settings: {
+          timezone: 'Europe/Berlin',
+          billing: { email: 'billing@pizza.test' },
+        },
+        tenant: { id: 'tenant-1', name: 'Tenant One', slug: 'tenant-one' },
+      }),
+      findActiveRestaurantSubscription: jest
+        .fn()
+        .mockResolvedValue(subscription),
+      listPaidRestaurantOrders: jest.fn().mockResolvedValue([makePaidOrder()]),
+      acquireRestaurantPayoutSchedule,
+      releaseRestaurantPayoutSchedule: jest
+        .fn()
+        .mockResolvedValue({ count: 1 }),
+      finalizeRestaurantPayoutSchedule: jest.fn(
+        (input: {
+          restaurantId: string;
+          lockToken: string;
+          finalizedAt: Date;
+        }) => {
+          finalizedScheduleInputs.push(input);
+          return Promise.resolve({ count: 1 });
+        },
+      ),
+    };
+    const mailerService = { sendEmail: jest.fn().mockResolvedValue(undefined) };
+    const invoiceRecordsService = {
+      hasRecord: jest.fn().mockResolvedValue(false),
+      persist: jest.fn().mockResolvedValue({ id: 'invoice-record-1' }),
+    };
+    const service = new PackagePlansService(
+      repository as never,
+      mailerService as never,
+      undefined,
+      invoiceRecordsService as never,
+    );
+
+    await expect(
+      service.emailDuePayoutInvoices(new Date('2026-07-11T10:00:00.000Z')),
+    ).resolves.toEqual({ sent: 0, skipped: 1 });
+    expect(repository.listPaidRestaurantOrders).not.toHaveBeenCalled();
+
+    await expect(
+      service.emailDuePayoutInvoices(new Date('2026-07-12T10:00:00.000Z')),
+    ).resolves.toEqual({ sent: 1, skipped: 0 });
+    expect(repository.listPaidRestaurantOrders).toHaveBeenCalledWith(
+      'restaurant-1',
+      new Date('2026-07-05T10:00:00.000Z'),
+      new Date('2026-07-12T10:00:00.000Z'),
+      true,
+    );
+    expect(finalizedScheduleInputs).toHaveLength(1);
+    expect(finalizedScheduleInputs[0]?.restaurantId).toBe('restaurant-1');
+    expect(typeof finalizedScheduleInputs[0]?.lockToken).toBe('string');
+    expect(finalizedScheduleInputs[0]?.finalizedAt).toEqual(
+      new Date('2026-07-12T10:00:00.000Z'),
+    );
+  });
+
+  it('skips a concurrent scheduler run when the restaurant lock is held', async () => {
+    const repository = {
+      listActiveRestaurantSubscriptionsForPayouts: jest
+        .fn()
+        .mockResolvedValue([makeCommissionOnlySubscription()]),
+      findRestaurantPayoutScope: jest.fn().mockResolvedValue({
+        id: 'restaurant-1',
+        settings: {},
+      }),
+      acquireRestaurantPayoutSchedule: jest.fn().mockResolvedValue(null),
+    };
+    const service = new PackagePlansService(
+      repository as never,
+      {} as never,
+      undefined,
+      { hasRecord: jest.fn(), persist: jest.fn() } as never,
+    );
+
+    await expect(
+      service.emailDuePayoutInvoices(new Date('2026-07-12T10:00:00.000Z')),
+    ).resolves.toEqual({ sent: 0, skipped: 1 });
   });
 
   it('uses restaurant subscription payout cycle override for automated payout periods', async () => {
@@ -2344,8 +2686,8 @@ describe('PackagePlansService', () => {
 
     expect(repository.listPaidRestaurantOrders).toHaveBeenCalledWith(
       'restaurant-1',
-      new Date('2026-06-01T00:00:00.000Z'),
-      new Date('2026-07-01T00:00:00.000Z'),
+      new Date('2026-05-31T22:00:00.000Z'),
+      new Date('2026-06-30T22:00:00.000Z'),
       true,
     );
   });
@@ -2421,5 +2763,249 @@ describe('PackagePlansService', () => {
     expect(persistedInvoice.lineItems.map((item) => item.orderId)).toEqual([
       'order-new',
     ]);
+  });
+
+  it('returns a finalized payout snapshot without rebuilding changed orders', async () => {
+    const listPaidRestaurantOrders = jest.fn();
+    const snapshot = {
+      invoiceNumber: 'PAYOUT-STORED',
+      restaurant: {
+        id: 'restaurant-1',
+        name: 'Original Restaurant',
+        timezone: 'Europe/Berlin',
+        slug: 'original',
+        billingEmail: 'original@example.test',
+        address: null,
+        taxNumber: null,
+      },
+      tenant: { id: 'tenant-1', name: 'Tenant One', slug: 'tenant-one' },
+      subscription: null,
+      issuedAt: '2026-07-01T10:00:00.000Z',
+      period: {
+        from: '2026-06-01T00:00:00.000Z',
+        to: '2026-06-08T00:00:00.000Z',
+      },
+      lineItems: [],
+      monthlyBilling: { months: [] },
+      totals: {
+        ordersCount: 0,
+        totalOrderAmount: 0,
+        grossAmount: 42,
+        platformCommissionAmount: 0,
+        restaurantTransactionFeeAmount: 0,
+        vatPercentage: 0,
+        vatAmount: 0,
+        previousPayoutAmount: 0,
+        monthlyFeeDeductedAmount: 0,
+        monthlyFeeOutstandingAmount: 0,
+        restaurantPayoutAmount: 42,
+        currency: 'EUR',
+      },
+      note: 'immutable',
+    };
+    const repository = {
+      findRestaurantPayoutScope: jest.fn().mockResolvedValue({
+        id: 'restaurant-1',
+        settings: { timezone: 'Europe/Berlin' },
+      }),
+      findActiveRestaurantSubscription: jest.fn().mockResolvedValue(null),
+      findFinalizedPayoutInvoice: jest.fn().mockResolvedValue({
+        id: 'invoice-1',
+        invoiceNumber: 'PAYOUT-STORED',
+        snapshot,
+      }),
+      listPaidRestaurantOrders,
+    };
+    const invoiceRecordsService = { persist: jest.fn() };
+    const service = new PackagePlansService(
+      repository as never,
+      undefined,
+      undefined,
+      invoiceRecordsService as never,
+    );
+
+    const result = await service.getWeeklyPayoutInvoice(superAdmin, {
+      restaurantId: 'restaurant-1',
+      fromDate: '2026-06-01T00:00:00.000Z',
+      toDate: '2026-06-08T00:00:00.000Z',
+    });
+
+    expect(result.data.invoiceNumber).toBe('PAYOUT-STORED');
+    expect(result.data.totals.restaurantPayoutAmount).toBe(42);
+    expect(listPaidRestaurantOrders).not.toHaveBeenCalled();
+    expect(invoiceRecordsService.persist).not.toHaveBeenCalled();
+  });
+
+  it('creates distinct collision-proof invoice numbers for intraday periods', () => {
+    const service = new PackagePlansService({} as never);
+    const invoiceNumber = (
+      service as unknown as {
+        buildWeeklyPayoutInvoiceNumber: (
+          restaurantId: string,
+          from: Date,
+          to: Date,
+        ) => string;
+      }
+    ).buildWeeklyPayoutInvoiceNumber.bind(service);
+    const first = invoiceNumber(
+      'restaurant-1',
+      new Date('2026-06-01T10:00:00.000Z'),
+      new Date('2026-06-01T12:00:00.000Z'),
+    );
+    const second = invoiceNumber(
+      'restaurant-1',
+      new Date('2026-06-01T10:00:00.001Z'),
+      new Date('2026-06-01T12:00:00.001Z'),
+    );
+
+    expect(first).not.toBe(second);
+    expect(first.length).toBeLessThanOrEqual(100);
+    expect(second.length).toBeLessThanOrEqual(100);
+  });
+
+  it('requires explicit operator reconciliation before resending with the stable provider key', async () => {
+    const providerMessageKey = 'payout-invoice-invoice-1@deliveryways.app';
+    const repository = {
+      reconcilePayoutInvoiceEmail: jest.fn().mockResolvedValue({
+        id: 'outbox-1',
+        generatedInvoiceId: 'invoice-1',
+        recipientEmail: 'billing@example.test',
+        providerMessageKey,
+        deliveryState: 'RETRY_WAIT',
+        generatedInvoice: { id: 'invoice-1', snapshot: {} },
+      }),
+    };
+    const service = new PackagePlansService(repository as never);
+    const internals = service as unknown as {
+      hydrateStoredPayoutInvoiceSnapshot: (snapshot: unknown) => unknown;
+      deliverWeeklyPayoutInvoice: (
+        user: unknown,
+        invoice: unknown,
+        recipientEmail: string,
+        generatedInvoiceId: string,
+      ) => Promise<boolean>;
+    };
+    jest
+      .spyOn(internals, 'hydrateStoredPayoutInvoiceSnapshot')
+      .mockReturnValue({ invoiceNumber: 'PAYOUT-1' });
+    const deliver = jest
+      .spyOn(internals, 'deliverWeeklyPayoutInvoice')
+      .mockResolvedValue(true);
+
+    await expect(
+      service.reconcilePayoutInvoiceEmail(superAdmin, 'invoice-1', {
+        action: PayoutInvoiceEmailReconciliationAction.RESEND,
+        note: 'Provider confirmed no delivery',
+      }),
+    ).resolves.toEqual({
+      data: {
+        generatedInvoiceId: 'invoice-1',
+        action: PayoutInvoiceEmailReconciliationAction.RESEND,
+        deliveryState: 'SENT',
+        providerMessageKey,
+      },
+    });
+    expect(repository.reconcilePayoutInvoiceEmail).toHaveBeenCalledWith(
+      expect.objectContaining({
+        generatedInvoiceId: 'invoice-1',
+        action: PayoutInvoiceEmailReconciliationAction.RESEND,
+        actorId: 'admin-1',
+      }),
+    );
+    expect(deliver).toHaveBeenCalledWith(
+      superAdmin,
+      { invoiceNumber: 'PAYOUT-1' },
+      'billing@example.test',
+      'invoice-1',
+    );
+  });
+
+  it('keeps a finalized payout successful when SMTP delivery becomes UNKNOWN', async () => {
+    const service = new PackagePlansService(
+      {} as never,
+      { sendEmail: jest.fn() } as never,
+    );
+    const invoice = {
+      invoiceNumber: 'PAYOUT-1',
+      restaurant: {
+        id: 'restaurant-1',
+        billingEmail: 'billing@example.test',
+      },
+      period: {
+        from: new Date('2026-07-01T00:00:00.000Z'),
+        to: new Date('2026-07-08T00:00:00.000Z'),
+      },
+    };
+    const internals = service as unknown as {
+      buildWeeklyPayoutInvoice: () => Promise<unknown>;
+      persistWeeklyPayoutInvoice: () => Promise<unknown>;
+      hydrateStoredPayoutInvoiceSnapshot: () => unknown;
+      deliverWeeklyPayoutInvoice: () => Promise<boolean>;
+    };
+    jest
+      .spyOn(internals, 'buildWeeklyPayoutInvoice')
+      .mockResolvedValue(invoice);
+    const persist = jest
+      .spyOn(internals, 'persistWeeklyPayoutInvoice')
+      .mockResolvedValue({ invoice: { id: 'invoice-1', snapshot: invoice } });
+    jest
+      .spyOn(internals, 'hydrateStoredPayoutInvoiceSnapshot')
+      .mockReturnValue(invoice);
+    jest
+      .spyOn(internals, 'deliverWeeklyPayoutInvoice')
+      .mockRejectedValue(new Error('SMTP outcome unknown'));
+
+    await expect(
+      service.sendWeeklyPayoutInvoiceEmail(superAdmin, {
+        restaurantId: 'restaurant-1',
+        fromDate: '2026-07-01T00:00:00.000Z',
+        toDate: '2026-07-08T00:00:00.000Z',
+      }),
+    ).resolves.toMatchObject({
+      data: {
+        invoiceNumber: 'PAYOUT-1',
+        emailDeliveryState: 'UNKNOWN',
+      },
+      message:
+        'Payout invoice finalized; email delivery requires reconciliation',
+    });
+    expect(persist).toHaveBeenCalledTimes(1);
+  });
+  it('pages unsettled wallet orders in fixed bounded cursor batches', async () => {
+    const firstPage = Array.from({ length: 501 }, (_, index) =>
+      makePaidOrder({ id: `order-${index}` }),
+    );
+    const listRestaurantWalletPayoutOrders = jest
+      .fn()
+      .mockResolvedValueOnce(firstPage)
+      .mockResolvedValueOnce([makePaidOrder({ id: 'order-500' })]);
+    const service = new PackagePlansService({
+      listRestaurantWalletPayoutOrders,
+    } as never);
+    const boundedService = service as unknown as {
+      listBoundedRestaurantWalletPayoutOrders: (
+        restaurantId: string,
+        from: Date,
+      ) => Promise<Array<{ id: string }>>;
+    };
+    const from = new Date('2020-01-01T00:00:00.000Z');
+
+    const result = await boundedService.listBoundedRestaurantWalletPayoutOrders(
+      'restaurant-1',
+      from,
+    );
+
+    expect(result).toHaveLength(501);
+    expect(listRestaurantWalletPayoutOrders).toHaveBeenNthCalledWith(
+      1,
+      'restaurant-1',
+      { from, cursor: undefined, take: 501 },
+    );
+    expect(listRestaurantWalletPayoutOrders).toHaveBeenNthCalledWith(
+      2,
+      'restaurant-1',
+      { from, cursor: 'order-499', take: 501 },
+    );
+    expect(listRestaurantWalletPayoutOrders).toHaveBeenCalledTimes(2);
   });
 });

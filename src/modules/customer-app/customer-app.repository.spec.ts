@@ -106,39 +106,183 @@ describe('CustomerAppRepository', () => {
     expect(count).toHaveBeenCalledWith({ where });
   });
 
-  it('loads cuisine schedule data without a read transaction or item detail graph', async () => {
+  it('keeps cuisine listing fixed-query and schedule-aware without hydrating item links', async () => {
+    jest.useFakeTimers().setSystemTime(new Date('2026-11-16T00:30:00.000Z'));
     const findMany = jest
       .fn<ReturnType<FindManyCuisines>, Parameters<FindManyCuisines>>()
-      .mockResolvedValue([]);
+      .mockResolvedValue([
+        {
+          id: 'cuisine-1',
+          name: 'Night food',
+          _count: { itemLinks: 37 },
+        },
+      ]);
     const count = jest
       .fn<ReturnType<CountCuisines>, Parameters<CountCuisines>>()
-      .mockResolvedValue(0);
-    const transaction = jest.fn();
+      .mockResolvedValue(1);
+    const findMenus = jest.fn().mockResolvedValue([
+      {
+        id: 'overnight-menu',
+        isTimed: true,
+        timingConfig: {
+          timezone: 'UTC',
+          windows: [{ day: 'SUNDAY', start: '23:00', end: '01:00' }],
+        },
+      },
+    ]);
+    const queryRaw = jest
+      .fn()
+      .mockResolvedValue([
+        { cuisineId: 'cuisine-1', categoryId: 'category-1' },
+      ]);
     const repository = new CustomerAppRepository({
+      restaurantMenu: { findMany: findMenus },
       cuisine: { findMany, count },
-      $transaction: transaction,
+      $queryRaw: queryRaw,
     } as unknown as PrismaService);
 
-    await repository.listCuisineCategories(
-      {
-        restaurantId: 'restaurant-1',
-        branchId: 'branch-1',
-        page: 1,
-        limit: 8,
-        sortBy: 'sortOrder',
-        sortOrder: 'ASC',
-      },
-      { includeItems: true },
+    const result = await repository.listCuisineCategories({
+      restaurantId: 'restaurant-1',
+      branchId: 'branch-1',
+      page: 1,
+      limit: 8,
+      sortBy: 'sortOrder',
+      sortOrder: 'ASC',
+    });
+
+    expect(result.items[0]).toEqual(
+      expect.objectContaining({
+        categoryIds: ['category-1'],
+        _count: { items: 37 },
+      }),
     );
-
-    expect(transaction).not.toHaveBeenCalled();
+    expect(findMenus).toHaveBeenCalledWith(
+      expect.objectContaining({ take: 501 }),
+    );
+    const cuisineQuery = findMany.mock.calls[0]?.[0];
+    expect(Object.keys(cuisineQuery?.include ?? {})).toEqual(['_count']);
+    expect(JSON.stringify(cuisineQuery)).toContain('overnight-menu');
+    expect(queryRaw).toHaveBeenCalledTimes(1);
     expect(count).toHaveBeenCalledTimes(1);
+    expect(
+      findMenus.mock.calls.length +
+        findMany.mock.calls.length +
+        count.mock.calls.length +
+        queryRaw.mock.calls.length,
+    ).toBe(4);
+    jest.useRealTimers();
+  });
 
-    const query = findMany.mock.calls[0]?.[0];
-    const serializedQuery = JSON.stringify(query);
-    expect(serializedQuery).toContain('restaurantMenu');
-    expect(serializedQuery).not.toContain('modifierLinks');
-    expect(serializedQuery).not.toContain('variations');
+  it('applies schedule eligibility before cuisine detail pagination and count', async () => {
+    jest.useFakeTimers().setSystemTime(new Date('2026-11-16T00:30:00.000Z'));
+    const findMany = jest
+      .fn<ReturnType<FindManyMenuItems>, Parameters<FindManyMenuItems>>()
+      .mockResolvedValue([{ id: 'item-1' }]);
+    const count = jest
+      .fn<ReturnType<CountMenuItems>, Parameters<CountMenuItems>>()
+      .mockResolvedValue(11);
+    const findMenus = jest.fn().mockResolvedValue([
+      {
+        id: 'overnight-menu',
+        isTimed: true,
+        timingConfig: {
+          timezone: 'UTC',
+          windows: [{ day: 'SUNDAY', start: '23:00', end: '01:00' }],
+        },
+      },
+    ]);
+    const repository = new CustomerAppRepository({
+      restaurantMenu: { findMany: findMenus },
+      menuItem: { findMany, count },
+      $transaction: jest.fn((operations: Promise<unknown>[]) =>
+        Promise.all(operations),
+      ),
+    } as unknown as PrismaService);
+
+    const result = await repository.listCuisineMenuItems('cuisine-1', {
+      restaurantId: 'restaurant-1',
+      branchId: 'branch-1',
+      page: 2,
+      limit: 5,
+      sortBy: 'createdAt',
+      sortOrder: 'DESC',
+    });
+
+    const itemQuery = findMany.mock.calls[0]?.[0] as {
+      where: unknown;
+      skip: number;
+      take: number;
+    };
+    expect(itemQuery).toMatchObject({ skip: 5, take: 5 });
+    expect(JSON.stringify(itemQuery.where)).toContain('overnight-menu');
+    expect(count).toHaveBeenCalledWith({ where: itemQuery.where });
+    expect(result.total).toBe(11);
+    expect(findMenus).toHaveBeenCalledWith(
+      expect.objectContaining({ take: 501 }),
+    );
+    jest.useRealTimers();
+  });
+
+  it('fails closed on a per-cuisine category overflow and keeps scope in the detail query', async () => {
+    const findMany = jest
+      .fn<ReturnType<FindManyCuisines>, Parameters<FindManyCuisines>>()
+      .mockResolvedValue([
+        {
+          id: 'cuisine-1',
+          name: 'Cuisine',
+          _count: { itemLinks: 1 },
+        },
+      ]);
+    const queryRaw = jest
+      .fn<
+        Promise<
+          Array<{
+            cuisineId: string;
+            categoryId: string;
+            rowNumber: bigint;
+          }>
+        >,
+        [Prisma.Sql]
+      >()
+      .mockResolvedValue([
+        {
+          cuisineId: 'cuisine-1',
+          categoryId: 'category-201',
+          rowNumber: 201n,
+        },
+      ]);
+    const repository = new CustomerAppRepository({
+      restaurantMenu: { findMany: jest.fn().mockResolvedValue([]) },
+      cuisine: { findMany, count: jest.fn().mockResolvedValue(1) },
+      $queryRaw: queryRaw,
+    } as unknown as PrismaService);
+
+    await expect(
+      repository.listCuisineCategories(
+        {
+          restaurantId: 'restaurant-1',
+          branchId: 'branch-1',
+          page: 1,
+          limit: 8,
+          sortBy: 'sortOrder',
+          sortOrder: 'ASC',
+        },
+        { categoryIds: ['promotion-category'] },
+      ),
+    ).rejects.toThrow('Cuisine category detail limit exceeded');
+
+    const cuisineQuery = findMany.mock.calls[0]?.[0];
+    expect(JSON.stringify(cuisineQuery?.include)).toContain(
+      'promotion-category',
+    );
+    const sqlQuery = queryRaw.mock.calls[0]?.[0] as unknown as {
+      strings: string[];
+      values: unknown[];
+    };
+    const sql = sqlQuery.strings.join(' ');
+    expect(sql).toContain('ROW_NUMBER() OVER');
+    expect(sqlQuery.values).toContain('promotion-category');
+    expect(sql).toContain('restaurant_menu_items');
   });
 
   it('counts only active, non-deleted restaurant branches', async () => {

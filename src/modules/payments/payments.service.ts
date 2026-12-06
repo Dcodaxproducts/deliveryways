@@ -43,6 +43,7 @@ import {
   MarkSubscriptionManualPaidDto,
   PaypalPayoutEnvironment,
   RejectRestaurantPayoutProviderRequestDto,
+  ReconcileProviderPayoutDto,
   ListPaymentsDto,
   RefundPaymentDto,
   RestaurantPaymentManagementQueryDto,
@@ -77,6 +78,7 @@ import {
   type PaypalOrderCredentials,
 } from './paypal-orders.service';
 import { OrdersService } from '../orders/orders.service';
+import { AutomaticPayoutDispatcherService } from './automatic-payout-dispatcher.service';
 
 export interface RestaurantStripeSettings {
   accountId: string | null;
@@ -173,6 +175,8 @@ export class PaymentsService {
     private readonly paypalOrdersService?: PaypalOrdersService,
     @Optional() private readonly configService?: ConfigService,
     @Optional() private readonly ordersService?: OrdersService,
+    @Optional()
+    private readonly automaticPayoutDispatcher?: AutomaticPayoutDispatcherService,
   ) {}
 
   async createSubscriptionAttempt(
@@ -1888,9 +1892,7 @@ export class PaymentsService {
       amount: dto.amount,
       currency: dto.currency,
       description: dto.description,
-      idempotencyKey:
-        this.resolveOptionalString(dto.idempotencyKey) ??
-        randomBytes(16).toString('hex'),
+      idempotencyKey: this.requirePayoutIdempotencyKey(dto.idempotencyKey),
     });
   }
 
@@ -1904,23 +1906,113 @@ export class PaymentsService {
       restaurant.id,
       await this.resolvePreferredCurrency(restaurant.id),
     );
-    const transactions = await this.prisma.restaurantWalletTransaction.findMany(
-      {
+    const [
+      transactions,
+      balanceSummary,
+      customerWalletExposure,
+      latestTransfer,
+    ] = await Promise.all([
+      this.prisma.restaurantWalletTransaction.findMany({
         where: { walletAccountId: wallet.id },
         orderBy: { createdAt: 'desc' },
         take: 20,
-      },
-    );
-    const balanceSummary = await this.resolveRestaurantWalletBalanceSummary(
-      restaurant.id,
-      wallet.balance,
-    );
+      }),
+      this.resolveRestaurantWalletBalanceSummary(restaurant.id, wallet.balance),
+      this.prisma.walletAccount.aggregate({
+        where: { restaurantId: restaurant.id },
+        _count: { _all: true },
+        _sum: { balance: true },
+      }),
+      this.prisma.automaticPayoutTransfer.findFirst({
+        where: { restaurantId: restaurant.id },
+        orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+        select: { state: true, provider: true, lastError: true },
+      }),
+    ]);
+    const payoutProviders = this.readRestaurantPayoutProviders(
+      restaurant.settings,
+    ).configurations;
+    const stripeEnabled = payoutProviders.STRIPE?.enabled === true;
+    const paypalEnabled = payoutProviders.PAYPAL?.enabled === true;
+    const currentPeriodNetContributionAmount =
+      balanceSummary.platformCollectedAmount === null ||
+      balanceSummary.commissionLiabilityAmount === null ||
+      balanceSummary.restaurantTransactionFeeAmount === null ||
+      balanceSummary.vatAmount === null
+        ? null
+        : Math.max(
+            balanceSummary.platformCollectedAmount -
+              balanceSummary.commissionLiabilityAmount -
+              balanceSummary.restaurantTransactionFeeAmount -
+              balanceSummary.vatAmount,
+            0,
+          );
+    const carryForwardAvailableAmount =
+      balanceSummary.priorPeriodEligiblePayoutAmount;
 
     return {
       data: {
         ...wallet,
         balance: Number(wallet.balance),
         ...balanceSummary,
+        customerWalletExposure: {
+          accountCount: customerWalletExposure._count._all,
+          totalBalance: Number(customerWalletExposure._sum.balance ?? 0),
+        },
+        currentPeriodNetContributionAmount,
+        currentPeriodEligiblePayoutAmount:
+          balanceSummary.currentPeriodEligiblePayoutAmount,
+        priorPeriodEligiblePayoutAmount:
+          balanceSummary.priorPeriodEligiblePayoutAmount,
+        carryForwardAvailableAmount,
+        availabilityAdjustmentAmount:
+          balanceSummary.availabilityAdjustmentAmount,
+        availabilityLimitingReason: balanceSummary.availabilityLimitingReason,
+        payoutReconciliation: {
+          priorPeriodEligibleAmount:
+            balanceSummary.priorPeriodEligiblePayoutAmount,
+          currentPeriodEligibleAmount:
+            balanceSummary.currentPeriodEligiblePayoutAmount,
+          availabilityAdjustmentAmount:
+            balanceSummary.availabilityAdjustmentAmount,
+          availablePayoutAmount: balanceSummary.availablePayoutBalance,
+          limitingReason: balanceSummary.availabilityLimitingReason,
+        },
+        availablePayout: balanceSummary.availablePayoutBalance,
+        payoutCycle: balanceSummary.payoutCycle,
+        nextPayoutAt: balanceSummary.nextPayoutAt,
+        automaticPayout: {
+          enabled: stripeEnabled && !paypalEnabled,
+          provider:
+            stripeEnabled && !paypalEnabled
+              ? RestaurantPayoutProvider.STRIPE
+              : paypalEnabled && !stripeEnabled
+                ? RestaurantPayoutProvider.PAYPAL
+                : null,
+          status:
+            latestTransfer?.state ??
+            (stripeEnabled && !paypalEnabled
+              ? 'READY'
+              : stripeEnabled || paypalEnabled
+                ? 'BLOCKED'
+                : 'DISABLED'),
+          reason:
+            latestTransfer?.lastError ??
+            (stripeEnabled && paypalEnabled
+              ? 'Exactly one payout provider must be enabled for automatic payout'
+              : paypalEnabled
+                ? 'PayPal automatic payouts are disabled until asynchronous provider reconciliation is safe'
+                : stripeEnabled
+                  ? null
+                  : 'No approved and enabled Stripe payout configuration'),
+        },
+        monthlyFee: {
+          configuredAmount: balanceSummary.monthlyFeeAmount,
+          scheduledToDateAmount: balanceSummary.monthlyFeeScheduledToDate,
+          deductedThisMonthAmount: balanceSummary.monthlyFeeDeductedThisMonth,
+          dueNextPayoutAmount: balanceSummary.monthlyFeeDeductedAmount,
+          outstandingAmount: balanceSummary.monthlyFeeOutstandingAmount,
+        },
         transactions: transactions.map((item) => ({
           ...item,
           amount: Number(item.amount),
@@ -2423,6 +2515,9 @@ export class PaymentsService {
     dto: CreateRestaurantProviderPayoutDto,
   ) {
     this.assertSuperAdminPaymentConfigAccess(user);
+    if (!this.automaticPayoutDispatcher) {
+      throw new ServiceUnavailableException('Payout executor is unavailable');
+    }
     const restaurant = await this.requireRestaurantForPayments(
       user,
       restaurantId,
@@ -2431,125 +2526,67 @@ export class PaymentsService {
       restaurant.settings,
       dto.provider,
     );
-
     if (!configuration?.enabled) {
       throw new BadRequestException(
         `${dto.provider} payouts are not approved for this restaurant`,
       );
     }
-
     const wallet = await this.ensureRestaurantWalletAccount(
       restaurant.tenantId,
       restaurant.id,
       dto.currency ?? (await this.resolvePreferredCurrency(restaurant.id)),
     );
     const amount = new Prisma.Decimal(dto.amount).toDecimalPlaces(2);
-    await this.assertRestaurantPayoutAvailable(
-      restaurant.id,
+    const request = await this.automaticPayoutDispatcher.executeManualPayout({
+      tenantId: restaurant.tenantId,
+      restaurantId: restaurant.id,
+      actorId: user.uid,
+      provider: dto.provider,
       amount,
-      wallet.balance,
-    );
-
-    const idempotencyKey = dto.idempotencyKey.trim();
-    const pendingReference = `AUTO:${dto.provider}:${idempotencyKey}`;
-    let request = await this.prisma.restaurantPayoutRequest.findFirst({
-      where: {
-        restaurantId: restaurant.id,
-        bankDetails: {
-          path: ['idempotencyKey'],
-          equals: pendingReference,
-        },
-      },
-      orderBy: { createdAt: 'desc' },
+      currency: (dto.currency ?? wallet.currency).trim().toUpperCase(),
+      idempotencyKey: this.requirePayoutIdempotencyKey(dto.idempotencyKey),
+      description:
+        this.resolveOptionalString(dto.description) ??
+        `DeliveryWays restaurant payout ${restaurant.id}`,
     });
-
-    if (request?.status === RestaurantPayoutRequestStatus.PAID) {
-      return {
-        data: this.serializeRestaurantPayoutRequest(request),
-        message: 'Restaurant payout was already completed',
-      };
-    }
-
     if (!request) {
-      request = await this.prisma.restaurantPayoutRequest.create({
-        data: {
-          walletAccountId: wallet.id,
-          tenantId: restaurant.tenantId,
-          restaurantId: restaurant.id,
-          requestedBy: user.uid,
-          reviewedBy: user.uid,
-          status: RestaurantPayoutRequestStatus.APPROVED,
-          amount,
-          currency: (dto.currency ?? wallet.currency).trim().toUpperCase(),
-          bankDetails: {
-            provider: dto.provider,
-            idempotencyKey: pendingReference,
-            ...configuration.publicDetails,
-          } as Prisma.InputJsonValue,
-          note:
-            this.resolveOptionalString(dto.description) ??
-            `Automated ${dto.provider} payout`,
-          approvalNote: 'Approved provider payout initiated by super admin',
-          approvedAt: new Date(),
-        },
-      });
-    }
-
-    const description =
-      this.resolveOptionalString(dto.description) ??
-      `DeliveryWays restaurant payout ${restaurant.id}`;
-    let providerReference: string;
-
-    if (dto.provider === RestaurantPayoutProvider.STRIPE) {
-      const accountId = this.readString(configuration.publicDetails.accountId);
-      if (!accountId) {
-        throw new BadRequestException('Approved Stripe account ID is missing');
-      }
-      const stripeCredentials =
-        await this.resolveGlobalStripeCheckoutCredentials();
-      const transfer = await this.stripePaymentsService.createTransfer(
-        {
-          amount: Number(request.amount),
-          currency: request.currency,
-          destinationAccountId: accountId,
-          description,
-          idempotencyKey,
-          metadata: {
-            restaurantId: restaurant.id,
-            tenantId: restaurant.tenantId,
-            payoutRequestId: request.id,
-            actorId: user.uid,
-          },
-        },
-        stripeCredentials,
+      throw new ServiceUnavailableException(
+        'Payout completed without a durable request record',
       );
-      providerReference = transfer.id;
-    } else {
-      const credentials = this.readPaypalCredentials(
-        restaurant.id,
-        configuration,
-      );
-      const payout = await this.paypalPayoutsService.createPayout({
-        credentials,
-        amount: Number(request.amount),
-        currency: request.currency,
-        description,
-        idempotencyKey,
-      });
-      providerReference = payout.id;
     }
-
-    const completion = await this.completeRestaurantPayoutRequest(
-      user,
-      request.id,
-      providerReference,
-      `Automated ${dto.provider} payout completed`,
-    );
-
     return {
-      data: this.serializeRestaurantPayoutRequest(completion.data),
+      data: this.serializeRestaurantPayoutRequest(request),
       message: 'Restaurant provider payout completed successfully',
     };
+  }
+
+  async listProviderPayoutReconciliations(user: AuthUserContext) {
+    this.assertSuperAdminPaymentConfigAccess(user);
+    if (!this.automaticPayoutDispatcher) {
+      throw new ServiceUnavailableException('Payout executor is unavailable');
+    }
+    const data = await this.automaticPayoutDispatcher.listUnknownPayouts();
+    return { data, meta: { limit: 100 } };
+  }
+
+  async reconcileProviderPayout(
+    user: AuthUserContext,
+    id: string,
+    dto: ReconcileProviderPayoutDto,
+  ) {
+    this.assertSuperAdminPaymentConfigAccess(user);
+    if (!this.automaticPayoutDispatcher) {
+      throw new ServiceUnavailableException('Payout executor is unavailable');
+    }
+    const data = await this.automaticPayoutDispatcher.reconcileUnknownPayout({
+      id,
+      action: dto.action,
+      actorId: user.uid,
+      note: dto.note.trim(),
+      providerReference: dto.providerReference,
+      providerConfirmedNotSubmitted: dto.providerConfirmedNotSubmitted,
+    });
+    return { data, message: 'Provider payout reconciled successfully' };
   }
 
   async approveRestaurantPayoutRequest(
@@ -4928,6 +4965,21 @@ export class PaymentsService {
     return normalized.length ? normalized : undefined;
   }
 
+  private requirePayoutIdempotencyKey(value: unknown) {
+    if (typeof value !== 'string') {
+      throw new BadRequestException(
+        'A stable idempotency key is required for provider payouts',
+      );
+    }
+    const key = value.trim();
+    if (key.length < 8 || key.length > 191) {
+      throw new BadRequestException(
+        'Payout idempotency key must be between 8 and 191 characters',
+      );
+    }
+    return key;
+  }
+
   private async ensureRestaurantWalletAccount(
     tenantId: string,
     restaurantId: string,
@@ -4991,9 +5043,19 @@ export class PaymentsService {
       monthlyFeeOutstandingAmount:
         payoutSummary?.monthlyFeeOutstandingAmount ?? null,
       previousPayoutAmount: billingPeriodSummary?.previousPayoutAmount ?? null,
+      priorPeriodEligiblePayoutAmount:
+        payoutSummary?.priorPeriodEligiblePayoutAmount ?? null,
+      currentPeriodEligiblePayoutAmount:
+        payoutSummary?.currentPeriodEligiblePayoutAmount ?? null,
+      availabilityAdjustmentAmount:
+        payoutSummary?.availabilityAdjustmentAmount ?? null,
+      availabilityLimitingReason:
+        payoutSummary?.availabilityLimitingReason ?? null,
       totalDeductionsAmount: payoutSummary?.totalDeductionsAmount ?? null,
       availablePayoutBalance: Number(availablePayoutBalance),
       activePlan: payoutSummary?.activePlan ?? null,
+      payoutCycle: payoutSummary?.payoutCycle ?? null,
+      nextPayoutAt: payoutSummary?.nextPayoutAt ?? null,
     };
   }
 
@@ -5052,7 +5114,14 @@ export class PaymentsService {
         );
       }
 
-      if (request.amount.greaterThan(request.walletAccount.balance)) {
+      if (
+        request.amount.greaterThan(
+          request.walletAccount.balance.minus(
+            request.walletAccount.reservedPayoutBalance ??
+              new Prisma.Decimal(0),
+          ),
+        )
+      ) {
         throw new BadRequestException(
           'Requested amount exceeds wallet balance',
         );
@@ -5081,7 +5150,7 @@ export class PaymentsService {
       const nextBalance = request.walletAccount.balance.minus(request.amount);
       await tx.restaurantWalletAccount.update({
         where: { id: request.walletAccountId },
-        data: { balance: nextBalance },
+        data: { balance: { decrement: request.amount } },
       });
       const walletTransaction = await tx.restaurantWalletTransaction.create({
         data: {
@@ -5200,7 +5269,7 @@ export class PaymentsService {
       const nextBalance = wallet.balance.plus(payment.amount);
       await tx.restaurantWalletAccount.update({
         where: { id: wallet.id },
-        data: { balance: nextBalance },
+        data: { balance: { increment: payment.amount } },
       });
       await tx.restaurantWalletTransaction.create({
         data: {
@@ -5278,7 +5347,7 @@ export class PaymentsService {
     const nextBalance = wallet.balance.minus(input.amount);
     await tx.restaurantWalletAccount.update({
       where: { id: wallet.id },
-      data: { balance: nextBalance },
+      data: { balance: { decrement: input.amount } },
     });
     await tx.restaurantWalletTransaction.create({
       data: {

@@ -14,6 +14,7 @@ import {
   IsEmail,
   IsEnum,
   IsNumber,
+  MinLength,
   IsOptional,
   IsString,
   IsUrl,
@@ -300,11 +301,14 @@ export class CreateRestaurantStripeTransferDto {
   @MaxLength(500)
   description?: string;
 
-  @ApiPropertyOptional({ maxLength: 191 })
-  @IsOptional()
+  @ApiProperty({ minLength: 8, maxLength: 191 })
+  @Transform(({ value }: { value: unknown }) =>
+    typeof value === 'string' ? value.trim() : value,
+  )
   @IsString()
+  @MinLength(8)
   @MaxLength(191)
-  idempotencyKey?: string;
+  idempotencyKey!: string;
 }
 
 export enum RestaurantPayoutProvider {
@@ -469,8 +473,12 @@ export class CreateRestaurantProviderPayoutDto {
   @MaxLength(10)
   currency?: string;
 
-  @ApiProperty({ maxLength: 191 })
+  @ApiProperty({ minLength: 8, maxLength: 191 })
+  @Transform(({ value }: { value: unknown }) =>
+    typeof value === 'string' ? value.trim() : value,
+  )
   @IsString()
+  @MinLength(8)
   @MaxLength(191)
   idempotencyKey!: string;
 
@@ -479,6 +487,34 @@ export class CreateRestaurantProviderPayoutDto {
   @IsString()
   @MaxLength(500)
   description?: string;
+}
+
+export enum PayoutReconciliationAction {
+  DELIVERED = 'DELIVERED',
+  NOT_DELIVERED = 'NOT_DELIVERED',
+  RESEND = 'RESEND',
+}
+
+export class ReconcileProviderPayoutDto {
+  @ApiProperty({ enum: PayoutReconciliationAction })
+  @IsEnum(PayoutReconciliationAction)
+  action!: PayoutReconciliationAction;
+
+  @ApiPropertyOptional({ maxLength: 255 })
+  @IsOptional()
+  @IsString()
+  @MaxLength(255)
+  providerReference?: string;
+
+  @ApiPropertyOptional()
+  @IsOptional()
+  @IsBoolean()
+  providerConfirmedNotSubmitted?: boolean;
+
+  @ApiProperty({ maxLength: 1000 })
+  @IsString()
+  @MaxLength(1000)
+  note!: string;
 }
 
 export class RestaurantPayoutBankDetailsDto {

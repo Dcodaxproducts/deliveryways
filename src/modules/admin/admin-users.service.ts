@@ -45,11 +45,8 @@ export class AdminUsersService {
     const scopedQuery: AdminListCustomersDto = { ...query };
 
     if (user.role === UserRoleEnum.BRANCH_ADMIN) {
-      if (!user.rid) {
-        throw new ForbiddenException('Restaurant context is required');
-      }
-
       scopedQuery.restaurantId = user.rid;
+      scopedQuery.branchId = await this.requireAssignedBranchId(user);
     }
     this.scopeStaffCustomerList(user, scopedQuery);
 
@@ -88,19 +85,20 @@ export class AdminUsersService {
       throw new ForbiddenException('Tenant context is required');
     }
 
+    const branchId =
+      user.role === UserRoleEnum.BRANCH_ADMIN
+        ? await this.requireAssignedBranchId(user)
+        : undefined;
     const restaurantId =
       user.role === UserRoleEnum.BRANCH_ADMIN
         ? user.rid
         : (query.restaurantId ??
           (this.isStaffActor(user) ? user.rid : undefined));
 
-    if (user.role === UserRoleEnum.BRANCH_ADMIN && !restaurantId) {
-      throw new ForbiddenException('Restaurant context is required');
-    }
-
     const customer = await this.usersService.findCustomerById(id, {
       tenantId: user.role === UserRoleEnum.SUPER_ADMIN ? undefined : user.tid,
       restaurantId,
+      ...(branchId ? { branchId } : {}),
     });
 
     if (!customer) {
@@ -119,6 +117,7 @@ export class AdminUsersService {
     id: string,
     dto: UpdateAdminCustomerDto,
   ) {
+    this.assertCustomerMutationAllowed(user);
     const customer = await this.getAccessibleCustomerOrThrow(user, id);
 
     if (dto.email && dto.email !== customer.email) {
@@ -164,6 +163,7 @@ export class AdminUsersService {
     id: string,
     dto: UpdateAdminCustomerStatusDto,
   ) {
+    this.assertCustomerMutationAllowed(user);
     const customer = await this.getAccessibleCustomerOrThrow(user, id);
 
     if (customer.isActive === dto.isActive) {
@@ -199,6 +199,12 @@ export class AdminUsersService {
       throw new ForbiddenException('Tenant context is required');
     }
 
+    if (user.role === UserRoleEnum.BRANCH_ADMIN) {
+      throw new ForbiddenException(
+        'Branch admins cannot mutate global customer accounts',
+      );
+    }
+
     const targetUser = await this.usersService.findById(id);
 
     if (!targetUser || targetUser.deletedAt) {
@@ -232,6 +238,7 @@ export class AdminUsersService {
   }
 
   async removeCustomer(user: AuthUserContext, id: string) {
+    this.assertCustomerMutationAllowed(user);
     const customer = await this.getAccessibleCustomerOrThrow(user, id);
     const deletedUser = await this.usersService.softDeleteUser(customer.id);
 
@@ -480,16 +487,17 @@ export class AdminUsersService {
       throw new ForbiddenException('Tenant context is required');
     }
 
+    const branchId =
+      user.role === UserRoleEnum.BRANCH_ADMIN
+        ? await this.requireAssignedBranchId(user)
+        : undefined;
     const restaurantId =
       user.role === UserRoleEnum.BRANCH_ADMIN ? user.rid : undefined;
-
-    if (user.role === UserRoleEnum.BRANCH_ADMIN && !restaurantId) {
-      throw new ForbiddenException('Restaurant context is required');
-    }
 
     const customer = await this.usersService.findCustomerById(id, {
       tenantId: user.role === UserRoleEnum.SUPER_ADMIN ? undefined : user.tid,
       restaurantId,
+      ...(branchId ? { branchId } : {}),
     });
 
     if (!customer) {
@@ -498,6 +506,40 @@ export class AdminUsersService {
 
     this.assertStaffCustomerRestaurantAccess(user, customer.restaurantId);
     return customer;
+  }
+
+  private assertCustomerMutationAllowed(user: AuthUserContext) {
+    if (user.role === UserRoleEnum.BRANCH_ADMIN) {
+      throw new ForbiddenException(
+        'Branch admins cannot mutate global customer accounts',
+      );
+    }
+  }
+
+  private async requireAssignedBranchId(user: AuthUserContext) {
+    const branchId = user.bid ?? user.branchId;
+    if (!user.tid || !user.rid || !branchId) {
+      throw new ForbiddenException(
+        'Tenant, restaurant, and branch context are required',
+      );
+    }
+
+    const branch = await this.prisma.branch.findFirst({
+      where: {
+        id: branchId,
+        tenantId: user.tid,
+        restaurantId: user.rid,
+        isActive: true,
+        deletedAt: null,
+      },
+      select: { id: true },
+    });
+    if (!branch) {
+      throw new ForbiddenException(
+        'Branch admin is not assigned to an active branch',
+      );
+    }
+    return branch.id;
   }
 
   private assertStaffCustomerRestaurantAccess(
