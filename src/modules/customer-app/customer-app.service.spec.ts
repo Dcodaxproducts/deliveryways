@@ -466,6 +466,7 @@ describe('CustomerAppService', () => {
           holidayOpeningHours: [],
           temporaryClosure: null,
           tableReservationsEnabled: false,
+          timezone: 'Europe/Berlin',
         },
       }),
     ]);
@@ -3738,6 +3739,116 @@ describe('CustomerAppService', () => {
     });
   });
 
+  it('lists durable reservations for the authenticated customer', async () => {
+    const { service, repository } = makeService();
+    repository.findCustomerProfile.mockResolvedValue({
+      id: 'customer-1',
+      deletedAt: null,
+      restaurantId: 'restaurant-1',
+      profile: { metadata: {} },
+    });
+    repository.findTableReservationsForCustomer.mockResolvedValue([
+      {
+        id: 'durable-1',
+        branchId: 'branch-1',
+        reservationDate: new Date('2099-03-30T19:30:00.000Z'),
+        durationMinutes: 30,
+        guestCount: 3,
+        note: 'Durable record',
+        status: 'REQUESTED',
+        guestName: 'Bilal Shah',
+        guestEmail: 'bilal@example.com',
+        guestPhone: '+491701234567',
+        clientRequestId: '00000000-0000-4000-8000-000000000010',
+        cancelledAt: null,
+        createdAt: new Date('2099-03-29T10:00:00.000Z'),
+        updatedAt: new Date('2099-03-29T10:00:00.000Z'),
+      },
+    ]);
+    repository.findBranchesPublicContent.mockResolvedValue([]);
+
+    const result = await service.listTableReservations(
+      {
+        uid: 'customer-1',
+        rid: 'restaurant-1',
+        tid: 'tenant-1',
+        role: UserRoleEnum.CUSTOMER,
+      },
+      { page: 1, limit: 20 } as never,
+    );
+
+    expect(result.data).toEqual([
+      expect.objectContaining({ id: 'durable-1', note: 'Durable record' }),
+    ]);
+    expect(repository.findTableReservationsForCustomer).toHaveBeenCalledWith(
+      'customer-1',
+    );
+  });
+
+  it('updates durable reservation status through the scoped atomic path', async () => {
+    const { service, repository } = makeService();
+    const durable = {
+      id: 'durable-1',
+      tenantId: 'tenant-1',
+      restaurantId: 'restaurant-1',
+      branchId: 'branch-1',
+      customerId: null,
+      reservationDate: new Date('2099-03-30T19:30:00.000Z'),
+      durationMinutes: 30,
+      guestCount: 3,
+      note: null,
+      status: 'REQUESTED',
+      guestName: 'Guest User',
+      guestEmail: 'guest@example.com',
+      guestPhone: '+491701234567',
+      idempotencyScope: 'guest:restaurant-1',
+      clientRequestId: '00000000-0000-4000-8000-000000000011',
+      requestFingerprint: 'fingerprint',
+      cancelledAt: null,
+      createdAt: new Date('2099-03-29T10:00:00.000Z'),
+      updatedAt: new Date('2099-03-29T10:00:00.000Z'),
+      customer: null,
+    };
+    repository.findAdminTableReservationById.mockResolvedValue(durable);
+    repository.findBranchesPublicContent.mockResolvedValue([
+      {
+        id: 'branch-1',
+        name: 'Main Branch',
+        coverImage: null,
+        description: null,
+        settings: { tableCount: 4 },
+      },
+    ] as never);
+    repository.updateAdminTableReservationStatusAtomic.mockResolvedValue({
+      reservation: { ...durable, status: 'CONFIRMED' },
+      capacityExceeded: false,
+    });
+
+    const result = await service.updateAdminTableReservationStatus(
+      {
+        uid: 'admin-1',
+        rid: 'restaurant-1',
+        tid: 'tenant-1',
+        role: UserRoleEnum.BUSINESS_ADMIN,
+      },
+      'durable-1',
+      { status: 'CONFIRMED' } as never,
+    );
+
+    expect(result.data?.status).toBe('CONFIRMED');
+    expect(
+      repository.updateAdminTableReservationStatusAtomic,
+    ).toHaveBeenCalledWith(
+      expect.objectContaining({
+        id: 'durable-1',
+        restaurantId: 'restaurant-1',
+        branchId: 'branch-1',
+        status: 'CONFIRMED',
+        tableCount: 4,
+      }),
+    );
+  });
+
   it('forces branch-admin reservation fetches to stay within assigned branch', async () => {
     const { service, repository } = makeService();
     repository.findCustomersForTableReservations.mockResolvedValue([
@@ -4335,6 +4446,52 @@ describe('CustomerAppService', () => {
     expect(result.message).toBe('Table reservation cancelled successfully');
   });
 
+  it('cancels a durable reservation without rewriting legacy metadata', async () => {
+    const { service, repository } = makeService();
+    repository.findCustomerProfile.mockResolvedValue({
+      id: 'customer-1',
+      deletedAt: null,
+      restaurantId: 'restaurant-1',
+      profile: { metadata: { untouched: true } },
+    });
+    repository.findTableReservationForCustomer.mockResolvedValue({
+      id: 'durable-1',
+      branchId: 'branch-1',
+      reservationDate: new Date('2099-03-30T19:30:00.000Z'),
+      durationMinutes: 30,
+      guestCount: 3,
+      note: null,
+      status: 'REQUESTED',
+      guestName: 'Bilal Shah',
+      guestEmail: 'bilal@example.com',
+      guestPhone: '+491701234567',
+      clientRequestId: '00000000-0000-4000-8000-000000000012',
+      cancelledAt: null,
+      createdAt: new Date('2099-03-29T10:00:00.000Z'),
+      updatedAt: new Date('2099-03-29T10:00:00.000Z'),
+    });
+    repository.cancelTableReservationForCustomer.mockResolvedValue({
+      count: 1,
+    });
+
+    const result = await service.cancelTableReservation(
+      {
+        uid: 'customer-1',
+        rid: 'restaurant-1',
+        tid: 'tenant-1',
+        role: UserRoleEnum.CUSTOMER,
+      },
+      'durable-1',
+    );
+
+    expect(result.data?.status).toBe('CANCELLED');
+    expect(repository.cancelTableReservationForCustomer).toHaveBeenCalledWith(
+      'durable-1',
+      'customer-1',
+    );
+    expect(repository.upsertCustomerProfile).not.toHaveBeenCalled();
+  });
+
   it('rejects reuse of an idempotency key with a different payload', async () => {
     const { service, repository } = makeService();
     repository.findBranchPublicContent.mockResolvedValue({
@@ -4448,6 +4605,42 @@ describe('CustomerAppService', () => {
       guestEmail: 'berlin@example.com',
       guestPhone: '+491701234567',
       clientRequestId: '2f26c438-f7e0-4caf-aab4-c43b116b5723',
+    });
+
+    expect(repository.createTableReservationAtomic).toHaveBeenCalled();
+  });
+
+  it('uses the restaurant timezone when the branch has no override', async () => {
+    const { service, repository } = makeService();
+    repository.findBranchPublicContent.mockResolvedValue({
+      id: 'branch-1',
+      tenantId: 'tenant-1',
+      restaurantId: 'restaurant-1',
+      name: 'Berlin Branch',
+      restaurant: { settings: { timezone: 'Europe/Berlin' } },
+      settings: {
+        tableReservationsEnabled: true,
+        openingHours: [
+          {
+            dayOfWeek: 'SUNDAY',
+            isClosed: false,
+            openTime: '03:00',
+            closeTime: '04:00',
+            breakTimes: [],
+          },
+        ],
+      },
+    });
+
+    await service.createPublicTableReservation(undefined, {
+      restaurantId: 'restaurant-1',
+      branchId: 'branch-1',
+      reservationDate: '2030-03-31T01:00:00.000Z',
+      guestCount: 2,
+      guestName: 'Berlin Guest',
+      guestEmail: 'berlin@example.com',
+      guestPhone: '+491701234567',
+      clientRequestId: '3f26c438-f7e0-4caf-aab4-c43b116b5723',
     });
 
     expect(repository.createTableReservationAtomic).toHaveBeenCalled();

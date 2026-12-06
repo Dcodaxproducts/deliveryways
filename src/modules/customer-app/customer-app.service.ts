@@ -393,6 +393,10 @@ export class CustomerAppService {
     const activePlatformMethods = this.globalSettingsService
       ? await this.globalSettingsService.getEffectiveCheckoutPaymentMethods()
       : null;
+    const restaurantTimezone = await this.resolveReservationTimezone(
+      null,
+      restaurant.settings,
+    );
 
     return {
       data: items.map((branch) => ({
@@ -427,6 +431,8 @@ export class CustomerAppService {
           tableReservationsEnabled: this.readBooleanValue(branch.settings, [
             ['tableReservationsEnabled'],
           ]),
+          timezone:
+            this.readValidTimezone(branch.settings) ?? restaurantTimezone,
         },
       })),
       message: 'Branches fetched successfully',
@@ -2306,6 +2312,7 @@ export class CustomerAppService {
       tenantId: string;
       restaurantId: string;
       settings: Prisma.JsonValue | null;
+      restaurant?: { settings: Prisma.JsonValue | null };
     };
     customerId: string | null;
     dto: CreateTableReservationDto;
@@ -2363,7 +2370,10 @@ export class CustomerAppService {
       this.assertSelectableReservationSlot(
         input.branch.settings,
         reservationDate,
-        await this.resolveReservationTimezone(input.branch.settings),
+        await this.resolveReservationTimezone(
+          input.branch.settings,
+          input.branch.restaurant?.settings,
+        ),
       );
     }
     const result =
@@ -5616,21 +5626,31 @@ export class CustomerAppService {
       : null;
   }
 
-  private async resolveReservationTimezone(settings: unknown): Promise<string> {
-    const branchTimezone = this.readStringValue(settings, [
+  private readValidTimezone(settings: unknown): string | null {
+    const timezone = this.readStringValue(settings, [
       ['timezone'],
       ['scheduleTimings', 'timezone'],
       ['timingConfig', 'timezone'],
     ]);
-    const timezone =
-      branchTimezone ?? (await this.resolveHomeTimezone()) ?? 'UTC';
-
+    if (!timezone) return null;
     try {
       Intl.DateTimeFormat(undefined, { timeZone: timezone });
       return timezone;
     } catch {
-      return 'UTC';
+      return null;
     }
+  }
+
+  private async resolveReservationTimezone(
+    branchSettings: unknown,
+    restaurantSettings?: unknown,
+  ): Promise<string> {
+    return (
+      this.readValidTimezone(branchSettings) ??
+      this.readValidTimezone(restaurantSettings) ??
+      this.readValidTimezone({ timezone: await this.resolveHomeTimezone() }) ??
+      'UTC'
+    );
   }
 
   private extractLegalProfile(settings: unknown) {
