@@ -85,6 +85,7 @@ const WALLET_PAYOUT_ORDER_BATCH_SIZE = 500;
 const WALLET_PAYOUT_ORDER_MAX_BATCHES = 100;
 const WALLET_PAYOUT_TRANSACTION_MAX_PER_ORDER = 100;
 const WALLET_PAYOUT_INVOICE_MAX = 10_000;
+const PAYOUT_RENDER_ORDER_TIMESTAMP_BATCH_SIZE = 500;
 
 interface MonthlyBillingHistory {
   commissionDeductedAmount: Prisma.Decimal;
@@ -1117,9 +1118,12 @@ export class PackagePlansService {
   ) {
     this.ensureSuperAdmin(user);
     const stored = await this.findStoredPayoutInvoice(query);
-    const invoice = stored
+    let invoice = stored
       ? this.hydrateStoredPayoutInvoiceSnapshot(stored.snapshot)
       : await this.buildWeeklyPayoutInvoice(query);
+    if (stored) {
+      invoice = await this.enrichStoredPayoutInvoiceForRendering(invoice);
+    }
     const content = this.generateWeeklyPayoutInvoicePdf(invoice);
     if (stored) {
       await this.invoiceRecordsService?.recordDownload(stored.id, user.uid);
@@ -1143,7 +1147,7 @@ export class PackagePlansService {
     };
   }
 
-  generateStoredInvoicePdf(
+  async generateStoredInvoicePdf(
     kind: GeneratedInvoiceKind,
     snapshot: Prisma.JsonValue,
   ) {
@@ -1202,31 +1206,11 @@ export class PackagePlansService {
     }
 
     if (kind === GeneratedInvoiceKind.WEEKLY_PAYOUT) {
-      const invoice = snapshot as unknown as Awaited<
-        ReturnType<PackagePlansService['buildWeeklyPayoutInvoice']>
-      >;
-      const hydratedInvoice = {
-        ...invoice,
-        monthlyBilling: invoice.monthlyBilling ?? { months: [] },
-        totals: {
-          ...invoice.totals,
-          monthlyFeeDeductedAmount:
-            invoice.totals.monthlyFeeDeductedAmount ?? 0,
-          monthlyFeeOutstandingAmount:
-            invoice.totals.monthlyFeeOutstandingAmount ?? 0,
-        },
-        issuedAt: this.parseStoredInvoiceDate(invoice.issuedAt),
-        period: {
-          from: this.parseStoredInvoiceDate(invoice.period.from),
-          to: this.parseStoredInvoiceDate(invoice.period.to),
-        },
-        lineItems: invoice.lineItems.map((item) => ({
-          ...item,
-          paidAt: item.paidAt ? this.parseStoredInvoiceDate(item.paidAt) : null,
-        })),
-      };
+      const hydratedInvoice = this.hydrateStoredPayoutInvoiceSnapshot(snapshot);
+      const enrichedInvoice =
+        await this.enrichStoredPayoutInvoiceForRendering(hydratedInvoice);
 
-      return this.generateWeeklyPayoutInvoicePdf(hydratedInvoice);
+      return this.generateWeeklyPayoutInvoicePdf(enrichedInvoice);
     }
 
     throw new BadRequestException('Stored invoice kind is not supported');
@@ -2463,6 +2447,7 @@ export class PackagePlansService {
       orderType: order.orderType,
       paymentMethod: order.paymentMethod,
       paidAt: order.paidAt,
+      occurredAt: this.resolvePayoutOrderOccurredAt(order),
       grossAmount,
       platformCommissionAmount,
       restaurantPayoutAmount,
@@ -3601,7 +3586,7 @@ export class PackagePlansService {
   }
 
   private resolveRestaurantPayoutAddress(restaurant: RestaurantPayoutScope) {
-    return this.resolveRestaurantAddressFromSettings(restaurant.settings);
+    return this.resolveCompactBranchAddress(restaurant.settings);
   }
 
   private resolveRestaurantPayoutTaxNumber(restaurant: RestaurantPayoutScope) {
@@ -3903,7 +3888,7 @@ export class PackagePlansService {
           rows: invoice.lineItems.map((item) => [
             item.orderId,
             this.formatInvoiceDateTime(
-              item.paidAt,
+              item.occurredAt,
               invoice.restaurant.timezone,
             ),
             this.formatInvoiceLabel(item.paymentMethod ?? 'N/A'),
@@ -4062,6 +4047,10 @@ export class PackagePlansService {
             `Restaurant: ${invoice.restaurant.name}`,
             `Tenant: ${invoice.tenant.name}`,
             `Email: ${invoice.restaurant.billingEmail ?? 'N/A'}`,
+            `Branch Owner: ${
+              invoice.lineItems.find((item) => item.branch?.ownerName)?.branch
+                ?.ownerName ?? 'N/A'
+            }`,
             `Address: ${invoice.restaurant.address ?? 'N/A'}`,
             `Tax ID: ${invoice.restaurant.taxNumber ?? 'N/A'}`,
           ],
@@ -4130,12 +4119,10 @@ export class PackagePlansService {
           tables: [
             {
               columns: [
-                { header: 'Month', width: 70 },
-                { header: 'Commission This Payout', width: 115 },
-                { header: 'Commission Month Total', width: 115 },
-                { header: 'Commission Cap Left', width: 100 },
-                { header: 'Monthly Fee Deducted', width: 110 },
-                { header: 'Monthly Fee Outstanding', width: 115 },
+                { header: 'Month', width: 60 },
+                { header: 'Commission This Payout', width: 150 },
+                { header: 'Commission Month Total', width: 150 },
+                { header: 'Commission Cap Left', width: 139 },
               ],
               rows: invoice.monthlyBilling.months.map((month) => [
                 String(month.month),
@@ -4150,6 +4137,16 @@ export class PackagePlansService {
                   : this.formatInvoiceMoney(
                       Number(month.commissionCapRemaining),
                     ),
+              ]),
+            },
+            {
+              columns: [
+                { header: 'Month', width: 60 },
+                { header: 'Monthly Fee Deducted', width: 210 },
+                { header: 'Monthly Fee Outstanding', width: 229 },
+              ],
+              rows: invoice.monthlyBilling.months.map((month) => [
+                String(month.month),
                 this.formatInvoiceMoney(
                   Number(month.monthlyFeeDeductedThisMonth),
                 ),
@@ -4278,6 +4275,9 @@ export class PackagePlansService {
         'Mailer service is not configured',
       );
     }
+    const renderInvoice = invoice.lineItems.some((item) => !item.occurredAt)
+      ? await this.enrichStoredPayoutInvoiceForRendering(invoice)
+      : invoice;
     if (
       typeof this.packagePlansRepository.claimPayoutInvoiceEmail !== 'function'
     ) {
@@ -4289,7 +4289,7 @@ export class PackagePlansService {
           attachments: [
             {
               filename: `${invoice.invoiceNumber}.pdf`,
-              content: this.generateWeeklyPayoutInvoicePdf(invoice),
+              content: this.generateWeeklyPayoutInvoicePdf(renderInvoice),
               contentType: 'application/pdf',
             },
           ],
@@ -4309,7 +4309,7 @@ export class PackagePlansService {
 
     try {
       fileName = `${invoice.invoiceNumber}.pdf`;
-      content = this.generateWeeklyPayoutInvoicePdf(invoice);
+      content = this.generateWeeklyPayoutInvoicePdf(renderInvoice);
     } catch (error) {
       await this.packagePlansRepository.markPayoutInvoiceEmailFailed({
         outboxId: claimed.id,
@@ -4772,13 +4772,54 @@ export class PackagePlansService {
     return parts.join(', ') || landing?.address?.trim() || null;
   }
 
-  private resolveBranchOwnerName(branch: RestaurantPayoutOrder['branch']) {
-    const profile = branch?.manager?.profile;
+  private resolveBranchOwnerName(
+    branch:
+      | {
+          manager?: {
+            profile?: {
+              firstName?: string | null;
+              lastName?: string | null;
+            } | null;
+          } | null;
+          users?: Array<{
+            profile?: {
+              firstName?: string | null;
+              lastName?: string | null;
+            } | null;
+          }>;
+        }
+      | null
+      | undefined,
+  ) {
+    const profile = branch?.manager?.profile ?? branch?.users?.[0]?.profile;
     const name = [profile?.firstName, profile?.lastName]
       .map((part) => part?.trim())
       .filter(Boolean)
       .join(' ');
     return name || null;
+  }
+
+  private resolveBranchAddressRecord(
+    address:
+      | {
+          street?: string | null;
+          area?: string | null;
+          postalCode?: string | null;
+          city?: string | null;
+        }
+      | null
+      | undefined,
+  ) {
+    if (!address) return null;
+    const street = [address.street, address.area]
+      .map((value) => value?.trim())
+      .filter(Boolean)
+      .join(' ');
+    const city = [address.postalCode, address.city]
+      .map((value) => value?.trim())
+      .filter(Boolean)
+      .join(' ');
+    return [street, city].filter(Boolean).join(', ') || null;
   }
 
   private resolveCompactBranchAddress(settings: Prisma.JsonValue | null) {
@@ -4790,11 +4831,25 @@ export class PackagePlansService {
         ['address'],
       ]),
     );
-    const street = [address.street, address.shopNumber]
+    const street = [
+      address.street,
+      address.shopNumber ?? address.houseNumber ?? address.house_number,
+    ]
       .map((value) => this.readStringValue(value))
       .filter(Boolean)
       .join(' ');
-    const city = [address.postalCode, address.city]
+    const city = [
+      address.postalCode ??
+        address.postCode ??
+        address.postal_code ??
+        address.post_code ??
+        address.postcode ??
+        address.zipCode ??
+        address.zip_code ??
+        address.zipcode ??
+        address.zip,
+      address.city,
+    ]
       .map((value) => this.readStringValue(value))
       .filter(Boolean)
       .join(' ');
@@ -4977,14 +5032,27 @@ export class PackagePlansService {
     const invoice = snapshot as unknown as Awaited<
       ReturnType<PackagePlansService['buildWeeklyPayoutInvoice']>
     >;
+    const monthlyFeeDeductedAmount =
+      invoice.totals.monthlyFeeDeductedAmount ?? 0;
+    const restaurantPayoutAmount = Prisma.Decimal.max(
+      new Prisma.Decimal(invoice.totals.grossAmount)
+        .minus(invoice.totals.platformCommissionAmount)
+        .minus(invoice.totals.restaurantTransactionFeeAmount)
+        .minus(invoice.totals.vatAmount)
+        .minus(invoice.totals.previousPayoutAmount ?? 0)
+        .minus(monthlyFeeDeductedAmount),
+      new Prisma.Decimal(0),
+    ).toDecimalPlaces(2);
+
     return {
       ...invoice,
       monthlyBilling: invoice.monthlyBilling ?? { months: [] },
       totals: {
         ...invoice.totals,
-        monthlyFeeDeductedAmount: invoice.totals.monthlyFeeDeductedAmount ?? 0,
+        monthlyFeeDeductedAmount,
         monthlyFeeOutstandingAmount:
           invoice.totals.monthlyFeeOutstandingAmount ?? 0,
+        restaurantPayoutAmount: Number(restaurantPayoutAmount),
       },
       issuedAt: this.parseStoredInvoiceDate(invoice.issuedAt),
       period: {
@@ -4994,8 +5062,177 @@ export class PackagePlansService {
       lineItems: invoice.lineItems.map((item) => ({
         ...item,
         paidAt: item.paidAt ? this.parseStoredInvoiceDate(item.paidAt) : null,
+        occurredAt: item.occurredAt
+          ? this.parseStoredInvoiceDate(item.occurredAt)
+          : null,
       })),
     };
+  }
+
+  private async enrichStoredPayoutInvoiceForRendering(
+    invoice: Awaited<
+      ReturnType<PackagePlansService['buildWeeklyPayoutInvoice']>
+    >,
+  ) {
+    const tenantId = invoice.tenant?.id;
+    const branchIds = [
+      ...new Set(
+        invoice.lineItems
+          .map((item) => item.branch?.id)
+          .filter((id): id is string => Boolean(id)),
+      ),
+    ].slice(0, 500);
+    const orderIds = [
+      ...new Set(
+        invoice.lineItems
+          .filter((item) => !item.occurredAt)
+          .map((item) => item.orderId),
+      ),
+    ];
+    const [displayScope, platformLegalAddress, orderTimestamps] =
+      await Promise.all([
+        tenantId &&
+        typeof this.packagePlansRepository.findPayoutInvoiceDisplayScope ===
+          'function'
+          ? this.packagePlansRepository.findPayoutInvoiceDisplayScope(
+              invoice.restaurant.id,
+              tenantId,
+              branchIds,
+            )
+          : Promise.resolve(null),
+        invoice.platformLegalAddress
+          ? Promise.resolve(invoice.platformLegalAddress)
+          : this.resolveDeliveryWayLegalAddress(),
+        this.findPayoutInvoiceOrderTimestamps(
+          invoice.restaurant.id,
+          tenantId,
+          orderIds,
+        ),
+      ]);
+    const orderTimestampsById = new Map(
+      orderTimestamps.map((order) => [order.id, order]),
+    );
+
+    if (!displayScope) {
+      return {
+        ...invoice,
+        platformLegalAddress,
+        lineItems: invoice.lineItems.map((item) => ({
+          ...item,
+          occurredAt:
+            item.occurredAt ??
+            this.resolvePayoutOrderOccurredAt(
+              orderTimestampsById.get(item.orderId),
+            ),
+        })),
+      };
+    }
+
+    const branchesById = new Map(
+      displayScope.branches.map((branch) => [branch.id, branch]),
+    );
+    const primaryBranch =
+      displayScope.branches.find((branch) => branch.isMain) ??
+      displayScope.branches[0];
+    const currentRestaurantAddress =
+      (primaryBranch
+        ? (this.resolveBranchAddressRecord(primaryBranch.address) ??
+          this.resolveCompactBranchAddress(primaryBranch.settings))
+        : null) ??
+      this.resolveCompactBranchAddress(displayScope.settings) ??
+      invoice.restaurant.address;
+
+    return {
+      ...invoice,
+      platformLegalAddress,
+      restaurant: {
+        ...invoice.restaurant,
+        address: currentRestaurantAddress,
+      },
+      lineItems: invoice.lineItems.map((item) => {
+        const occurredAt =
+          item.occurredAt ??
+          this.resolvePayoutOrderOccurredAt(
+            orderTimestampsById.get(item.orderId),
+          );
+        const currentBranch = item.branch
+          ? branchesById.get(item.branch.id)
+          : undefined;
+        if (!item.branch || !currentBranch) return { ...item, occurredAt };
+
+        return {
+          ...item,
+          occurredAt,
+          branch: {
+            ...item.branch,
+            name: currentBranch.name,
+            ownerName:
+              this.resolveBranchOwnerName(currentBranch) ??
+              (currentBranch.id === primaryBranch?.id
+                ? this.resolveBranchOwnerName({ users: displayScope.users })
+                : null),
+            address:
+              this.resolveBranchAddressRecord(currentBranch.address) ??
+              this.resolveCompactBranchAddress(currentBranch.settings) ??
+              item.branch.address,
+          },
+        };
+      }),
+    };
+  }
+
+  private async findPayoutInvoiceOrderTimestamps(
+    restaurantId: string,
+    tenantId: string | undefined,
+    orderIds: string[],
+  ) {
+    if (
+      !tenantId ||
+      typeof this.packagePlansRepository.findPayoutInvoiceOrderTimestamps !==
+        'function'
+    ) {
+      return [];
+    }
+
+    const timestamps: Awaited<
+      ReturnType<PackagePlansRepository['findPayoutInvoiceOrderTimestamps']>
+    > = [];
+    for (
+      let offset = 0;
+      offset < orderIds.length;
+      offset += PAYOUT_RENDER_ORDER_TIMESTAMP_BATCH_SIZE
+    ) {
+      timestamps.push(
+        ...(await this.packagePlansRepository.findPayoutInvoiceOrderTimestamps(
+          restaurantId,
+          tenantId,
+          orderIds.slice(
+            offset,
+            offset + PAYOUT_RENDER_ORDER_TIMESTAMP_BATCH_SIZE,
+          ),
+        )),
+      );
+    }
+    return timestamps;
+  }
+
+  private resolvePayoutOrderOccurredAt(
+    order:
+      | {
+          paidAt: Date | null;
+          deliveredAt: Date | null;
+          orderTime: Date | null;
+          createdAt: Date;
+        }
+      | undefined,
+  ): Date | null {
+    return (
+      order?.paidAt ??
+      order?.deliveredAt ??
+      order?.orderTime ??
+      order?.createdAt ??
+      null
+    );
   }
 
   private formatCommissionSummary(
