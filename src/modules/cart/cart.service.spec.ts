@@ -6619,6 +6619,73 @@ describe('CartService', () => {
     });
   });
 
+  it('quotes Delivery coverage without mutating a TAKEAWAY cart', async () => {
+    const { service, cartRepository, profilesRepository, ordersService } =
+      makeService();
+    const cart = {
+      id: 'cart-1',
+      tenantId: 'tenant-1',
+      restaurantId: 'restaurant-1',
+      branchId: 'branch-1',
+      customerId: 'customer-1',
+      orderType: 'TAKEAWAY',
+      deliveryAddressId: null,
+      couponCode: null,
+      paymentMethod: null,
+      orderTime: null,
+      customerNote: null,
+      tipAmount: new Prisma.Decimal(0),
+      createdAt: new Date(),
+      updatedAt: new Date(),
+      items: [
+        {
+          id: 'item-1',
+          menuItemId: 'menu-1',
+          variationId: null,
+          quantity: 1,
+          note: null,
+          modifiers: null,
+        },
+      ],
+    };
+    cartRepository.findByCustomerId.mockResolvedValue(cart);
+    cartRepository.findOwnedAddress.mockResolvedValue({ id: 'address-1' });
+    cartRepository.findMenuItemsForResponse.mockResolvedValue([]);
+    profilesRepository.findByUserId.mockResolvedValue({ metadata: {} });
+    ordersService.quote.mockResolvedValue({
+      data: {
+        subtotal: 10,
+        deliveryFee: 2,
+        serviceChargeAmount: 1,
+        totalAmount: 13,
+        payableAmount: 13,
+      },
+      message: 'Order quote generated successfully',
+    });
+
+    await service.quote(
+      {
+        uid: 'customer-1',
+        tid: 'tenant-1',
+        rid: 'restaurant-1',
+        role: UserRoleEnum.CUSTOMER,
+      },
+      {
+        orderType: OrderTypeEnum.DELIVERY,
+        deliveryAddressId: 'address-1',
+      },
+    );
+
+    expect(cartRepository.update).not.toHaveBeenCalled();
+    expect(ordersService.quote).toHaveBeenCalledWith(
+      expect.any(Object),
+      expect.objectContaining({
+        orderType: OrderTypeEnum.DELIVERY,
+        deliveryAddressId: 'address-1',
+      }),
+    );
+  });
+
   it('quotes a guest cart with the submitted postal-code delivery address', async () => {
     const { service, cartRepository, ordersService } = makeService();
     const cart = {

@@ -299,6 +299,15 @@ export class CartCustomerScopeDto {
 }
 
 export class QuoteCartDto {
+  @ApiPropertyOptional({
+    enum: OrderTypeEnum,
+    description:
+      'Optional order type used only for this quote. It does not mutate the saved cart.',
+  })
+  @IsOptional()
+  @IsEnum(OrderTypeEnum)
+  orderType?: OrderTypeEnum;
+
   @ApiPropertyOptional({ enum: PaymentMethodEnum })
   @IsOptional()
   @IsEnum(PaymentMethodEnum)

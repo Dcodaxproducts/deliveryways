@@ -1096,7 +1096,22 @@ export class CartService {
       throw new BadRequestException('Cart is empty');
     }
 
-    if (dto.deliveryAddressId !== undefined) {
+    let quoteCart = cart;
+    if (dto.orderType !== undefined) {
+      const quoteOrderType = this.toOrderTypeModel(dto.orderType);
+      const quoteDeliveryAddressId = await this.resolveUpdatedDeliveryAddressId(
+        cart,
+        cart.customerId,
+        dto.deliveryAddressId,
+        quoteOrderType,
+      );
+
+      quoteCart = {
+        ...cart,
+        orderType: quoteOrderType,
+        deliveryAddressId: quoteDeliveryAddressId,
+      };
+    } else if (dto.deliveryAddressId !== undefined) {
       const nextDeliveryAddressId = await this.resolveUpdatedDeliveryAddressId(
         cart,
         cart.customerId,
@@ -1115,11 +1130,12 @@ export class CartService {
         requestedCustomerId,
         requestedRestaurantId,
       );
+      quoteCart = cart;
     }
 
     const quote = await this.quoteCartForDisplay(
       user,
-      cart,
+      quoteCart,
       requestedCustomerId,
       requestedRestaurantId,
       dto.guestDeliveryAddress,
@@ -3069,13 +3085,18 @@ export class CartService {
         throw error;
       }
 
-      const quoteCart = cart.orderTime
+      const persistedCart = cart.orderTime
         ? await this.getExistingCartOrThrow(
             user,
             requestedCustomerId,
             requestedRestaurantId,
           )
         : cart;
+      const quoteCart = {
+        ...persistedCart,
+        orderType: cart.orderType,
+        deliveryAddressId: cart.deliveryAddressId,
+      };
 
       return this.ordersService.quoteForCouponValidation(
         user,
@@ -3111,11 +3132,16 @@ export class CartService {
       }
 
       await this.cartRepository.update(cart.id, { orderTime: null });
-      const refreshedCart = await this.getExistingCartOrThrow(
+      const persistedCart = await this.getExistingCartOrThrow(
         user,
         requestedCustomerId,
         requestedRestaurantId,
       );
+      const refreshedCart = {
+        ...persistedCart,
+        orderType: cart.orderType,
+        deliveryAddressId: cart.deliveryAddressId,
+      };
 
       return this.ordersService.quote(
         user,
