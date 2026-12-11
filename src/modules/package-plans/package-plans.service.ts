@@ -5685,9 +5685,9 @@ export class PackagePlansService {
     const legacyTotals = invoice.totals as unknown as {
       vatAmount?: number;
       monthlyFeeDeductedAmount?: number;
+      monthlyFeeOutstandingAmount?: number;
     };
-    const monthlyFeeDeductedAmount =
-      legacyTotals.monthlyFeeDeductedAmount ?? 0;
+    const monthlyFeeDeductedAmount = legacyTotals.monthlyFeeDeductedAmount ?? 0;
     const usesTaxInclusiveTotals =
       typeof invoice.totals.serviceFeeAmount === 'number';
     const calculatedRestaurantPayoutAmount = Number(
@@ -5719,7 +5719,7 @@ export class PackagePlansService {
         ...invoice.totals,
         monthlyFeeDeductedAmount,
         monthlyFeeOutstandingAmount:
-          invoice.totals.monthlyFeeOutstandingAmount ?? 0,
+          legacyTotals.monthlyFeeOutstandingAmount ?? 0,
         restaurantPayoutAmount,
       },
       issuedAt: this.parseStoredInvoiceDate(invoice.issuedAt),

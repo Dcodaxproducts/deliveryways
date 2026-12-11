@@ -3918,6 +3918,20 @@ describe('PackagePlansService', () => {
         },
       ],
     });
+    const finalizeRefundedPayoutInvoice = jest.fn(
+      (input: { invoiceNumber: string; snapshot: unknown }) =>
+        Promise.resolve({
+          invoice: {
+            id: 'refunded-invoice-record',
+            invoiceNumber: input.invoiceNumber,
+            status: 'SENT',
+            createdAt: new Date('2026-07-13T22:00:00.000Z'),
+            snapshot: input.snapshot,
+          },
+          outbox: null,
+          created: true,
+        }),
+    );
     const repository = {
       listActiveRestaurantSubscriptionsForPayouts: jest
         .fn()
@@ -3948,6 +3962,7 @@ describe('PackagePlansService', () => {
       releaseRestaurantPayoutSchedule: jest
         .fn()
         .mockResolvedValue({ count: 1 }),
+      finalizePayoutInvoice: finalizeRefundedPayoutInvoice,
     };
     const persist = jest.fn();
     const service = new PackagePlansService(
@@ -3966,11 +3981,10 @@ describe('PackagePlansService', () => {
         totals: { restaurantPayoutAmount: number };
       };
     };
-    const persistCalls = persist.mock.calls as unknown as Array<
-      [PersistedPayout]
-    >;
+    const persistCalls = finalizeRefundedPayoutInvoice.mock
+      .calls as unknown as Array<[PersistedPayout]>;
     const persisted = persistCalls[0][0];
-    expect(persisted.totalAmount).toBe(0);
+    expect(Number(persisted.totalAmount)).toBe(0);
     expect(persisted.snapshot.lineItems.map((line) => line.orderId)).toEqual([
       refundedOrder.id,
     ]);
