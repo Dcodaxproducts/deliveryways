@@ -59,7 +59,6 @@ import {
   PackagePlansRepository,
 } from './package-plans.repository';
 import {
-  allocateMonthlyFee,
   lastCompletedRestaurantPayoutPeriod,
   listRestaurantLocalMonths,
   nextRestaurantPayoutAt,
@@ -892,12 +891,14 @@ export class PackagePlansService {
       new Prisma.Decimal(0),
     );
     const vatPercentage = new Prisma.Decimal(plan?.vatPercentage ?? 0);
+    const transactionFeeTaxAmount = new Prisma.Decimal(0);
     const previousPayoutAmount = [
       ...specialPayouts.payoutAmountsByOrder.values(),
     ]
       .reduce((sum, amount) => sum.plus(amount), new Prisma.Decimal(0))
       .toDecimalPlaces(2);
     const deductionsBeforeMonthlyFee = restaurantTransactionFeeAmount
+      .plus(transactionFeeTaxAmount)
       .plus(previousPayoutAmount)
       .toDecimalPlaces(2);
     const payoutBeforeMonthlyFee = Prisma.Decimal.max(
@@ -944,17 +945,17 @@ export class PackagePlansService {
     const totalDeductionsAmount = deductionsBeforeMonthlyFee
       .plus(grossServiceFeeAmount)
       .toDecimalPlaces(2);
-    const calculatedRestaurantPayoutAmount = Prisma.Decimal.max(
-      payoutBeforeMonthlyFee
-        .minus(monthlyFeeDeductedAmount)
-        .minus(monthlyFeeVatAmount),
-      new Prisma.Decimal(0),
-    ).toDecimalPlaces(2);
-    const restaurantPayoutAmount = Prisma.Decimal.max(
-      availablePayoutBeforeMonthlyFee
-        .minus(monthlyFeeDeductedAmount)
-        .minus(monthlyFeeVatAmount),
-      new Prisma.Decimal(0),
+    const calculatedRestaurantPayoutAmount = this.calculateSettlementPayout({
+      grossAmount: platformCollectedAmount,
+      transactionFeeAmount: restaurantTransactionFeeAmount,
+      transactionFeeTaxAmount,
+      previousPayoutAmount,
+      serviceFeeAmount: monthlyFeeDeductedAmount,
+      serviceFeeTaxAmount: monthlyFeeVatAmount,
+    });
+    const restaurantPayoutAmount = Prisma.Decimal.min(
+      ledgerBalance,
+      calculatedRestaurantPayoutAmount,
     ).toDecimalPlaces(2);
     const billingPeriodLineItems = lineItems.filter(
       (item) =>
@@ -1092,9 +1093,10 @@ export class PackagePlansService {
       payoutCycle: plan?.payoutCycle ?? null,
       payoutTimezone,
       nextPayoutAt: plan
-        ? payoutSchedule?.lastFinalizedAt
+        ? (payoutSchedule?.automaticAnchorAt ?? payoutSchedule?.lastFinalizedAt)
           ? nextRestaurantPayoutAt(
-              payoutSchedule.lastFinalizedAt,
+              payoutSchedule.automaticAnchorAt ??
+                payoutSchedule.lastFinalizedAt!,
               plan.payoutCycle,
               payoutTimezone,
             )
@@ -1672,21 +1674,28 @@ export class PackagePlansService {
     currency: string;
     paidBy: string;
     paidAt: Date;
+    scheduleLock?: {
+      lockToken: string;
+      eligibleFromAt: Date | null;
+      lastFinalizedAt: Date | null;
+    };
   }) {
     if (!this.invoiceRecordsService) return null;
 
     const supportsScheduleLock =
       typeof this.packagePlansRepository.acquireRestaurantPayoutSchedule ===
       'function';
-    const lockToken = randomUUID();
-    const schedule = supportsScheduleLock
-      ? await this.packagePlansRepository.acquireRestaurantPayoutSchedule({
-          restaurantId: input.restaurantId,
-          lockToken,
-          now: input.paidAt,
-          lockExpiresAt: new Date(input.paidAt.getTime() + 15 * 60 * 1000),
-        })
-      : null;
+    const lockToken = input.scheduleLock?.lockToken ?? randomUUID();
+    const schedule =
+      input.scheduleLock ??
+      (supportsScheduleLock
+        ? await this.packagePlansRepository.acquireRestaurantPayoutSchedule({
+            restaurantId: input.restaurantId,
+            lockToken,
+            now: input.paidAt,
+            lockExpiresAt: new Date(input.paidAt.getTime() + 15 * 60 * 1000),
+          })
+        : null);
     if (supportsScheduleLock && !schedule) return null;
 
     const periodTo = new Date(input.paidAt.getTime() + 1);
@@ -1848,6 +1857,31 @@ export class PackagePlansService {
     );
 
     return specialInvoice;
+  }
+
+  async acquireRestaurantPayoutCompletionLock(
+    restaurantId: string,
+    now = new Date(),
+  ) {
+    const lockToken = randomUUID();
+    const schedule =
+      await this.packagePlansRepository.acquireRestaurantPayoutSchedule({
+        restaurantId,
+        lockToken,
+        now,
+        lockExpiresAt: new Date(now.getTime() + 15 * 60 * 1000),
+      });
+    return schedule ? { ...schedule, lockToken } : null;
+  }
+
+  async releaseRestaurantPayoutCompletionLock(
+    restaurantId: string,
+    lockToken: string,
+  ) {
+    await this.packagePlansRepository.releaseRestaurantPayoutSchedule(
+      restaurantId,
+      lockToken,
+    );
   }
 
   async emailDueSubscriptionInvoices(now = new Date()) {
@@ -2165,14 +2199,16 @@ export class PackagePlansService {
           now,
           timezone,
         );
-        const nextAutomaticAt = schedule?.lastFinalizedAt
+        const automaticAnchorAt =
+          schedule?.automaticAnchorAt ?? schedule?.lastFinalizedAt;
+        const nextAutomaticAt = automaticAnchorAt
           ? nextRestaurantPayoutAt(
-              schedule.lastFinalizedAt,
+              automaticAnchorAt,
               plan.payoutCycle,
               timezone,
             )
           : fallbackPeriod.to;
-        if (schedule?.lastFinalizedAt && now < nextAutomaticAt) {
+        if (automaticAnchorAt && now < nextAutomaticAt) {
           await this.packagePlansRepository.releaseRestaurantPayoutSchedule(
             subscription.restaurantId,
             lockToken,
@@ -2180,8 +2216,8 @@ export class PackagePlansService {
           results.skipped += 1;
           continue;
         }
-        const automaticPeriodFrom = schedule?.lastFinalizedAt
-          ? schedule.lastFinalizedAt
+        const automaticPeriodFrom = automaticAnchorAt
+          ? automaticAnchorAt
           : fallbackPeriod.from;
         const period = {
           from:
@@ -2200,7 +2236,12 @@ export class PackagePlansService {
           });
           const recipientEmail = invoice.restaurant.billingEmail;
           const sourceKey = this.buildWeeklyPayoutInvoiceSourceKey(invoice);
-          const hasPayoutActivity = invoice.totals.restaurantPayoutAmount > 0;
+          const hasPayoutActivity =
+            invoice.lineItems.length > 0 ||
+            invoice.totals.platformCommissionAmount > 0 ||
+            invoice.totals.restaurantTransactionFeeAmount > 0 ||
+            invoice.totals.previousPayoutAmount > 0 ||
+            invoice.totals.serviceFeeAmount > 0;
 
           if (!hasPayoutActivity) {
             if (supportsScheduleLock) {
@@ -2418,95 +2459,94 @@ export class PackagePlansService {
         remainingCommissionCaps.get(month) ?? null,
       );
     }
-    const lineItems = orders
-      .map((order) => {
-        const billingMonth = this.toBillingMonth(
-          order.paidAt ?? order.createdAt,
-          payoutTimezone,
-        );
-        const orderAmount = new Prisma.Decimal(
-          order.totalAmount,
-        ).toDecimalPlaces(2);
-        const netCollectedAmount = order.transactions.reduce(
-          (sum, transaction) =>
-            transaction.type === PaymentTransactionType.REFUND
-              ? sum.minus(transaction.amount)
-              : sum.plus(transaction.amount),
-          new Prisma.Decimal(0),
-        );
-        const isPlatformCollected = this.isPlatformCollectedPayoutOrder(order);
-        const commissionableAmount = isPlatformCollected
-          ? Prisma.Decimal.max(
-              Prisma.Decimal.min(orderAmount, netCollectedAmount),
-              new Prisma.Decimal(0),
-            ).toDecimalPlaces(2)
-          : orderAmount;
-        const previousPayoutAmount =
-          specialPayouts.payoutAmountsByOrder.get(order.id) ??
-          new Prisma.Decimal(0);
-        const line = this.toWeeklyPayoutOrderLine(
-          { ...order, totalAmount: commissionableAmount },
-          plan,
-          defaultCurrency,
-          previousPayoutAmount,
-          remainingCommissionCaps.get(billingMonth) ?? null,
-        );
-
-        const remainingCommissionCap =
-          remainingCommissionCaps.get(billingMonth);
-        if (
-          remainingCommissionCap !== null &&
-          remainingCommissionCap !== undefined
-        ) {
-          remainingCommissionCaps.set(
-            billingMonth,
-            Prisma.Decimal.max(
-              remainingCommissionCap.minus(line.platformCommissionAmount),
-              new Prisma.Decimal(0),
-            ),
-          );
-        }
-
-        const transactionFeeAmount =
-          order.transactionFeePayer === PaymentFeePayer.RESTAURANT
-            ? new Prisma.Decimal(order.transactionFeeAmount).toDecimalPlaces(2)
-            : new Prisma.Decimal(0);
-        const vatAmount = line.platformCommissionAmount
-          .plus(transactionFeeAmount)
-          .mul(plan?.vatPercentage ?? 0)
-          .div(100)
-          .toDecimalPlaces(2);
-        const platformCollectedAmount = isPlatformCollected
-          ? Prisma.Decimal.max(
-              netCollectedAmount,
-              new Prisma.Decimal(0),
-            ).toDecimalPlaces(2)
-          : new Prisma.Decimal(0);
-
-        return {
-          ...line,
-          billingMonth,
-          totalOrderAmount: commissionableAmount,
-          grossAmount: platformCollectedAmount,
-          transactionFeeAmount,
-          vatAmount,
-          restaurantPayoutAmount: Prisma.Decimal.max(
-            platformCollectedAmount
-              .minus(line.platformCommissionAmount)
-              .minus(transactionFeeAmount)
-              .minus(vatAmount)
-              .minus(previousPayoutAmount),
-            new Prisma.Decimal(0),
-          ).toDecimalPlaces(2),
-          monthlyFeeAmount: new Prisma.Decimal(0),
-          monthlyFeeVatAmount: new Prisma.Decimal(0),
-        };
-      })
-      .filter(
-        (item) =>
-          item.restaurantPayoutAmount.greaterThan(0) ||
-          item.grossAmount.equals(0),
+    const lineItems = orders.map((order) => {
+      const billingMonth = this.toBillingMonth(
+        order.paidAt ?? order.createdAt,
+        payoutTimezone,
       );
+      const orderAmount = new Prisma.Decimal(order.totalAmount).toDecimalPlaces(
+        2,
+      );
+      const netCollectedAmount = order.transactions.reduce(
+        (sum, transaction) =>
+          transaction.type === PaymentTransactionType.REFUND
+            ? sum.minus(transaction.amount)
+            : sum.plus(transaction.amount),
+        new Prisma.Decimal(0),
+      );
+      const isPlatformCollected = this.isPlatformCollectedPayoutOrder(order);
+      const commissionableAmount = isPlatformCollected
+        ? Prisma.Decimal.max(
+            Prisma.Decimal.min(orderAmount, netCollectedAmount),
+            new Prisma.Decimal(0),
+          ).toDecimalPlaces(2)
+        : orderAmount;
+      const previousPayoutAmount =
+        specialPayouts.payoutAmountsByOrder.get(order.id) ??
+        new Prisma.Decimal(0);
+      const line = this.toWeeklyPayoutOrderLine(
+        { ...order, totalAmount: commissionableAmount },
+        plan,
+        defaultCurrency,
+        previousPayoutAmount,
+        remainingCommissionCaps.get(billingMonth) ?? null,
+      );
+
+      const remainingCommissionCap = remainingCommissionCaps.get(billingMonth);
+      if (
+        remainingCommissionCap !== null &&
+        remainingCommissionCap !== undefined
+      ) {
+        remainingCommissionCaps.set(
+          billingMonth,
+          Prisma.Decimal.max(
+            remainingCommissionCap.minus(line.platformCommissionAmount),
+            new Prisma.Decimal(0),
+          ),
+        );
+      }
+
+      const transactionFeeAmount =
+        order.transactionFeePayer === PaymentFeePayer.RESTAURANT
+          ? new Prisma.Decimal(order.transactionFeeAmount).toDecimalPlaces(2)
+          : new Prisma.Decimal(0);
+      const platformCommissionVatAmount = line.platformCommissionAmount
+        .mul(plan?.vatPercentage ?? 0)
+        .div(100)
+        .toDecimalPlaces(2);
+      // The persisted transaction fee is the actual tax-inclusive component.
+      // Do not derive a second tax amount from an aggregate rate.
+      const transactionFeeVatAmount = new Prisma.Decimal(0);
+      const vatAmount = platformCommissionVatAmount
+        .plus(transactionFeeVatAmount)
+        .toDecimalPlaces(2);
+      const platformCollectedAmount = isPlatformCollected
+        ? Prisma.Decimal.max(
+            netCollectedAmount,
+            new Prisma.Decimal(0),
+          ).toDecimalPlaces(2)
+        : new Prisma.Decimal(0);
+
+      return {
+        ...line,
+        billingMonth,
+        totalOrderAmount: commissionableAmount,
+        grossAmount: platformCollectedAmount,
+        transactionFeeAmount,
+        platformCommissionVatAmount,
+        transactionFeeVatAmount,
+        vatAmount,
+        restaurantPayoutAmount: Prisma.Decimal.max(
+          platformCollectedAmount
+            .minus(transactionFeeAmount)
+            .minus(transactionFeeVatAmount)
+            .minus(previousPayoutAmount),
+          new Prisma.Decimal(0),
+        ).toDecimalPlaces(2),
+        monthlyFeeAmount: new Prisma.Decimal(0),
+        monthlyFeeVatAmount: new Prisma.Decimal(0),
+      };
+    });
     for (const month of billingMonths) {
       const monthLineItems = lineItems.filter(
         (item) => item.billingMonth === month,
@@ -2526,25 +2566,17 @@ export class PackagePlansService {
 
       const lineItem = monthLineItems.at(-1);
       if (!lineItem) continue;
-      const previousCommission = lineItem.platformCommissionAmount;
-      const previousVat = lineItem.vatAmount;
       lineItem.platformCommissionAmount = Prisma.Decimal.max(
-        previousCommission.plus(adjustment),
+        lineItem.platformCommissionAmount.plus(adjustment),
         new Prisma.Decimal(0),
       ).toDecimalPlaces(2);
-      lineItem.vatAmount = lineItem.platformCommissionAmount
-        .plus(lineItem.transactionFeeAmount)
+      lineItem.platformCommissionVatAmount = lineItem.platformCommissionAmount
         .mul(plan?.vatPercentage ?? 0)
         .div(100)
         .toDecimalPlaces(2);
-      lineItem.restaurantPayoutAmount = Prisma.Decimal.max(
-        lineItem.restaurantPayoutAmount
-          .plus(previousCommission)
-          .plus(previousVat)
-          .minus(lineItem.platformCommissionAmount)
-          .minus(lineItem.vatAmount),
-        new Prisma.Decimal(0),
-      ).toDecimalPlaces(2);
+      lineItem.vatAmount = lineItem.platformCommissionVatAmount
+        .plus(lineItem.transactionFeeVatAmount)
+        .toDecimalPlaces(2);
     }
     const monthlyBilling = billingMonths.map((month) => {
       const history = this.getMonthlyBillingHistory(monthlyHistory, month);
@@ -2555,31 +2587,20 @@ export class PackagePlansService {
         monthLineItems.map((item) => item.platformCommissionAmount),
       );
       const monthlyFeeAmount = this.resolveMonthlyPayoutFee(plan);
-      const payoutOpportunities = payoutOpportunitiesInLocalMonth(
-        plan?.payoutCycle ?? PackagePayoutCycle.WEEKLY,
-        month,
-      );
-      const monthlyFeeScheduledToDate = this.resolveMonthlyFeeScheduledToDate(
-        monthlyFeeAmount,
-        history.feePayoutCount,
-        history.monthlyFeeDeductedAmount,
-        payoutOpportunities,
-      );
+      const monthlyFeeScheduledToDate = monthlyFeeAmount;
       const availablePayout = this.sumDecimalValues(
         monthLineItems.map((item) => item.restaurantPayoutAmount),
       );
       const monthlyFeeVatMultiplier = new Prisma.Decimal(1).plus(
         new Prisma.Decimal(plan?.vatPercentage ?? 0).div(100),
       );
-      let monthlyFeeDeductedThisPayout = allocateMonthlyFee({
-        payoutSequence: history.feePayoutCount + 1,
-        payoutOpportunities,
-        allocatedBefore: history.monthlyFeeDeductedAmount,
-        availableAfterOtherDeductions: availablePayout.div(
-          monthlyFeeVatMultiplier,
+      let monthlyFeeDeductedThisPayout = Prisma.Decimal.min(
+        Prisma.Decimal.max(
+          monthlyFeeAmount.minus(history.monthlyFeeDeductedAmount),
+          new Prisma.Decimal(0),
         ),
-        monthlyFee: monthlyFeeAmount,
-      });
+        availablePayout.div(monthlyFeeVatMultiplier),
+      ).toDecimalPlaces(2);
 
       for (const item of monthLineItems) {
         if (monthlyFeeDeductedThisPayout.lessThanOrEqualTo(0)) break;
@@ -2657,10 +2678,6 @@ export class PackagePlansService {
       (sum, item) => sum.plus(item.transactionFeeAmount),
       new Prisma.Decimal(0),
     );
-    const vatAmount = lineItems.reduce(
-      (sum, item) => sum.plus(item.vatAmount),
-      new Prisma.Decimal(0),
-    );
     const previousPayoutAmount = lineItems.reduce(
       (sum, item) => sum.plus(item.previousPayoutAmount),
       new Prisma.Decimal(0),
@@ -2674,30 +2691,27 @@ export class PackagePlansService {
     const serviceFeeAmount = monthlyFeeDeductedAmount
       .plus(serviceFeeTaxAmount)
       .toDecimalPlaces(2);
-    const platformCommissionTaxAmount = platformCommissionAmount
-      .mul(plan?.vatPercentage ?? 0)
-      .div(100)
-      .toDecimalPlaces(2);
+    const platformCommissionTaxAmount = this.sumDecimalValues(
+      lineItems.map((item) => item.platformCommissionVatAmount),
+    );
+    const restaurantTransactionFeeTaxAmount = this.sumDecimalValues(
+      lineItems.map((item) => item.transactionFeeVatAmount),
+    );
     const grossPlatformCommissionAmount = platformCommissionAmount
       .plus(platformCommissionTaxAmount)
       .toDecimalPlaces(2);
     const grossRestaurantTransactionFeeAmount = restaurantTransactionFeeAmount
-      .plus(
-        vatAmount.minus(serviceFeeTaxAmount).minus(platformCommissionTaxAmount),
-      )
+      .plus(restaurantTransactionFeeTaxAmount)
       .toDecimalPlaces(2);
-    // The payout summary is an aggregate settlement. Offline-order commission and
-    // VAT are liabilities against platform-held funds, so calculating per-row and
-    // clamping each row would overstate the final payout.
-    const restaurantPayoutAmount = Prisma.Decimal.max(
-      grossAmount
-        .minus(platformCommissionAmount)
-        .minus(restaurantTransactionFeeAmount)
-        .minus(vatAmount)
-        .minus(previousPayoutAmount)
-        .minus(monthlyFeeDeductedAmount),
-      new Prisma.Decimal(0),
-    ).toDecimalPlaces(2);
+    // Use the same aggregate calculator as wallet eligibility and the transfer.
+    const restaurantPayoutAmount = this.calculateSettlementPayout({
+      grossAmount,
+      transactionFeeAmount: restaurantTransactionFeeAmount,
+      transactionFeeTaxAmount: restaurantTransactionFeeTaxAmount,
+      previousPayoutAmount,
+      serviceFeeAmount: monthlyFeeDeductedAmount,
+      serviceFeeTaxAmount,
+    });
     const currency = defaultCurrency;
 
     return {
@@ -2754,6 +2768,8 @@ export class PackagePlansService {
         totalOrderAmount: Number(item.totalOrderAmount),
         platformCommissionAmount: Number(item.platformCommissionAmount),
         transactionFeeAmount: Number(item.transactionFeeAmount),
+        platformCommissionVatAmount: Number(item.platformCommissionVatAmount),
+        transactionFeeVatAmount: Number(item.transactionFeeVatAmount),
         vatAmount: Number(item.vatAmount),
         restaurantPayoutAmount: Number(item.restaurantPayoutAmount),
         previousPayoutAmount: Number(item.previousPayoutAmount),
@@ -3121,32 +3137,29 @@ export class PackagePlansService {
     return new Prisma.Decimal(plan.planPrice).toDecimalPlaces(2);
   }
 
-  private resolveMonthlyFeeScheduledToDate(
-    monthlyFeeAmount: Prisma.Decimal,
-    feePayoutCount: number,
-    allocatedBefore: Prisma.Decimal,
-    payoutOpportunities: number,
-  ) {
-    if (monthlyFeeAmount.lessThanOrEqualTo(0)) {
-      return new Prisma.Decimal(0);
-    }
-    return allocatedBefore
-      .plus(
-        allocateMonthlyFee({
-          payoutSequence: feePayoutCount + 1,
-          payoutOpportunities,
-          allocatedBefore,
-          availableAfterOtherDeductions: monthlyFeeAmount,
-          monthlyFee: monthlyFeeAmount,
-        }),
-      )
-      .toDecimalPlaces(2);
-  }
-
   private sumDecimalValues(values: Prisma.Decimal[]) {
     return values
       .reduce((sum, value) => sum.plus(value), new Prisma.Decimal(0))
       .toDecimalPlaces(2);
+  }
+
+  private calculateSettlementPayout(input: {
+    grossAmount: Prisma.Decimal;
+    transactionFeeAmount: Prisma.Decimal;
+    transactionFeeTaxAmount: Prisma.Decimal;
+    previousPayoutAmount: Prisma.Decimal;
+    serviceFeeAmount: Prisma.Decimal;
+    serviceFeeTaxAmount: Prisma.Decimal;
+  }) {
+    return Prisma.Decimal.max(
+      input.grossAmount
+        .minus(input.transactionFeeAmount)
+        .minus(input.transactionFeeTaxAmount)
+        .minus(input.previousPayoutAmount)
+        .minus(input.serviceFeeAmount)
+        .minus(input.serviceFeeTaxAmount),
+      new Prisma.Decimal(0),
+    ).toDecimalPlaces(2);
   }
 
   private calculateOrderCommission(
@@ -5005,9 +5018,9 @@ export class PackagePlansService {
       );
       const availablePayoutAmount = this.sumDecimalValues(
         monthLines.map((line) =>
-          new Prisma.Decimal(line.restaurantPayoutAmount)
-            .plus(line.platformCommissionAmount)
-            .plus(line.monthlyFeeAmount),
+          new Prisma.Decimal(line.restaurantPayoutAmount).plus(
+            line.monthlyFeeAmount,
+          ),
         ),
       );
       const monthlyFeeVatMultiplier = new Prisma.Decimal(1).plus(

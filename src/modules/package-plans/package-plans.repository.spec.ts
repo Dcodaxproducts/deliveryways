@@ -971,11 +971,11 @@ describe('PackagePlansRepository payout schedule anchors', () => {
       [{ data: Record<string, unknown> }]
     >;
     expect(scheduleCalls[0]?.[0].data).toEqual({
+      lastFinalizedAt: finalizedAt,
       eligibleFromAt: finalizedAt,
       lockToken: null,
       lockExpiresAt: null,
     });
-    expect(scheduleCalls[0]?.[0].data).not.toHaveProperty('lastFinalizedAt');
     expect(scheduleCalls[1]?.[0].data).toEqual({
       lockToken: null,
       lockExpiresAt: null,

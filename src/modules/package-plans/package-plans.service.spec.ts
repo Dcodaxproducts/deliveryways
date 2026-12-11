@@ -2014,7 +2014,7 @@ describe('PackagePlansService', () => {
         platformCommissionNetAmount: 50,
         platformCommissionAmount: 57.5,
         taxRatePercentage: 15,
-        restaurantPayoutAmount: 942.5,
+        restaurantPayoutAmount: 1000,
         currency: 'PKR',
       },
     });
@@ -2091,8 +2091,69 @@ describe('PackagePlansService', () => {
       grossAmount: 173.5,
       platformCommissionNetAmount: 16.21,
       platformCommissionAmount: 19.29,
-      restaurantPayoutAmount: 154.21,
+      restaurantPayoutAmount: 173.5,
     });
+  });
+
+  it('sums actual many-small-order fee components without residual tax derivation', async () => {
+    const subscription = makeSubscription({
+      planSnapshot: {
+        ...makeSubscription().planSnapshot,
+        planPrice: 0,
+        commissionPercentage: 19,
+        vatPercentage: 19,
+      },
+    });
+    const orders = Array.from({ length: 100 }, (_, index) =>
+      makePaidOrder({
+        id: `small-order-${index}`,
+        totalAmount: new Prisma.Decimal('0.05'),
+        transactionFeeAmount: new Prisma.Decimal('0.01'),
+        transactionFeePayer: PaymentFeePayer.RESTAURANT,
+        transactions: [
+          {
+            ...makePaidOrder().transactions[0],
+            id: `small-transaction-${index}`,
+            amount: new Prisma.Decimal('0.05'),
+          },
+        ],
+      }),
+    );
+    const repository = {
+      findRestaurantPayoutScope: jest.fn().mockResolvedValue({
+        id: 'restaurant-1',
+        tenantId: 'tenant-1',
+        name: 'Pizza House',
+        slug: 'pizza-house',
+        supportContact: { email: 'support@pizza.test' },
+        settings: { billing: { email: 'billing@pizza.test' } },
+        tenant: { id: 'tenant-1', name: 'Tenant One', slug: 'tenant-one' },
+      }),
+      findActiveRestaurantSubscription: jest
+        .fn()
+        .mockResolvedValue(subscription),
+      listPaidRestaurantOrders: jest.fn().mockResolvedValue(orders),
+    };
+    const service = new PackagePlansService(repository as never);
+
+    const result = await service.getWeeklyPayoutInvoice(superAdmin, {
+      restaurantId: 'restaurant-1',
+      fromDate: '2026-06-04T00:00:00.000Z',
+      toDate: '2026-06-11T00:00:00.000Z',
+    });
+
+    expect(result.data.totals).toMatchObject({
+      grossAmount: 5,
+      restaurantTransactionFeeNetAmount: 1,
+      restaurantTransactionFeeAmount: 1,
+      restaurantPayoutAmount: 4,
+    });
+    expect(
+      result.data.lineItems.reduce(
+        (sum, line) => sum + line.transactionFeeAmount,
+        0,
+      ),
+    ).toBeCloseTo(1, 10);
   });
 
   it('deducts only the remaining calendar-month commission cap', async () => {
@@ -2276,7 +2337,7 @@ describe('PackagePlansService', () => {
     expect(reset.data.totals.platformCommissionAmount).toBe(20);
   });
 
-  it('withholds four monthly-fee installments and carries unpaid amounts', async () => {
+  it('withholds the remaining monthly fee up to available payout', async () => {
     const order = makePaidOrder({
       totalAmount: new Prisma.Decimal(100),
       paidAt: new Date('2026-06-10T10:00:00.000Z'),
@@ -2352,15 +2413,15 @@ describe('PackagePlansService', () => {
       toDate: '2026-06-15T00:00:00.000Z',
     });
 
-    expect(result.data.totals.serviceFeeNetAmount).toBe(59.5);
-    expect(result.data.totals.restaurantPayoutAmount).toBe(40.5);
+    expect(result.data.totals.serviceFeeNetAmount).toBe(100);
+    expect(result.data.totals.restaurantPayoutAmount).toBe(0);
     expect(result.data.monthlyBilling.months).toEqual([
       expect.objectContaining({
         monthlyFeeAmount: 159,
-        monthlyFeeScheduledToDate: 79.5,
+        monthlyFeeScheduledToDate: 159,
         monthlyFeeDeductedBefore: 20,
-        monthlyFeeDeductedThisPayout: 59.5,
-        monthlyFeeDeductedThisMonth: 79.5,
+        monthlyFeeDeductedThisPayout: 100,
+        monthlyFeeDeductedThisMonth: 120,
       }),
     ]);
   });
@@ -3810,11 +3871,96 @@ describe('PackagePlansService', () => {
       lineItems: Array<{ orderId: string }>;
     };
     expect(persistedInvoice.lineItems.map((item) => item.orderId)).toEqual([
+      'order-early',
       'order-new',
     ]);
   });
 
-  it('skips a zero-balance automatic payout and advances only the scheduled boundary', async () => {
+  it('persists a finalized zero-value invoice when refunded orders had activity', async () => {
+    const subscription = makeSubscription({
+      planSnapshot: {
+        ...makeSubscription().planSnapshot,
+        planPrice: 0,
+        commissionPercentage: 0,
+        payoutCycle: PackagePayoutCycle.WEEKLY,
+      },
+    });
+    const refundedOrder = makePaidOrder({
+      totalAmount: new Prisma.Decimal(100),
+      transactions: [
+        {
+          ...makePaidOrder().transactions[0],
+          amount: new Prisma.Decimal(100),
+        },
+        {
+          ...makePaidOrder().transactions[0],
+          id: 'refund-1',
+          type: PaymentTransactionType.REFUND,
+          status: PaymentStatus.REFUNDED,
+          amount: new Prisma.Decimal(100),
+        },
+      ],
+    });
+    const repository = {
+      listActiveRestaurantSubscriptionsForPayouts: jest
+        .fn()
+        .mockResolvedValue([subscription]),
+      findRestaurantPayoutScope: jest.fn().mockResolvedValue({
+        id: 'restaurant-1',
+        tenantId: 'tenant-1',
+        name: 'Pizza House',
+        slug: 'pizza-house',
+        supportContact: { email: 'support@pizza.test' },
+        settings: {
+          timezone: 'Europe/Berlin',
+          billing: { email: 'billing@pizza.test' },
+        },
+        tenant: { id: 'tenant-1', name: 'Tenant One', slug: 'tenant-one' },
+      }),
+      findActiveRestaurantSubscription: jest
+        .fn()
+        .mockResolvedValue(subscription),
+      listPaidRestaurantOrders: jest.fn().mockResolvedValue([refundedOrder]),
+      acquireRestaurantPayoutSchedule: jest.fn().mockResolvedValue({
+        lastFinalizedAt: new Date('2026-07-06T22:00:00.000Z'),
+        eligibleFromAt: new Date('2026-07-06T22:00:00.000Z'),
+      }),
+      finalizeRestaurantPayoutSchedule: jest
+        .fn()
+        .mockResolvedValue({ count: 1 }),
+      releaseRestaurantPayoutSchedule: jest
+        .fn()
+        .mockResolvedValue({ count: 1 }),
+    };
+    const persist = jest.fn();
+    const service = new PackagePlansService(
+      repository as never,
+      { sendEmail: jest.fn() } as never,
+      undefined,
+      { hasRecord: jest.fn(), persist } as never,
+    );
+
+    await service.emailDuePayoutInvoices(new Date('2026-07-13T22:00:00.000Z'));
+
+    type PersistedPayout = {
+      totalAmount: number;
+      snapshot: {
+        lineItems: Array<{ orderId: string }>;
+        totals: { restaurantPayoutAmount: number };
+      };
+    };
+    const persistCalls = persist.mock.calls as unknown as Array<
+      [PersistedPayout]
+    >;
+    const persisted = persistCalls[0][0];
+    expect(persisted.totalAmount).toBe(0);
+    expect(persisted.snapshot.lineItems.map((line) => line.orderId)).toEqual([
+      refundedOrder.id,
+    ]);
+    expect(persisted.snapshot.totals.restaurantPayoutAmount).toBe(0);
+  });
+
+  it('skips a truly empty automatic payout and advances only the scheduled boundary', async () => {
     const subscription = makeSubscription({
       planSnapshot: {
         ...makeSubscription().planSnapshot,

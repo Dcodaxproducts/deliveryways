@@ -951,7 +951,11 @@ export class PackagePlansRepository {
   findRestaurantPayoutSchedule(restaurantId: string) {
     return this.prisma.restaurantPayoutSchedule.findUnique({
       where: { restaurantId },
-      select: { lastFinalizedAt: true, eligibleFromAt: true },
+      select: {
+        lastFinalizedAt: true,
+        eligibleFromAt: true,
+        automaticAnchorAt: true,
+      },
     });
   }
 
@@ -1438,8 +1442,9 @@ export class PackagePlansRepository {
                 },
                 data: {
                   ...(input.automaticPayoutEligible
-                    ? { lastFinalizedAt: input.finalizedAt }
+                    ? { automaticAnchorAt: input.finalizedAt }
                     : {}),
+                  lastFinalizedAt: input.finalizedAt,
                   eligibleFromAt: input.finalizedAt,
                   lockToken: null,
                   lockExpiresAt: null,
@@ -2057,6 +2062,7 @@ export class PackagePlansRepository {
       data: {
         lastFinalizedAt: input.finalizedAt,
         eligibleFromAt: input.finalizedAt,
+        automaticAnchorAt: input.finalizedAt,
         lockToken: null,
         lockExpiresAt: null,
       },
