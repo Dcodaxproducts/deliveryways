@@ -582,6 +582,8 @@ describe('WinOrderPollingService', () => {
         items: [
           {
             ...order.items[0],
+            unitPrice: 6,
+            lineTotal: 6,
             dealId: 'deal-1',
             dealName: 'Family Feast',
             dealQuantity: 1,
@@ -589,6 +591,39 @@ describe('WinOrderPollingService', () => {
             dealTotal: 10,
             dealSnapshotComplete: true,
             note: 'Well done',
+            modifiers: [
+              {
+                modifierId: 'cheese',
+                name: 'Käse 🧀',
+                quantity: 2,
+                unitPrice: 1,
+                includedQuantity: 1,
+                chargedQuantity: 1,
+              },
+            ],
+            sections: [
+              {
+                slot: 'LEFT',
+                menuItemId: 'olives',
+                menuItemName: 'Oliven sehr lang',
+                unitPrice: 0,
+              },
+            ],
+          },
+          {
+            ...order.items[0],
+            id: 'line-2',
+            menuItemId: 'burger',
+            menuItemName: 'Burger',
+            variationName: 'Groß',
+            unitPrice: 4,
+            lineTotal: 4,
+            dealId: 'deal-1',
+            dealName: 'Family Feast',
+            dealQuantity: 1,
+            dealUnitPrice: 10,
+            dealTotal: 10,
+            dealSnapshotComplete: true,
           },
         ],
       };
@@ -604,6 +639,24 @@ describe('WinOrderPollingService', () => {
               localKey: 'package:deal-1',
               externalArticleNo: 'PKG-1',
               externalArticleName: 'Familienpaket',
+            },
+            {
+              mappingType: WinOrderCatalogMappingType.ITEM,
+              localKey: 'item:pizza:base',
+              externalArticleNo: 'P1',
+              externalArticleName: 'Pizza',
+            },
+            {
+              mappingType: WinOrderCatalogMappingType.ITEM,
+              localKey: 'item:burger:base',
+              externalArticleNo: 'B1',
+              externalArticleName: 'Burger',
+            },
+            {
+              mappingType: WinOrderCatalogMappingType.MODIFIER,
+              localKey: 'modifier:cheese',
+              externalArticleNo: 'M1',
+              externalArticleName: 'Extra Käse',
             },
           ],
           paymentMappings: [],
@@ -631,31 +684,57 @@ describe('WinOrderPollingService', () => {
                 ArticleName?: string;
                 Comment?: string;
                 Count: number;
+                Price?: number;
               }>;
             };
           }>;
         };
       };
-      const [header, component] = payload.ArticleList.Article;
+      const [deal] = payload.ArticleList.Article;
 
-      expect(header).toEqual(
+      expect(deal).toEqual(
         expect.objectContaining({
+          ArticleNo: 'PKG-1',
           ArticleName: 'DEAL: Familienpaket × 1',
           Price: 0,
           Comment:
-            'Deal-Gesamtpreis: 10.00; folgende Preise sind MwSt.-Buchungsanteile',
+            'Deal-Gesamtpreis: 10.00; Auswahl und Preise siehe Unterartikel',
         }),
       );
-      expect(component.ArticleName).toBe('↳ Pizza (Preisanteil)');
-      expect(component.SubArticleList?.SubArticle).toEqual([
-        { Comment: 'Well done', Count: 1 },
+      expect(deal.SubArticleList?.SubArticle).toEqual([
+        {
+          ArticleNo: 'P1',
+          ArticleName: 'Pizza',
+          Comment: 'Well done',
+          Count: 1,
+          Price: 6,
+        },
+        {
+          ArticleNo: 'M1',
+          ArticleName: 'Extra Käse',
+          Comment: 'Aufpreis 1.00',
+          Count: 2,
+          Price: 0,
+        },
+        {
+          ArticleName: 'Links: Oliven sehr lang',
+          Comment: 'Im Deal enthalten',
+          Count: 1,
+          Price: 0,
+        },
+        {
+          ArticleNo: 'B1',
+          ArticleName: 'Burger · Groß',
+          Comment: undefined,
+          Count: 1,
+          Price: 4,
+        },
       ]);
+      expect(payload.ArticleList.Article).toHaveLength(1);
       expect(
-        payload.ArticleList.Article.reduce(
-          (sum, entry) =>
-            sum +
-            Number((entry as { Price?: number }).Price ?? 0) *
-              Number((entry as { Count?: number }).Count ?? 0),
+        (deal.SubArticleList?.SubArticle ?? []).reduce(
+          (sum, selection) =>
+            sum + Number(selection.Price ?? 0) * Number(selection.Count ?? 0),
           0,
         ),
       ).toBe(10);

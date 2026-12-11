@@ -75,6 +75,37 @@ describe('AdminPrintingService', () => {
     });
   });
 
+  it.each(['58MM', '80MM', 'A5', 'A4'] as const)(
+    'returns the configured %s paper size without coercing it to 80MM',
+    async (paperSize) => {
+      const repository = {
+        getRestaurantWithSettings: jest.fn().mockResolvedValue({
+          id: 'restaurant-1',
+          tenantId: 'tenant-1',
+          settings: { printing: { paperSize } },
+        }),
+      };
+      const service = new AdminPrintingService(
+        repository as never,
+        {
+          getIntegrationLogs: jest.fn().mockReturnValue({ items: [] }),
+        } as never,
+      );
+
+      const result = await service.getSettings(
+        {
+          uid: 'business-1',
+          tid: 'tenant-1',
+          rid: 'restaurant-1',
+          role: 'BUSINESS_ADMIN',
+        } as never,
+        {},
+      );
+
+      expect(result.data.settings.paperSize).toBe(paperSize);
+    },
+  );
+
   it('updates restaurant printing settings for business admin restaurant scope', async () => {
     const repository = {
       getRestaurantWithSettings: jest

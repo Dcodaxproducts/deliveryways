@@ -21,6 +21,14 @@ type CatalogMapping = {
   externalArticleName: string | null;
 };
 
+type WinOrderSubArticle = {
+  ArticleNo?: string;
+  ArticleName?: string;
+  Count: number;
+  Price?: number;
+  Comment?: string;
+};
+
 const WINORDER_CASH_PAYMENT_TYPE = 'Barzahlung';
 const WINORDER_ONLINE_PAYMENT_TYPE = 'Über DeliveryWay online bezahlt';
 const WINORDER_ONLINE_PAYMENT_METHODS: ReadonlySet<string> = new Set([
@@ -112,116 +120,28 @@ export class WinOrderPollingService {
     paymentMappings: Map<string, string>,
   ) {
     const paymentType = this.resolvePaymentType(order, paymentMappings);
-    const firstDealItemIndexes = new Map<string, number>();
     const dealItemsById = new Map<string, IntegrationOrderItem[]>();
-    order.items.forEach((item, index) => {
+    order.items.forEach((item) => {
       if (!item.dealId) return;
-      if (!firstDealItemIndexes.has(item.dealId)) {
-        firstDealItemIndexes.set(item.dealId, index);
-      }
       const dealItems = dealItemsById.get(item.dealId) ?? [];
       dealItems.push(item);
       dealItemsById.set(item.dealId, dealItems);
     });
-    const articles = order.items.flatMap((item, itemIndex) => {
-      const localKey = item.variationId
-        ? `item:${item.menuItemId}:variation:${item.variationId}`
-        : `item:${item.menuItemId}:base`;
-      const exactMapping = catalogMappings.get(
-        `${WinOrderCatalogMappingType.ITEM}:${localKey}`,
-      );
-      const mapping =
-        exactMapping ??
-        (item.variationId
-          ? catalogMappings.get(
-              `${WinOrderCatalogMappingType.ITEM}:item:${item.menuItemId}:base`,
-            )
-          : undefined);
-      const subArticles: Array<{
-        ArticleNo?: string;
-        ArticleName?: string;
-        Count: number;
-        Price?: number;
-        Comment?: string;
-      }> = item.modifiers.map((modifier) => {
-        const modifierMapping = catalogMappings.get(
-          `${WinOrderCatalogMappingType.MODIFIER}:modifier:${modifier.modifierId}`,
-        );
-        return {
-          ArticleNo: modifierMapping?.externalArticleNo ?? undefined,
-          ArticleName: modifierMapping?.externalArticleName || modifier.name,
-          Count: modifier.quantity,
-          Price: 0,
-          Comment:
-            (modifier.chargedQuantity ?? modifier.quantity) > 0 &&
-            modifier.unitPrice > 0
-              ? `Aufpreis ${(
-                  modifier.unitPrice *
-                  (modifier.chargedQuantity ?? modifier.quantity)
-                ).toFixed(2)}`
-              : item.dealId
-                ? 'Im Deal enthalten'
-                : undefined,
-        };
-      });
-      if (item.note) {
-        subArticles.push({ Comment: item.note, Count: 1 });
-      }
-      const article = {
-        ArticleNo: mapping?.externalArticleNo ?? undefined,
-        ArticleName: item.dealId
-          ? `↳ ${mapping?.externalArticleName || item.menuItemName} (Preisanteil)`
-          : mapping?.externalArticleName || item.menuItemName,
-        ArticleSize: item.variationName ?? undefined,
-        Count: item.quantity,
-        Price: item.unitPrice,
-        Tax: item.taxPercentage ?? undefined,
-        Deposit: item.depositAmount || undefined,
-        SubArticleList: subArticles.length
-          ? { SubArticle: subArticles }
-          : undefined,
-      };
-      if (!item.dealId) {
-        return [article];
+    const emittedDeals = new Set<string>();
+    const articles = order.items.flatMap((item) => {
+      if (item.dealId) {
+        if (emittedDeals.has(item.dealId)) return [];
+        emittedDeals.add(item.dealId);
+        return [
+          this.toDealArticle(
+            item.dealId,
+            dealItemsById.get(item.dealId) ?? [item],
+            catalogMappings,
+          ),
+        ];
       }
 
-      const firstDealItemIndex = firstDealItemIndexes.get(item.dealId);
-      if (firstDealItemIndex !== itemIndex) {
-        return [article];
-      }
-
-      const dealItems = dealItemsById.get(item.dealId) ?? [];
-      const completeSnapshot = dealItems.every(
-        (candidate) => candidate.dealSnapshotComplete,
-      );
-      const dealMapping =
-        catalogMappings.get(
-          `${WinOrderCatalogMappingType.ITEM}:deal:${item.dealId}`,
-        ) ??
-        catalogMappings.get(
-          `${WinOrderCatalogMappingType.ITEM}:package:${item.dealId}`,
-        );
-      const dealName =
-        dealMapping?.externalArticleName ||
-        item.dealName ||
-        `Deal ${item.dealId}`;
-      const quantity = completeSnapshot ? item.dealQuantity : null;
-      const total = completeSnapshot ? item.dealTotal : null;
-      const hierarchyHeader = {
-        ArticleNo: undefined,
-        ArticleName: `DEAL: ${dealName}${quantity ? ` × ${quantity}` : ''}`,
-        ArticleSize: undefined,
-        Count: 1,
-        Price: 0,
-        Tax: undefined,
-        Deposit: undefined,
-        Comment:
-          total !== null && total !== undefined
-            ? `Deal-Gesamtpreis: ${total.toFixed(2)}; folgende Preise sind MwSt.-Buchungsanteile`
-            : 'Legacy-Bestellung: Deal-Zuordnung vorhanden, Gesamtpreis-Snapshot fehlt',
-        SubArticleList: undefined,
-      };
-      return [hierarchyHeader, article];
+      return [this.toStandardArticle(item, catalogMappings)];
     });
     if (order.serviceChargeAmount > 0) {
       const mapping = this.requireMapping(
@@ -286,6 +206,136 @@ export class WinOrderPollingService {
         },
       },
     };
+  }
+
+  private toStandardArticle(
+    item: IntegrationOrderItem,
+    catalogMappings: Map<string, CatalogMapping>,
+  ) {
+    const mapping = this.itemMapping(item, catalogMappings);
+    const subArticles = this.optionSubArticles(item, catalogMappings);
+    return {
+      ArticleNo: mapping?.externalArticleNo ?? undefined,
+      ArticleName: mapping?.externalArticleName || item.menuItemName,
+      ArticleSize: item.variationName ?? undefined,
+      Count: item.quantity,
+      Price: item.unitPrice,
+      Tax: item.taxPercentage ?? undefined,
+      Deposit: item.depositAmount || undefined,
+      SubArticleList: subArticles.length
+        ? { SubArticle: subArticles }
+        : undefined,
+    };
+  }
+
+  private toDealArticle(
+    dealId: string,
+    items: IntegrationOrderItem[],
+    catalogMappings: Map<string, CatalogMapping>,
+  ) {
+    const first = items[0];
+    const completeSnapshot = items.every((item) => item.dealSnapshotComplete);
+    const dealMapping =
+      catalogMappings.get(
+        `${WinOrderCatalogMappingType.ITEM}:deal:${dealId}`,
+      ) ??
+      catalogMappings.get(
+        `${WinOrderCatalogMappingType.ITEM}:package:${dealId}`,
+      );
+    const dealName =
+      dealMapping?.externalArticleName || first.dealName || `Deal ${dealId}`;
+    const quantity = completeSnapshot ? first.dealQuantity : null;
+    const total = completeSnapshot ? first.dealTotal : null;
+    const selections = items.flatMap((item) => {
+      const mapping = this.itemMapping(item, catalogMappings);
+      const product: WinOrderSubArticle = {
+        ArticleNo: mapping?.externalArticleNo ?? undefined,
+        ArticleName: [
+          mapping?.externalArticleName || item.menuItemName,
+          item.variationName,
+        ]
+          .filter(Boolean)
+          .join(' · '),
+        Count: item.quantity,
+        Price: item.unitPrice,
+        Comment: item.note ?? undefined,
+      };
+      return [product, ...this.optionSubArticles(item, catalogMappings, false)];
+    });
+
+    return {
+      ArticleNo: dealMapping?.externalArticleNo ?? undefined,
+      ArticleName: `DEAL: ${dealName}${quantity ? ` × ${quantity}` : ''}`,
+      ArticleSize: undefined,
+      Count: 1,
+      Price: 0,
+      Tax: undefined,
+      Deposit: undefined,
+      Comment:
+        total !== null && total !== undefined
+          ? `Deal-Gesamtpreis: ${total.toFixed(2)}; Auswahl und Preise siehe Unterartikel`
+          : 'Legacy-Bestellung: Deal-Zuordnung vorhanden, Gesamtpreis-Snapshot fehlt',
+      SubArticleList: { SubArticle: selections },
+    };
+  }
+
+  private itemMapping(
+    item: IntegrationOrderItem,
+    catalogMappings: Map<string, CatalogMapping>,
+  ): CatalogMapping | undefined {
+    const localKey = item.variationId
+      ? `item:${item.menuItemId}:variation:${item.variationId}`
+      : `item:${item.menuItemId}:base`;
+    const exactMapping = catalogMappings.get(
+      `${WinOrderCatalogMappingType.ITEM}:${localKey}`,
+    );
+    return (
+      exactMapping ??
+      (item.variationId
+        ? catalogMappings.get(
+            `${WinOrderCatalogMappingType.ITEM}:item:${item.menuItemId}:base`,
+          )
+        : undefined)
+    );
+  }
+
+  private optionSubArticles(
+    item: IntegrationOrderItem,
+    catalogMappings: Map<string, CatalogMapping>,
+    includeNote = true,
+  ): WinOrderSubArticle[] {
+    const modifiers: WinOrderSubArticle[] = item.modifiers.map((modifier) => {
+      const modifierMapping = catalogMappings.get(
+        `${WinOrderCatalogMappingType.MODIFIER}:modifier:${modifier.modifierId}`,
+      );
+      return {
+        ArticleNo: modifierMapping?.externalArticleNo ?? undefined,
+        ArticleName: modifierMapping?.externalArticleName || modifier.name,
+        Count: modifier.quantity,
+        Price: 0,
+        Comment:
+          (modifier.chargedQuantity ?? modifier.quantity) > 0 &&
+          modifier.unitPrice > 0
+            ? `Aufpreis ${(
+                modifier.unitPrice *
+                (modifier.chargedQuantity ?? modifier.quantity)
+              ).toFixed(2)}`
+            : item.dealId
+              ? 'Im Deal enthalten'
+              : undefined,
+      };
+    });
+    const sections: WinOrderSubArticle[] = item.sections.map((section) => ({
+      ArticleName: `${section.slot === 'LEFT' ? 'Links' : 'Rechts'}: ${section.menuItemName}`,
+      Count: 1,
+      Price: 0,
+      Comment: item.dealId ? 'Im Deal enthalten' : undefined,
+    }));
+    const subArticles = [...modifiers, ...sections];
+    if (includeNote && item.note) {
+      subArticles.push({ Comment: item.note, Count: 1 });
+    }
+    return subArticles;
   }
 
   private resolveWinOrderInvoiceTotal(totalAmount: number, tipAmount: number) {
