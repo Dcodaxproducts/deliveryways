@@ -315,6 +315,13 @@ describe('PaymentsService', () => {
           getRestaurantPayoutBalanceSummary: jest
             .fn()
             .mockResolvedValue(payoutBalanceSummary),
+          acquireRestaurantPayoutCompletionLock: jest.fn().mockResolvedValue({
+            lockToken: 'schedule-lock-1',
+            eligibleFromAt: new Date('2026-07-01T00:00:00.000Z'),
+            lastFinalizedAt: new Date('2026-07-01T00:00:00.000Z'),
+          }),
+          releaseRestaurantPayoutCompletionLock: jest.fn(),
+          persistSpecialPayoutInvoiceForPaidRequest: jest.fn(),
         }
       : undefined;
     const configService = {
@@ -3100,7 +3107,15 @@ describe('PaymentsService', () => {
   });
 
   it('deducts restaurant wallet only when approved payout is marked paid', async () => {
-    const { service, prisma, transactionTx } = makeService();
+    const { service, prisma, transactionTx, packagePlansService } = makeService(
+      'development',
+      {
+        grossAmount: 1000,
+        platformCommissionAmount: 0,
+        restaurantPayoutAmount: 1000,
+        currency: 'PKR',
+      },
+    );
     Object.assign(transactionTx, {
       restaurantPayoutRequest: prisma.restaurantPayoutRequest,
       restaurantWalletAccount: prisma.restaurantWalletAccount,
@@ -3177,6 +3192,22 @@ describe('PaymentsService', () => {
       amount: new Prisma.Decimal(-500),
       balanceAfter: new Prisma.Decimal(500),
     });
+    type PersistedPayoutInput = {
+      payoutRequestId: string;
+      restaurantId: string;
+      amount: Prisma.Decimal;
+      scheduleLock: { lockToken: string };
+    };
+    const invoiceCalls = packagePlansService
+      ?.persistSpecialPayoutInvoiceForPaidRequest.mock
+      .calls as unknown as Array<[PersistedPayoutInput]>;
+    const invoiceInput = invoiceCalls[0][0];
+    expect(invoiceInput).toMatchObject({
+      payoutRequestId: 'request-1',
+      restaurantId: 'restaurant-1',
+      amount: new Prisma.Decimal(500),
+    });
+    expect(invoiceInput.scheduleLock.lockToken).toBe('schedule-lock-1');
   });
 
   it('lets only super admin configure encrypted PayPal credentials and returns redacted details', async () => {
@@ -3303,7 +3334,13 @@ describe('PaymentsService', () => {
   });
 
   it('delegates provider payouts to the durable executor', async () => {
-    const { service, prisma, automaticPayoutDispatcher } = makeService();
+    const { service, prisma, automaticPayoutDispatcher, packagePlansService } =
+      makeService('development', {
+        grossAmount: 750,
+        platformCommissionAmount: 0,
+        restaurantPayoutAmount: 750,
+        currency: 'EUR',
+      });
     const paidRequest = {
       id: 'request-auto-1',
       walletAccountId: 'wallet-1',
@@ -3381,6 +3418,22 @@ describe('PaymentsService', () => {
         idempotencyKey: 'payout-1',
       }),
     );
+    type PersistedPayoutInput = {
+      payoutRequestId: string;
+      restaurantId: string;
+      amount: Prisma.Decimal;
+      scheduleLock: { lockToken: string };
+    };
+    const invoiceCalls = packagePlansService
+      ?.persistSpecialPayoutInvoiceForPaidRequest.mock
+      .calls as unknown as Array<[PersistedPayoutInput]>;
+    const invoiceInput = invoiceCalls[0][0];
+    expect(invoiceInput).toMatchObject({
+      payoutRequestId: 'request-auto-1',
+      restaurantId: 'restaurant-1',
+      amount: new Prisma.Decimal(250),
+    });
+    expect(invoiceInput.scheduleLock.lockToken).toBe('schedule-lock-1');
     expect(result.data.status).toBe(RestaurantPayoutRequestStatus.PAID);
     expect(result.message).toBe(
       'Restaurant provider payout completed successfully',

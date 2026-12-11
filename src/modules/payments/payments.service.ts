@@ -1,5 +1,6 @@
 import {
   BadRequestException,
+  ConflictException,
   ForbiddenException,
   Injectable,
   Logger,
@@ -9,6 +10,7 @@ import {
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import {
+  AutomaticPayoutTransferState,
   OrderStatus,
   OrderType,
   PaymentMethod,
@@ -2524,18 +2526,58 @@ export class PaymentsService {
       dto.currency ?? (await this.resolvePreferredCurrency(restaurant.id)),
     );
     const amount = new Prisma.Decimal(dto.amount).toDecimalPlaces(2);
-    const request = await this.automaticPayoutDispatcher.executeManualPayout({
-      tenantId: restaurant.tenantId,
-      restaurantId: restaurant.id,
-      actorId: user.uid,
-      provider: dto.provider,
-      amount,
-      currency: (dto.currency ?? wallet.currency).trim().toUpperCase(),
-      idempotencyKey: this.requirePayoutIdempotencyKey(dto.idempotencyKey),
-      description:
-        this.resolveOptionalString(dto.description) ??
-        `DeliveryWays restaurant payout ${restaurant.id}`,
-    });
+    const paidAt = new Date();
+    const scheduleLock =
+      await this.packagePlansService?.acquireRestaurantPayoutCompletionLock(
+        restaurant.id,
+        paidAt,
+      );
+    if (this.packagePlansService && !scheduleLock) {
+      throw new ConflictException(
+        'A payout is already being finalized for this restaurant',
+      );
+    }
+    let request;
+    try {
+      // A response-loss replay can arrive after the first attempt already
+      // debited the wallet. New requests still require canonical eligibility;
+      // an underfunded replay is safe because the dispatcher accepts only its
+      // already-persisted idempotency identity and rejects a new reservation.
+      if (wallet.balance.greaterThanOrEqualTo(amount)) {
+        await this.assertRestaurantPayoutAvailable(
+          restaurant.id,
+          amount,
+          wallet.balance,
+        );
+      }
+      request = await this.automaticPayoutDispatcher.executeManualPayout({
+        tenantId: restaurant.tenantId,
+        restaurantId: restaurant.id,
+        actorId: user.uid,
+        provider: dto.provider,
+        amount,
+        currency: (dto.currency ?? wallet.currency).trim().toUpperCase(),
+        idempotencyKey: this.requirePayoutIdempotencyKey(dto.idempotencyKey),
+        description:
+          this.resolveOptionalString(dto.description) ??
+          `DeliveryWays restaurant payout ${restaurant.id}`,
+      });
+      if (request && scheduleLock) {
+        await this.persistCompletedPayoutInvoice(
+          request,
+          user.uid,
+          scheduleLock,
+        );
+      }
+    } catch (error) {
+      if (scheduleLock) {
+        await this.packagePlansService?.releaseRestaurantPayoutCompletionLock(
+          restaurant.id,
+          scheduleLock.lockToken,
+        );
+      }
+      throw error;
+    }
     if (!request) {
       throw new ServiceUnavailableException(
         'Payout completed without a durable request record',
@@ -2573,6 +2615,38 @@ export class PaymentsService {
       providerReference: dto.providerReference,
       providerConfirmedNotSubmitted: dto.providerConfirmedNotSubmitted,
     });
+    if (
+      data.state === AutomaticPayoutTransferState.SUCCEEDED &&
+      !data.generatedInvoiceId &&
+      data.payoutRequest
+    ) {
+      const paidAt = data.payoutRequest.paidAt ?? new Date();
+      const scheduleLock =
+        await this.packagePlansService?.acquireRestaurantPayoutCompletionLock(
+          data.restaurantId,
+          paidAt,
+        );
+      if (this.packagePlansService && !scheduleLock) {
+        throw new ConflictException(
+          'Provider payout was delivered; cutoff finalization is already in progress',
+        );
+      }
+      if (scheduleLock) {
+        try {
+          await this.persistCompletedPayoutInvoice(
+            data.payoutRequest,
+            user.uid,
+            scheduleLock,
+          );
+        } catch (error) {
+          await this.packagePlansService?.releaseRestaurantPayoutCompletionLock(
+            data.restaurantId,
+            scheduleLock.lockToken,
+          );
+          throw error;
+        }
+      }
+    }
     return { data, message: 'Provider payout reconciled successfully' };
   }
 
@@ -2637,20 +2711,49 @@ export class PaymentsService {
     if (!request) {
       throw new NotFoundException('Restaurant payout request not found');
     }
-    if (request.status === RestaurantPayoutRequestStatus.APPROVED) {
-      await this.assertRestaurantPayoutAvailable(
+    const paidAt = new Date();
+    const scheduleLock =
+      await this.packagePlansService?.acquireRestaurantPayoutCompletionLock(
         request.restaurantId,
-        request.amount,
-        request.walletAccount.balance,
+        paidAt,
+      );
+    if (this.packagePlansService && !scheduleLock) {
+      throw new ConflictException(
+        'A payout is already being finalized for this restaurant',
       );
     }
-    const completion = await this.completeRestaurantPayoutRequest(
-      user,
-      id,
-      this.resolveOptionalString(dto.paymentReference) ?? null,
-      this.resolveOptionalString(dto.note) ??
-        'Manual bank payout completed by super admin',
-    );
+    let completion;
+    try {
+      if (request.status === RestaurantPayoutRequestStatus.APPROVED) {
+        await this.assertRestaurantPayoutAvailable(
+          request.restaurantId,
+          request.amount,
+          request.walletAccount.balance,
+        );
+      }
+      completion = await this.completeRestaurantPayoutRequest(
+        user,
+        id,
+        this.resolveOptionalString(dto.paymentReference) ?? null,
+        this.resolveOptionalString(dto.note) ??
+          'Manual bank payout completed by super admin',
+      );
+      if (scheduleLock) {
+        await this.persistCompletedPayoutInvoice(
+          completion.data,
+          user.uid,
+          scheduleLock,
+        );
+      }
+    } catch (error) {
+      if (scheduleLock) {
+        await this.packagePlansService?.releaseRestaurantPayoutCompletionLock(
+          request.restaurantId,
+          scheduleLock.lockToken,
+        );
+      }
+      throw error;
+    }
 
     return {
       data: this.serializeRestaurantPayoutRequest(completion.data),
@@ -5175,6 +5278,35 @@ export class PaymentsService {
       });
 
       return { data, completed: true };
+    });
+  }
+
+  private async persistCompletedPayoutInvoice(
+    request: {
+      id: string;
+      tenantId: string;
+      restaurantId: string;
+      amount: Prisma.Decimal;
+      currency: string;
+      paidAt: Date | null;
+      paidBy: string | null;
+    },
+    actorId: string,
+    scheduleLock: {
+      lockToken: string;
+      eligibleFromAt: Date | null;
+      lastFinalizedAt: Date | null;
+    },
+  ) {
+    await this.packagePlansService?.persistSpecialPayoutInvoiceForPaidRequest({
+      payoutRequestId: request.id,
+      tenantId: request.tenantId,
+      restaurantId: request.restaurantId,
+      amount: request.amount,
+      currency: request.currency,
+      paidBy: request.paidBy ?? actorId,
+      paidAt: request.paidAt ?? new Date(),
+      scheduleLock,
     });
   }
 
