@@ -53,25 +53,32 @@ describe('PaymentsService', () => {
       platformCollectedAmount?: number;
       grossAmount: number;
       platformCommissionAmount: number;
+      platformCommissionNetAmount?: number;
       restaurantTransactionFeeAmount?: number;
-      vatPercentage?: number;
-      vatAmount?: number;
+      restaurantTransactionFeeNetAmount?: number;
+      taxRatePercentage?: number;
       billingMonth?: string;
-      billingPeriod?: { from: Date; to: Date };
-      billingPeriodSummary?: {
+      payoutPeriod?: { from: Date; to: Date };
+      payoutPeriodSummary?: {
         ordersCount: number;
         totalOrderAmount: number;
         platformCollectedAmount: number;
+        platformHeldAmount: number;
         platformCommissionAmount: number;
+        platformCommissionNetAmount: number;
+        platformCommissionTaxIncluded: boolean;
         restaurantTransactionFeeAmount: number;
-        vatAmount: number;
+        restaurantTransactionFeeNetAmount: number;
+        restaurantTransactionFeesTaxIncluded: boolean;
         previousPayoutAmount: number;
       };
       monthlyFeeAmount?: number;
-      monthlyFeeScheduledToDate?: number;
       monthlyFeeDeductedBefore?: number;
-      monthlyFeeDeductedAmount?: number;
-      monthlyFeeVatAmount?: number;
+      serviceFeeNetAmount?: number;
+      serviceFeeAmount?: number;
+      serviceFeeDeductedNetAmount?: number;
+      serviceFeeDeductedAmount?: number;
+      serviceFeeTaxIncluded?: boolean;
       monthlyFeeDeductedThisMonth?: number;
       monthlyFeeOutstandingAmount?: number;
       previousPayoutAmount?: number;
@@ -1779,17 +1786,19 @@ describe('PaymentsService', () => {
         totalOrderAmount: 1400,
         platformCollectedAmount: 900,
         grossAmount: 900,
-        platformCommissionAmount: 90,
+        platformCommissionAmount: 0,
         restaurantTransactionFeeAmount: 20,
-        vatPercentage: 19,
-        vatAmount: 20.9,
-        billingPeriodSummary: {
+        payoutPeriodSummary: {
           ordersCount: 4,
           totalOrderAmount: 1400,
           platformCollectedAmount: 900,
-          platformCommissionAmount: 90,
+          platformHeldAmount: 900,
+          platformCommissionNetAmount: 0,
+          platformCommissionAmount: 0,
+          platformCommissionTaxIncluded: true,
+          restaurantTransactionFeeNetAmount: 20,
           restaurantTransactionFeeAmount: 20,
-          vatAmount: 20.9,
+          restaurantTransactionFeesTaxIncluded: true,
           previousPayoutAmount: 0,
         },
         previousPayoutAmount: 0,
@@ -1883,26 +1892,26 @@ describe('PaymentsService', () => {
         estimatedAvailableBalance: 900,
       }),
     );
-    expect(result.data.payments.wallet).toEqual({
+    expect(result.data.payments.wallet).toMatchObject({
       type: 'RESTAURANT_WALLET',
       balance: 900,
       ledgerBalance: 900,
       totalOrderAmount: 1400,
       platformCollectedAmount: 900,
+      platformHeldAmount: 900,
       grossCollectedAmount: 900,
-      commissionLiabilityAmount: 90,
       restaurantTransactionFeeAmount: 20,
-      vatPercentage: 19,
-      vatAmount: 20.9,
+      restaurantTransactionFeesTaxIncluded: true,
       billingMonth: null,
-      billingPeriod: null,
+      payoutPeriod: null,
       monthlyFeeAmount: null,
-      monthlyFeeScheduledToDate: null,
       monthlyFeeDeductedBefore: null,
-      monthlyFeeDeductedAmount: null,
-      monthlyFeeVatAmount: null,
+      serviceFeeNetAmount: null,
+      serviceFeeAmount: null,
+      serviceFeeDeductedNetAmount: null,
+      serviceFeeDeductedAmount: null,
+      serviceFeeTaxIncluded: null,
       monthlyFeeDeductedThisMonth: null,
-      monthlyFeeOutstandingAmount: null,
       previousPayoutAmount: 0,
       priorPeriodEligiblePayoutAmount: null,
       currentPeriodEligiblePayoutAmount: null,
@@ -2171,25 +2180,32 @@ describe('PaymentsService', () => {
       grossAmount: 1000,
       totalOrderAmount: 1000,
       platformCollectedAmount: 800,
-      platformCommissionAmount: 40,
-      restaurantTransactionFeeAmount: 10,
-      vatPercentage: 19,
-      vatAmount: 9.5,
-      billingPeriodSummary: {
+      platformCommissionNetAmount: 40,
+      platformCommissionAmount: 47.6,
+      restaurantTransactionFeeNetAmount: 10,
+      restaurantTransactionFeeAmount: 11.9,
+      taxRatePercentage: 19,
+      payoutPeriodSummary: {
         ordersCount: 2,
         totalOrderAmount: 1000,
         platformCollectedAmount: 800,
-        platformCommissionAmount: 40,
-        restaurantTransactionFeeAmount: 10,
-        vatAmount: 9.5,
+        platformHeldAmount: 800,
+        platformCommissionNetAmount: 40,
+        platformCommissionAmount: 47.6,
+        platformCommissionTaxIncluded: true,
+        restaurantTransactionFeeNetAmount: 10,
+        restaurantTransactionFeeAmount: 11.9,
+        restaurantTransactionFeesTaxIncluded: true,
         previousPayoutAmount: 0,
       },
       monthlyFeeAmount: 159,
-      monthlyFeeScheduledToDate: 79.5,
       monthlyFeeDeductedBefore: 39.75,
-      monthlyFeeDeductedAmount: 39.75,
+      serviceFeeNetAmount: 159,
+      serviceFeeAmount: 189.21,
+      serviceFeeDeductedNetAmount: 39.75,
+      serviceFeeDeductedAmount: 47.3,
+      serviceFeeTaxIncluded: true,
       monthlyFeeDeductedThisMonth: 39.75,
-      monthlyFeeOutstandingAmount: 119.25,
       priorPeriodEligiblePayoutAmount: 100,
       currentPeriodEligiblePayoutAmount: 740.5,
       availabilityAdjustmentAmount: -240.5,
@@ -2241,7 +2257,6 @@ describe('PaymentsService', () => {
       ledgerBalance: 1200,
       availablePayout: 600,
       customerWalletExposure: { accountCount: 3, totalBalance: 125 },
-      currentPeriodNetContributionAmount: 740.5,
       carryForwardAvailableAmount: 100,
       priorPeriodEligiblePayoutAmount: 100,
       currentPeriodEligiblePayoutAmount: 740.5,
@@ -2262,12 +2277,12 @@ describe('PaymentsService', () => {
         status: 'READY',
         reason: null,
       },
-      monthlyFee: {
-        configuredAmount: 159,
-        scheduledToDateAmount: 79.5,
+      serviceFee: {
+        configuredNetAmount: 159,
+        deductedNetAmount: 39.75,
+        deductedGrossAmount: 47.3,
+        taxIncluded: true,
         deductedThisMonthAmount: 39.75,
-        dueNextPayoutAmount: 39.75,
-        outstandingAmount: 119.25,
       },
     });
     expect(prisma.walletAccount.aggregate).toHaveBeenCalledTimes(1);

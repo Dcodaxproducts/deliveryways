@@ -647,7 +647,7 @@ describe('PackagePlansService', () => {
     expect(invoiceRecordsService.persist).not.toHaveBeenCalled();
   });
 
-  it('deducts commission for every successful payment method plus fees and VAT', async () => {
+  it('deducts only canonical restaurant-paid fees from platform-held funds', async () => {
     const repository = {
       findRestaurantPayoutScope: jest.fn().mockResolvedValue({
         id: 'restaurant-1',
@@ -725,19 +725,28 @@ describe('PackagePlansService', () => {
     };
     const service = new PackagePlansService(repository as never);
 
-    await expect(
-      service.getRestaurantPayoutBalanceSummary('restaurant-1'),
-    ).resolves.toMatchObject({
+    const result =
+      await service.getRestaurantPayoutBalanceSummary('restaurant-1');
+
+    expect(result).toMatchObject({
       ordersCount: 5,
       totalOrderAmount: 1658,
       platformCollectedAmount: 1060,
+      platformHeldAmount: 1060,
+      restaurantCollectedAmount: 600,
+      successfulOrders: {
+        online: { count: 2, amount: 1060 },
+        restaurantCollected: { count: 3, amount: 600 },
+        count: 5,
+        amount: 1658,
+      },
       grossAmount: 1060,
-      platformCommissionAmount: 82.9,
       restaurantTransactionFeeAmount: 10,
-      vatPercentage: 15,
-      vatAmount: 13.94,
-      totalDeductionsAmount: 106.84,
-      restaurantPayoutAmount: 953.16,
+      restaurantTransactionFeesTaxIncluded: true,
+      totalDeductionsAmount: 10,
+      currentNetAmount: 1050,
+      reconciliationDifferenceAmount: 0,
+      restaurantPayoutAmount: 1050,
       currency: 'PKR',
       activePlan: {
         subscriptionId: 'subscription-12345678',
@@ -752,9 +761,13 @@ describe('PackagePlansService', () => {
         payoutCycle: PackagePayoutCycle.WEEKLY,
       },
     });
+    expect(result).not.toHaveProperty('vatAmount');
+    expect(result).not.toHaveProperty('monthlyFeeVatAmount');
+    expect(result).not.toHaveProperty('monthlyFeeOutstandingAmount');
+    expect(result).not.toHaveProperty('billingPeriod');
   });
 
-  it('rounds percentage commission once across the payout total', async () => {
+  it('reconciles successful order totals to cents', async () => {
     const repository = {
       findRestaurantPayoutScope: jest.fn().mockResolvedValue({
         id: 'restaurant-1',
@@ -787,7 +800,6 @@ describe('PackagePlansService', () => {
       service.getRestaurantPayoutBalanceSummary('restaurant-1'),
     ).resolves.toMatchObject({
       totalOrderAmount: 200.2,
-      platformCommissionAmount: 10.01,
     });
   });
 
@@ -856,11 +868,11 @@ describe('PackagePlansService', () => {
     );
 
     expect(result.totalOrderAmount).toBe(200);
-    expect(result.billingPeriod).toEqual({
+    expect(result.payoutPeriod).toEqual({
       from: new Date('2026-08-31T22:00:00.000Z'),
       to: new Date('2026-09-30T22:00:00.000Z'),
     });
-    expect(result.billingPeriodSummary).toMatchObject({
+    expect(result.payoutPeriodSummary).toMatchObject({
       ordersCount: 1,
       totalOrderAmount: 100,
       platformCollectedAmount: 100,
@@ -879,14 +891,14 @@ describe('PackagePlansService', () => {
     );
   });
 
-  it('carries the remaining monthly fee into the current wallet payout', async () => {
+  it('reconciles 4059 held minus 117.81 service fee minus 160.05 transaction fees', async () => {
     const subscription = makeSubscription({
       nextBillingAt: new Date('2026-10-01T00:00:00.000Z'),
       planSnapshot: {
         ...makeSubscription().planSnapshot,
-        planPrice: 159,
+        planPrice: 99,
         commissionCapAmount: 79,
-        vatPercentage: 0,
+        vatPercentage: 19,
       },
     });
     const repository = {
@@ -904,62 +916,61 @@ describe('PackagePlansService', () => {
         .mockResolvedValue(subscription),
       listRestaurantWalletPayoutOrders: jest.fn().mockResolvedValue([
         makePaidOrder({
-          totalAmount: new Prisma.Decimal(500),
-          paidAt: new Date('2026-09-08T10:00:00.000Z'),
-          createdAt: new Date('2026-09-08T09:55:00.000Z'),
+          totalAmount: new Prisma.Decimal('4059.00'),
+          transactionFeeAmount: new Prisma.Decimal('160.05'),
+          transactionFeePayer: PaymentFeePayer.RESTAURANT,
+          paidAt: new Date('2026-09-29T10:00:00.000Z'),
+          createdAt: new Date('2026-09-29T09:55:00.000Z'),
           transactions: [
             {
               id: 'txn-1',
               type: PaymentTransactionType.CHARGE,
-              amount: new Prisma.Decimal(500),
+              amount: new Prisma.Decimal('4059.00'),
               currency: 'PKR',
               paymentMethod: PaymentMethod.STRIPE,
               providerRef: 'pi_123',
-              processedAt: new Date('2026-09-08T10:00:00.000Z'),
+              processedAt: new Date('2026-09-29T10:00:00.000Z'),
             },
           ],
         }),
       ]),
       listRestaurantSpecialPayoutInvoices: jest.fn().mockResolvedValue([]),
-      listRestaurantMonthlyPayoutInvoices: jest.fn().mockResolvedValue([
-        {
-          snapshot: {
-            monthlyBilling: {
-              months: [
-                {
-                  month: '2026-09',
-                  commissionDeductedThisPayout: 20,
-                  monthlyFeeDeductedThisPayout: 20,
-                },
-              ],
-            },
-          },
-        },
-      ]),
+      listRestaurantMonthlyPayoutInvoices: jest.fn().mockResolvedValue([]),
       findRestaurantWalletAccount: jest.fn().mockResolvedValue({
-        balance: new Prisma.Decimal(500),
+        balance: new Prisma.Decimal('4059.00'),
         currency: 'EUR',
       }),
     };
-    const service = new PackagePlansService(repository as never);
+    const service = new PackagePlansService(repository as never, undefined, {
+      getDefaultCurrencyCode: jest.fn().mockResolvedValue('EUR'),
+    } as never);
 
-    await expect(
-      service.getRestaurantPayoutBalanceSummary(
-        'restaurant-1',
-        new Date('2026-09-08T12:00:00.000Z'),
-      ),
-    ).resolves.toMatchObject({
+    const result = await service.getRestaurantPayoutBalanceSummary(
+      'restaurant-1',
+      new Date('2026-09-29T12:00:00.000Z'),
+    );
+
+    expect(result).toMatchObject({
       billingMonth: '2026-09',
-      platformCommissionAmount: 25,
-      monthlyFeeAmount: 159,
-      monthlyFeeScheduledToDate: 79.5,
-      monthlyFeeDeductedBefore: 20,
-      monthlyFeeDeductedAmount: 59.5,
-      monthlyFeeDeductedThisMonth: 79.5,
-      monthlyFeeOutstandingAmount: 79.5,
-      restaurantPayoutAmount: 415.5,
-      currency: 'PKR',
+      platformHeldAmount: 4059,
+      restaurantTransactionFeeAmount: 160.05,
+      monthlyFeeAmount: 99,
+      monthlyFeeDeductedBefore: 0,
+      serviceFeeNetAmount: 99,
+      serviceFeeAmount: 117.81,
+      serviceFeeDeductedNetAmount: 99,
+      serviceFeeDeductedAmount: 117.81,
+      serviceFeeTaxIncluded: true,
+      serviceFeeTaxRatePercentage: 19,
+      monthlyFeeDeductedThisMonth: 99,
+      totalDeductionsAmount: 277.86,
+      currentNetAmount: 3781.14,
+      restaurantPayoutAmount: 3781.14,
+      currency: 'EUR',
     });
+    expect(result).not.toHaveProperty('vatAmount');
+    expect(result).not.toHaveProperty('monthlyFeeVatAmount');
+    expect(result).not.toHaveProperty('monthlyFeeOutstandingAmount');
     expect(repository.listRestaurantWalletPayoutOrders).toHaveBeenCalledWith(
       'restaurant-1',
       {
@@ -976,7 +987,7 @@ describe('PackagePlansService', () => {
     ).toHaveBeenCalledTimes(1);
   });
 
-  it('reduces provider-collected payout and commission after a refund', async () => {
+  it('reduces provider-collected payout after a refund', async () => {
     const repository = {
       findRestaurantPayoutScope: jest.fn().mockResolvedValue({
         id: 'restaurant-1',
@@ -1028,9 +1039,7 @@ describe('PackagePlansService', () => {
     ).resolves.toMatchObject({
       totalOrderAmount: 60,
       platformCollectedAmount: 60,
-      platformCommissionAmount: 3,
-      vatAmount: 0.45,
-      restaurantPayoutAmount: 56.55,
+      restaurantPayoutAmount: 60,
     });
   });
 
@@ -1492,9 +1501,9 @@ describe('PackagePlansService', () => {
       totals: {
         ordersCount: 1,
         grossAmount: 1000,
-        platformCommissionAmount: 50,
-        vatPercentage: 15,
-        vatAmount: 7.5,
+        platformCommissionNetAmount: 50,
+        platformCommissionAmount: 57.5,
+        taxRatePercentage: 15,
         restaurantPayoutAmount: 942.5,
         currency: 'PKR',
       },
@@ -1557,8 +1566,8 @@ describe('PackagePlansService', () => {
     expect(result.data.totals).toMatchObject({
       totalOrderAmount: 324.1,
       grossAmount: 173.5,
-      platformCommissionAmount: 16.21,
-      vatAmount: 3.08,
+      platformCommissionNetAmount: 16.21,
+      platformCommissionAmount: 19.29,
       restaurantPayoutAmount: 154.21,
     });
   });
@@ -1781,7 +1790,7 @@ describe('PackagePlansService', () => {
       toDate: '2026-06-15T00:00:00.000Z',
     });
 
-    expect(result.data.totals.monthlyFeeDeductedAmount).toBe(59.5);
+    expect(result.data.totals.serviceFeeNetAmount).toBe(59.5);
     expect(result.data.totals.restaurantPayoutAmount).toBe(40.5);
     expect(result.data.monthlyBilling.months).toEqual([
       expect.objectContaining({
@@ -1790,7 +1799,6 @@ describe('PackagePlansService', () => {
         monthlyFeeDeductedBefore: 20,
         monthlyFeeDeductedThisPayout: 59.5,
         monthlyFeeDeductedThisMonth: 79.5,
-        monthlyFeeOutstandingAmount: 79.5,
       }),
     ]);
   });
@@ -1877,10 +1885,12 @@ describe('PackagePlansService', () => {
       toDate: '2026-07-01T00:00:00.000Z',
     });
 
-    expect(insufficient.data.totals.monthlyFeeDeductedAmount).toBe(10);
+    expect(insufficient.data.totals.serviceFeeNetAmount).toBe(10);
     expect(insufficient.data.totals.restaurantPayoutAmount).toBe(0);
-    expect(insufficient.data.totals.monthlyFeeOutstandingAmount).toBe(149);
-    expect(fifth.data.totals.monthlyFeeDeductedAmount).toBe(0);
+    expect(insufficient.data.totals).not.toHaveProperty(
+      'monthlyFeeOutstandingAmount',
+    );
+    expect(fifth.data.totals.serviceFeeNetAmount).toBe(0);
     expect(fifth.data.totals.restaurantPayoutAmount).toBe(100);
   });
 
@@ -2122,10 +2132,9 @@ describe('PackagePlansService', () => {
       'Commission This Payout',
       'Commission Month Total',
       'Commission Cap Left',
-      'Monthly Fee Deducted',
-      'Monthly Fee Outstanding',
+      'Service Fee - tax included',
       'Total Successful Order Amount:',
-      'Restaurant-paid Transaction Fees:',
+      'Restaurant-paid Transaction Fees - tax included:',
     ]) {
       expect(pdfText).toContain(requiredText);
     }
