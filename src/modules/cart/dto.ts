@@ -318,7 +318,11 @@ export class QuoteCartDto {
   @IsEnum(PaymentMethodEnum)
   paymentMethod?: PaymentMethodEnum;
 
-  @ApiPropertyOptional({ nullable: true })
+  @ApiPropertyOptional({
+    nullable: true,
+    description:
+      'Address used for quoting. When orderType is supplied, the quote is non-mutating. Without orderType, legacy clients retain address-persistence behavior.',
+  })
   @IsOptional()
   @IsString()
   deliveryAddressId?: string | null;
