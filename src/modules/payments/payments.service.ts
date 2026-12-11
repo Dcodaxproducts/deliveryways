@@ -1934,19 +1934,6 @@ export class PaymentsService {
     ).configurations;
     const stripeEnabled = payoutProviders.STRIPE?.enabled === true;
     const paypalEnabled = payoutProviders.PAYPAL?.enabled === true;
-    const currentPeriodNetContributionAmount =
-      balanceSummary.platformCollectedAmount === null ||
-      balanceSummary.commissionLiabilityAmount === null ||
-      balanceSummary.restaurantTransactionFeeAmount === null ||
-      balanceSummary.vatAmount === null
-        ? null
-        : Math.max(
-            balanceSummary.platformCollectedAmount -
-              balanceSummary.commissionLiabilityAmount -
-              balanceSummary.restaurantTransactionFeeAmount -
-              balanceSummary.vatAmount,
-            0,
-          );
     const carryForwardAvailableAmount =
       balanceSummary.priorPeriodEligiblePayoutAmount;
 
@@ -1959,7 +1946,6 @@ export class PaymentsService {
           accountCount: customerWalletExposure._count._all,
           totalBalance: Number(customerWalletExposure._sum.balance ?? 0),
         },
-        currentPeriodNetContributionAmount,
         currentPeriodEligiblePayoutAmount:
           balanceSummary.currentPeriodEligiblePayoutAmount,
         priorPeriodEligiblePayoutAmount:
@@ -2006,12 +1992,12 @@ export class PaymentsService {
                   ? null
                   : 'No approved and enabled Stripe payout configuration'),
         },
-        monthlyFee: {
-          configuredAmount: balanceSummary.monthlyFeeAmount,
-          scheduledToDateAmount: balanceSummary.monthlyFeeScheduledToDate,
+        serviceFee: {
+          configuredNetAmount: balanceSummary.monthlyFeeAmount,
+          deductedNetAmount: balanceSummary.serviceFeeDeductedNetAmount,
+          deductedGrossAmount: balanceSummary.serviceFeeDeductedAmount,
+          taxIncluded: balanceSummary.serviceFeeTaxIncluded,
           deductedThisMonthAmount: balanceSummary.monthlyFeeDeductedThisMonth,
-          dueNextPayoutAmount: balanceSummary.monthlyFeeDeductedAmount,
-          outstandingAmount: balanceSummary.monthlyFeeOutstandingAmount,
         },
         transactions: transactions.map((item) => ({
           ...item,
@@ -5018,34 +5004,35 @@ export class PaymentsService {
       Prisma.Decimal.min(normalizedLedgerBalance, calculatedAvailablePayout),
       new Prisma.Decimal(0),
     ).toDecimalPlaces(2);
-    const billingPeriodSummary = payoutSummary?.billingPeriodSummary;
+    const payoutPeriodSummary = payoutSummary?.payoutPeriodSummary;
 
     return {
       ledgerBalance: Number(normalizedLedgerBalance),
-      totalOrderAmount: billingPeriodSummary?.totalOrderAmount ?? null,
+      totalOrderAmount: payoutPeriodSummary?.totalOrderAmount ?? null,
       platformCollectedAmount:
-        billingPeriodSummary?.platformCollectedAmount ?? null,
+        payoutPeriodSummary?.platformCollectedAmount ?? null,
+      platformHeldAmount: payoutPeriodSummary?.platformHeldAmount ?? null,
       grossCollectedAmount:
-        billingPeriodSummary?.platformCollectedAmount ?? null,
-      commissionLiabilityAmount:
-        billingPeriodSummary?.platformCommissionAmount ?? null,
+        payoutPeriodSummary?.platformCollectedAmount ?? null,
       restaurantTransactionFeeAmount:
-        billingPeriodSummary?.restaurantTransactionFeeAmount ?? null,
-      vatPercentage: payoutSummary?.vatPercentage ?? null,
-      vatAmount: billingPeriodSummary?.vatAmount ?? null,
+        payoutPeriodSummary?.restaurantTransactionFeeAmount ?? null,
+      restaurantTransactionFeesTaxIncluded:
+        payoutPeriodSummary?.restaurantTransactionFeesTaxIncluded ?? null,
       billingMonth: payoutSummary?.billingMonth ?? null,
-      billingPeriod: payoutSummary?.billingPeriod ?? null,
+      payoutPeriod: payoutSummary?.payoutPeriod ?? null,
       monthlyFeeAmount: payoutSummary?.monthlyFeeAmount ?? null,
-      monthlyFeeScheduledToDate:
-        payoutSummary?.monthlyFeeScheduledToDate ?? null,
       monthlyFeeDeductedBefore: payoutSummary?.monthlyFeeDeductedBefore ?? null,
-      monthlyFeeDeductedAmount: payoutSummary?.monthlyFeeDeductedAmount ?? null,
-      monthlyFeeVatAmount: payoutSummary?.monthlyFeeVatAmount ?? null,
+      serviceFeeNetAmount: payoutSummary?.serviceFeeNetAmount ?? null,
+      serviceFeeAmount: payoutSummary?.serviceFeeAmount ?? null,
+      serviceFeeDeductedNetAmount:
+        payoutSummary?.serviceFeeDeductedNetAmount ?? null,
+      serviceFeeDeductedAmount: payoutSummary?.serviceFeeDeductedAmount ?? null,
+      serviceFeeTaxIncluded: payoutSummary?.serviceFeeTaxIncluded ?? null,
+      serviceFeeTaxRatePercentage:
+        payoutSummary?.serviceFeeTaxRatePercentage ?? null,
       monthlyFeeDeductedThisMonth:
         payoutSummary?.monthlyFeeDeductedThisMonth ?? null,
-      monthlyFeeOutstandingAmount:
-        payoutSummary?.monthlyFeeOutstandingAmount ?? null,
-      previousPayoutAmount: billingPeriodSummary?.previousPayoutAmount ?? null,
+      previousPayoutAmount: payoutPeriodSummary?.previousPayoutAmount ?? null,
       priorPeriodEligiblePayoutAmount:
         payoutSummary?.priorPeriodEligiblePayoutAmount ?? null,
       currentPeriodEligiblePayoutAmount:
@@ -5055,6 +5042,9 @@ export class PaymentsService {
       availabilityLimitingReason:
         payoutSummary?.availabilityLimitingReason ?? null,
       totalDeductionsAmount: payoutSummary?.totalDeductionsAmount ?? null,
+      currentNetAmount: payoutSummary?.currentNetAmount ?? null,
+      reconciliationDifferenceAmount:
+        payoutSummary?.reconciliationDifferenceAmount ?? null,
       availablePayoutBalance: Number(availablePayoutBalance),
       activePlan: payoutSummary?.activePlan ?? null,
       payoutCycle: payoutSummary?.payoutCycle ?? null,
