@@ -1966,6 +1966,7 @@ export class PaymentsService {
         },
         availablePayout: balanceSummary.availablePayoutBalance,
         payoutCycle: balanceSummary.payoutCycle,
+        payoutTimezone: balanceSummary.payoutTimezone,
         nextPayoutAt: balanceSummary.nextPayoutAt,
         automaticPayout: {
           enabled: stripeEnabled && !paypalEnabled,
@@ -5045,6 +5046,7 @@ export class PaymentsService {
       availablePayoutBalance: Number(availablePayoutBalance),
       activePlan: payoutSummary?.activePlan ?? null,
       payoutCycle: payoutSummary?.payoutCycle ?? null,
+      payoutTimezone: payoutSummary?.payoutTimezone ?? null,
       nextPayoutAt: payoutSummary?.nextPayoutAt ?? null,
     };
   }

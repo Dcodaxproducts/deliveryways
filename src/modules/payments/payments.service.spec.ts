@@ -90,6 +90,7 @@ describe('PaymentsService', () => {
       restaurantPayoutAmount: number;
       currency: string;
       payoutCycle?: string | null;
+      payoutTimezone?: string | null;
       nextPayoutAt?: Date | null;
       activePlan?: {
         subscriptionId: string;
@@ -2213,6 +2214,7 @@ describe('PaymentsService', () => {
       restaurantPayoutAmount: 600,
       currency: 'EUR',
       payoutCycle: PackagePayoutCycle.WEEKLY,
+      payoutTimezone: 'Europe/Berlin',
       nextPayoutAt,
     });
     prisma.restaurant.findFirst.mockResolvedValue({
@@ -2270,6 +2272,7 @@ describe('PaymentsService', () => {
         limitingReason: 'LEDGER_BALANCE_LIMIT',
       },
       payoutCycle: PackagePayoutCycle.WEEKLY,
+      payoutTimezone: 'Europe/Berlin',
       nextPayoutAt,
       automaticPayout: {
         enabled: true,

@@ -878,3 +878,66 @@ describe('PackagePlansRepository monthly payout allocation', () => {
     });
   });
 });
+
+describe('PackagePlansRepository payout schedule anchors', () => {
+  it('records a manual cutoff without shifting the automatic anchor and retries idempotently', async () => {
+    const invoice = { id: 'invoice-1', snapshot: {} };
+    const generatedInvoice = {
+      findUnique: jest
+        .fn()
+        .mockResolvedValueOnce(null)
+        .mockResolvedValueOnce(invoice),
+      create: jest.fn().mockResolvedValue(invoice),
+    };
+    const scheduleUpdate = jest.fn().mockResolvedValue({ count: 1 });
+    const tx = {
+      generatedInvoice,
+      generatedInvoiceEvent: { create: jest.fn().mockResolvedValue({}) },
+      restaurantPayoutSchedule: { updateMany: scheduleUpdate },
+      payoutInvoiceEmailOutbox: {
+        findUnique: jest.fn().mockResolvedValue(null),
+      },
+    };
+    const repository = new PackagePlansRepository({
+      $transaction: jest.fn(
+        (callback: (client: typeof tx) => Promise<unknown>) => callback(tx),
+      ),
+    } as never);
+    const finalizedAt = new Date('2026-07-13T21:59:00.000Z');
+    const input = {
+      invoiceNumber: 'SPECIAL-1',
+      sourceKey: 'payout:special:restaurant-1:request-1',
+      tenantId: 'tenant-1',
+      restaurantId: 'restaurant-1',
+      subscriptionId: null,
+      periodFrom: new Date('2026-07-06T22:00:00.000Z'),
+      periodTo: finalizedAt,
+      currency: 'EUR',
+      totalAmount: new Prisma.Decimal(50),
+      snapshot: {} as Prisma.InputJsonValue,
+      actorId: 'admin-1',
+      lockToken: 'lock-1',
+      finalizedAt,
+      automaticPayoutEligible: false,
+      allocations: [],
+    };
+
+    await repository.finalizePayoutInvoice(input);
+    await repository.finalizePayoutInvoice(input);
+
+    expect(generatedInvoice.create).toHaveBeenCalledTimes(1);
+    const scheduleCalls = scheduleUpdate.mock.calls as unknown as Array<
+      [{ data: Record<string, unknown> }]
+    >;
+    expect(scheduleCalls[0]?.[0].data).toEqual({
+      eligibleFromAt: finalizedAt,
+      lockToken: null,
+      lockExpiresAt: null,
+    });
+    expect(scheduleCalls[0]?.[0].data).not.toHaveProperty('lastFinalizedAt');
+    expect(scheduleCalls[1]?.[0].data).toEqual({
+      lockToken: null,
+      lockExpiresAt: null,
+    });
+  });
+});
