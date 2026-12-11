@@ -9,5 +9,6 @@ grep -Fq 'Database not restored automatically' "$S"
 grep -Fq 'postgres redis realtime customer landing' "$S"
 grep -Fq 'docker cp "$c:/app/.next"' "$S"
 ! grep -Fq 'docker export' "$S"
+! grep -Eq 'run .*--no-build' "$S"
 ! grep -Eq 'docker (system )?prune|docker image prune|docker volume prune' "$S"
 echo 'guarded Development release static tests passed'
