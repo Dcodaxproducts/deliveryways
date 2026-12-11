@@ -324,7 +324,7 @@ export class CartService {
     const nextDeliveryAddressId = await this.resolveUpdatedDeliveryAddressId(
       cart,
       customerId,
-      undefined,
+      dto.deliveryAddressId,
       nextOrderType,
     );
 
@@ -347,7 +347,7 @@ export class CartService {
           : undefined,
       customerNote: this.resolveCartNoteUpdate(dto),
       deliveryAddress:
-        dto.orderType !== undefined
+        dto.orderType !== undefined || dto.deliveryAddressId !== undefined
           ? nextDeliveryAddressId
             ? { connect: { id: nextDeliveryAddressId } }
             : { disconnect: true }

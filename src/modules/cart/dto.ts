@@ -202,6 +202,11 @@ export class UpdateCartDealDto {
 }
 
 export class UpdateCartDto {
+  @ApiPropertyOptional({ nullable: true })
+  @IsOptional()
+  @IsString()
+  deliveryAddressId?: string | null;
+
   @ApiPropertyOptional({ enum: OrderTypeEnum })
   @IsOptional()
   @IsEnum(OrderTypeEnum)

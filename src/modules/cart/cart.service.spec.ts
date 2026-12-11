@@ -6542,6 +6542,58 @@ describe('CartService', () => {
     );
   });
 
+  it('atomically commits delivery order type and selected address', async () => {
+    const { service, cartRepository, profilesRepository } = makeService();
+    const cart = {
+      id: 'cart-1',
+      tenantId: 'tenant-1',
+      restaurantId: 'restaurant-1',
+      branchId: 'branch-1',
+      customerId: 'customer-1',
+      orderType: 'TAKEAWAY',
+      deliveryAddressId: null,
+      couponCode: null,
+      paymentMethod: null,
+      orderTime: null,
+      customerNote: null,
+      createdAt: new Date(),
+      updatedAt: new Date(),
+      items: [],
+    };
+    cartRepository.findByCustomerId
+      .mockResolvedValueOnce(cart)
+      .mockResolvedValueOnce({
+        ...cart,
+        orderType: 'DELIVERY',
+        deliveryAddressId: 'address-2',
+      });
+    cartRepository.findOwnedAddress.mockResolvedValue({ id: 'address-2' });
+    cartRepository.findMenuItemsForResponse.mockResolvedValue([]);
+    profilesRepository.findByUserId.mockResolvedValue({ metadata: {} });
+
+    await service.updateCart(
+      {
+        uid: 'customer-1',
+        tid: 'tenant-1',
+        rid: 'restaurant-1',
+        role: UserRoleEnum.CUSTOMER,
+      },
+      {
+        orderType: OrderTypeEnum.DELIVERY,
+        deliveryAddressId: 'address-2',
+      },
+    );
+
+    expect(cartRepository.update).toHaveBeenCalledTimes(1);
+    expect(cartRepository.update).toHaveBeenCalledWith(
+      'cart-1',
+      expect.objectContaining({
+        orderType: OrderTypeEnum.DELIVERY,
+        deliveryAddress: { connect: { id: 'address-2' } },
+      }),
+    );
+  });
+
   it('persists explicit deliveryAddressId from cart quote payload before quoting', async () => {
     const { service, cartRepository, profilesRepository, ordersService } =
       makeService();
