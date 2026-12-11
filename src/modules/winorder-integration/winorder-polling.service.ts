@@ -132,13 +132,11 @@ export class WinOrderPollingService {
       if (item.dealId) {
         if (emittedDeals.has(item.dealId)) return [];
         emittedDeals.add(item.dealId);
-        return [
-          this.toDealArticle(
-            item.dealId,
-            dealItemsById.get(item.dealId) ?? [item],
-            catalogMappings,
-          ),
-        ];
+        return this.toDealArticles(
+          item.dealId,
+          dealItemsById.get(item.dealId) ?? [item],
+          catalogMappings,
+        );
       }
 
       return [this.toStandardArticle(item, catalogMappings)];
@@ -228,7 +226,7 @@ export class WinOrderPollingService {
     };
   }
 
-  private toDealArticle(
+  private toDealArticles(
     dealId: string,
     items: IntegrationOrderItem[],
     catalogMappings: Map<string, CatalogMapping>,
@@ -257,14 +255,23 @@ export class WinOrderPollingService {
           .filter(Boolean)
           .join(' · '),
         Count: item.quantity,
-        Price: item.unitPrice,
-        Comment: item.note ?? undefined,
+        Price: 0,
+        Comment: [
+          `Preisanteil: ${item.unitPrice.toFixed(2)}`,
+          item.depositAmount > 0
+            ? `Pfand: ${item.depositAmount.toFixed(2)}`
+            : null,
+          item.taxPercentage !== null ? `MwSt.: ${item.taxPercentage}%` : null,
+          item.note,
+        ]
+          .filter((value): value is string => Boolean(value))
+          .join('; '),
       };
       return [product, ...this.optionSubArticles(item, catalogMappings, false)];
     });
 
-    return {
-      ArticleNo: dealMapping?.externalArticleNo ?? undefined,
+    const parent = {
+      ArticleNo: undefined,
       ArticleName: `DEAL: ${dealName}${quantity ? ` × ${quantity}` : ''}`,
       ArticleSize: undefined,
       Count: 1,
@@ -277,6 +284,13 @@ export class WinOrderPollingService {
           : 'Legacy-Bestellung: Deal-Zuordnung vorhanden, Gesamtpreis-Snapshot fehlt',
       SubArticleList: { SubArticle: selections },
     };
+    // WinOrder's verified fiscal fields (Tax and Deposit) belong to top-level
+    // Article rows. Keep exact matched accounting rows beside the grouped,
+    // zero-priced display parent so mixed VAT and deposits remain lossless.
+    const accountingLines = items.map((item) =>
+      this.toStandardArticle(item, catalogMappings),
+    );
+    return [parent, ...accountingLines];
   }
 
   private itemMapping(

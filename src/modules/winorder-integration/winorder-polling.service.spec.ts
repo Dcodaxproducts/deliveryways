@@ -578,17 +578,24 @@ describe('WinOrderPollingService', () => {
     async () => {
       const dealOrder: IntegrationOrder = {
         ...order,
+        subtotal: 16.5,
+        taxAmount: 1.64,
+        discountAmount: 1.5,
+        totalAmount: 18,
         serviceChargeAmount: 0,
         items: [
           {
             ...order.items[0],
+            quantity: 2,
             unitPrice: 6,
-            lineTotal: 6,
+            depositAmount: 0.25,
+            lineTotal: 12.5,
+            taxPercentage: 7,
             dealId: 'deal-1',
             dealName: 'Family Feast',
             dealQuantity: 1,
-            dealUnitPrice: 10,
-            dealTotal: 10,
+            dealUnitPrice: 16.5,
+            dealTotal: 16.5,
             dealSnapshotComplete: true,
             note: 'Well done',
             modifiers: [
@@ -599,6 +606,14 @@ describe('WinOrderPollingService', () => {
                 unitPrice: 1,
                 includedQuantity: 1,
                 chargedQuantity: 1,
+              },
+              {
+                modifierId: 'sauce',
+                name: 'Süße Soße',
+                quantity: 1,
+                unitPrice: 0,
+                includedQuantity: 1,
+                chargedQuantity: 0,
               },
             ],
             sections: [
@@ -618,11 +633,12 @@ describe('WinOrderPollingService', () => {
             variationName: 'Groß',
             unitPrice: 4,
             lineTotal: 4,
+            taxPercentage: 19,
             dealId: 'deal-1',
             dealName: 'Family Feast',
             dealQuantity: 1,
-            dealUnitPrice: 10,
-            dealTotal: 10,
+            dealUnitPrice: 16.5,
+            dealTotal: 16.5,
             dealSnapshotComplete: true,
           },
         ],
@@ -658,6 +674,12 @@ describe('WinOrderPollingService', () => {
               externalArticleNo: 'M1',
               externalArticleName: 'Extra Käse',
             },
+            {
+              mappingType: WinOrderCatalogMappingType.MODIFIER,
+              localKey: 'modifier:sauce',
+              externalArticleNo: 'M2',
+              externalArticleName: 'Süße Soße',
+            },
           ],
           paymentMappings: [],
         }),
@@ -675,9 +697,20 @@ describe('WinOrderPollingService', () => {
 
       const result = await service.getNewOrders(machine);
       const payload = result.OrderList.Order[0] as {
+        AddInfo: {
+          DeliverLumpSum: number;
+          DiscountValue: number;
+          Tip: number;
+          Total: number;
+        };
         ArticleList: {
           Article: Array<{
             ArticleName: string;
+            ArticleNo?: string;
+            Count: number;
+            Price: number;
+            Tax?: number;
+            Deposit?: number;
             SubArticleList?: {
               SubArticle: Array<{
                 ArticleNo?: string;
@@ -690,30 +723,38 @@ describe('WinOrderPollingService', () => {
           }>;
         };
       };
-      const [deal] = payload.ArticleList.Article;
+      const [deal, pizzaAccounting, burgerAccounting] =
+        payload.ArticleList.Article;
 
       expect(deal).toEqual(
         expect.objectContaining({
-          ArticleNo: 'PKG-1',
+          ArticleNo: undefined,
           ArticleName: 'DEAL: Familienpaket × 1',
           Price: 0,
           Comment:
-            'Deal-Gesamtpreis: 10.00; Auswahl und Preise siehe Unterartikel',
+            'Deal-Gesamtpreis: 16.50; Auswahl und Preise siehe Unterartikel',
         }),
       );
       expect(deal.SubArticleList?.SubArticle).toEqual([
         {
           ArticleNo: 'P1',
           ArticleName: 'Pizza',
-          Comment: 'Well done',
-          Count: 1,
-          Price: 6,
+          Comment: 'Preisanteil: 6.00; Pfand: 0.25; MwSt.: 7%; Well done',
+          Count: 2,
+          Price: 0,
         },
         {
           ArticleNo: 'M1',
           ArticleName: 'Extra Käse',
           Comment: 'Aufpreis 1.00',
           Count: 2,
+          Price: 0,
+        },
+        {
+          ArticleNo: 'M2',
+          ArticleName: 'Süße Soße',
+          Comment: 'Im Deal enthalten',
+          Count: 1,
           Price: 0,
         },
         {
@@ -725,19 +766,56 @@ describe('WinOrderPollingService', () => {
         {
           ArticleNo: 'B1',
           ArticleName: 'Burger · Groß',
-          Comment: undefined,
+          Comment: 'Preisanteil: 4.00; MwSt.: 19%',
           Count: 1,
-          Price: 4,
+          Price: 0,
         },
       ]);
-      expect(payload.ArticleList.Article).toHaveLength(1);
+      expect(payload.ArticleList.Article).toHaveLength(3);
+      expect(pizzaAccounting).toEqual(
+        expect.objectContaining({
+          ArticleNo: 'P1',
+          ArticleName: 'Pizza',
+          Count: 2,
+          Price: 6,
+          Tax: 7,
+          Deposit: 0.25,
+        }),
+      );
+      expect(burgerAccounting).toEqual(
+        expect.objectContaining({
+          ArticleNo: 'B1',
+          ArticleName: 'Burger',
+          Count: 1,
+          Price: 4,
+          Tax: 19,
+          Deposit: undefined,
+        }),
+      );
+
+      const accountingTotal = payload.ArticleList.Article.reduce(
+        (sum, article) =>
+          sum + (article.Price + Number(article.Deposit ?? 0)) * article.Count,
+        0,
+      );
+      const exportedVat = payload.ArticleList.Article.reduce(
+        (sum, article) =>
+          sum +
+          (article.Price + Number(article.Deposit ?? 0)) *
+            article.Count *
+            (Number(article.Tax ?? 0) / 100),
+        0,
+      );
+      expect(accountingTotal).toBe(dealOrder.subtotal);
+      expect(Number(exportedVat.toFixed(2))).toBe(dealOrder.taxAmount);
       expect(
-        (deal.SubArticleList?.SubArticle ?? []).reduce(
-          (sum, selection) =>
-            sum + Number(selection.Price ?? 0) * Number(selection.Count ?? 0),
-          0,
-        ),
-      ).toBe(10);
+        accountingTotal +
+          payload.AddInfo.DeliverLumpSum -
+          payload.AddInfo.DiscountValue,
+      ).toBe(payload.AddInfo.Total);
+      expect(payload.AddInfo.Total + payload.AddInfo.Tip).toBe(
+        dealOrder.totalAmount,
+      );
       expect(exports.markFailed).not.toHaveBeenCalled();
     },
   );
