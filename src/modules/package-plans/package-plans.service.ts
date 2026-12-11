@@ -1039,9 +1039,17 @@ export class PackagePlansService {
         restaurantTransactionFeeAmount.toDecimalPlaces(2),
       ),
       restaurantTransactionFeesTaxIncluded: true,
+      /** @deprecated Use serviceFeeDeductedAmount. */
+      platformCommissionAmount: Number(grossServiceFeeAmount),
+      /** @deprecated VAT is included in serviceFeeDeductedAmount. */
+      vatPercentage: Number(vatPercentage),
+      /** @deprecated VAT is no longer deducted as a separate line item. */
+      vatAmount: 0,
       previousPayoutAmount: Number(previousPayoutAmount),
       billingMonth: currentBillingMonth,
       payoutPeriod: billingPeriod,
+      /** @deprecated Use payoutPeriod. */
+      billingPeriod,
       priorPeriodEligiblePayoutAmount: Number(priorPeriodEligiblePayoutAmount),
       currentPeriodEligiblePayoutAmount: Number(
         currentPeriodEligiblePayoutAmount,
@@ -1065,6 +1073,22 @@ export class PackagePlansService {
           billingPeriodTransactionFeeAmount,
         ),
         restaurantTransactionFeesTaxIncluded: true,
+        /** @deprecated Use serviceFeeDeductedAmount on the parent summary. */
+        platformCommissionAmount: Number(grossServiceFeeAmount),
+        /** @deprecated VAT is included in the service fee. */
+        vatAmount: 0,
+        previousPayoutAmount: Number(billingPeriodPreviousPayoutAmount),
+      },
+      /** @deprecated Use payoutPeriodSummary. */
+      billingPeriodSummary: {
+        ordersCount: billingPeriodLineItems.length,
+        totalOrderAmount: Number(billingPeriodOrderAmount),
+        platformCollectedAmount: Number(billingPeriodPlatformCollectedAmount),
+        platformCommissionAmount: Number(grossServiceFeeAmount),
+        restaurantTransactionFeeAmount: Number(
+          billingPeriodTransactionFeeAmount,
+        ),
+        vatAmount: 0,
         previousPayoutAmount: Number(billingPeriodPreviousPayoutAmount),
       },
       monthlyFeeAmount: Number(monthlyFeeAmount),
@@ -1082,12 +1106,28 @@ export class PackagePlansService {
       serviceFeeTaxIncluded: true,
       serviceFeeTaxRatePercentage: Number(vatPercentage),
       monthlyFeeDeductedThisMonth: Number(monthlyFeeDeductedThisMonth),
+      /** @deprecated Service fees are deducted once in the current settlement. */
+      monthlyFeeScheduledToDate: Number(monthlyFeeAmount),
+      /** @deprecated Use serviceFeeDeductedAmount. */
+      monthlyFeeDeductedAmount: 0,
+      /** @deprecated VAT is included in the service fee. */
+      monthlyFeeVatAmount: 0,
+      /** @deprecated No fee is deferred to a future payout. */
+      monthlyFeeOutstandingAmount: 0,
+      /** @deprecated No fee is deferred to a future payout. */
+      monthlyFeeDueNextPayoutAmount: 0,
+      /** @deprecated No fee is deferred to a future payout. */
+      monthlyFee: { dueNextPayoutAmount: 0 },
       totalDeductionsAmount: Number(totalDeductionsAmount),
       ledgerBalance: Number(ledgerBalance),
       calculatedRestaurantPayoutAmount: Number(
         calculatedRestaurantPayoutAmount,
       ),
       currentNetAmount: Number(calculatedRestaurantPayoutAmount),
+      /** @deprecated Use currentNetAmount. */
+      currentPeriodNetContributionAmount: Number(
+        calculatedRestaurantPayoutAmount,
+      ),
       reconciliationDifferenceAmount: 0,
       restaurantPayoutAmount: Number(restaurantPayoutAmount.toDecimalPlaces(2)),
       payoutCycle: plan?.payoutCycle ?? null,
