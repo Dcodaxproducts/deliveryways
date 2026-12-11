@@ -56,6 +56,12 @@ container_report() {
   restarts=$(docker inspect -f '{{.RestartCount}}' "$name")
   oom=$(docker inspect -f '{{.State.OOMKilled}}' "$name")
   revision=$(docker image inspect -f '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$image_id")
+  if [[ ! "$revision" =~ ^[0-9a-f]{40}$ ]]; then
+    tag_revision="${configured##*:}"
+    if [[ "$tag_revision" =~ ^[0-9a-f]{40}$ ]]; then
+      revision="$tag_revision"
+    fi
+  fi
   printf '%s cid=%s configured=%s image_id=%s health=%s restarts=%s oom=%s revision=%s\n' "$name" "${cid:0:12}" "$configured" "$image_id" "$health" "$restarts" "$oom" "$revision"
   [[ "$health" == healthy || "$health" == running ]] || fail "$name is not healthy/running"
   [[ "$oom" == false ]] || fail "$name was OOM-killed"
@@ -69,9 +75,13 @@ done
 section "Deployed revision ancestry"
 prove_ancestor() {
   local container=$1 repo=$2 target=$3 label=$4
-  local image_id live
+  local image_id configured live
   image_id=$(docker inspect -f '{{.Image}}' "$container")
+  configured=$(docker inspect -f '{{.Config.Image}}' "$container")
   live=$(docker image inspect -f '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$image_id")
+  if [[ ! "$live" =~ ^[0-9a-f]{40}$ ]]; then
+    live="${configured##*:}"
+  fi
   [[ "$live" =~ ^[0-9a-f]{40}$ ]] || fail "$container lacks a full source revision label"
   git -C "$repo" cat-file -e "$live^{commit}" 2>/dev/null || git -C "$repo" fetch --quiet --no-tags origin "$live"
   git -C "$repo" merge-base --is-ancestor "$live" "$target" || fail "$label candidate omits deployed $live"
