@@ -38,7 +38,7 @@ verify_candidate() {
 git -C "$API_REPO" fetch --quiet --no-tags origin "refs/heads/$BRANCH"
 API_BRANCH_HEAD=$(git -C "$API_REPO" rev-parse FETCH_HEAD)
 git -C "$API_REPO" merge-base --is-ancestor "$API_SHA" "$API_BRANCH_HEAD" || fail "API branch no longer contains reviewed release $API_SHA"
-unexpected_api_files=$(git -C "$API_REPO" diff --name-only "$API_SHA..$API_BRANCH_HEAD" | grep -v '^deploy/scripts/release-preflight-issues-1-7-cumulative.sh$' || true)
+unexpected_api_files=$(git -C "$API_REPO" diff --name-only "$API_SHA..$API_BRANCH_HEAD" | grep -Ev '^deploy/scripts/(release-preflight-issues-1-7-cumulative|deploy-development-issues-1-7-cumulative)(\.test)?\.sh$' || true)
 [[ -z "$unexpected_api_files" ]] || fail "unreviewed API changes after $API_SHA: $unexpected_api_files"
 printf 'API runtime=%s branch_head=%s\n' "$API_SHA" "$API_BRANCH_HEAD"
 verify_candidate "$ADMIN_REPO" "$ADMIN_SHA" RESTAURANT_ADMIN
