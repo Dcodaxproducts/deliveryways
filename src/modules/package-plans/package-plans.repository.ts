@@ -1949,43 +1949,53 @@ export class PackagePlansRepository {
     now: Date;
     lockExpiresAt: Date;
   }) {
-    return this.prisma.$transaction(
-      async (tx) => {
-        const restaurant = await tx.restaurant.findUnique({
-          where: { id: input.restaurantId },
-          select: { tenantId: true },
-        });
-        if (!restaurant) {
-          throw new WalletSettlementConflictError('Restaurant not found');
-        }
-        await tx.restaurantPayoutSchedule.upsert({
-          where: { restaurantId: input.restaurantId },
-          create: {
-            restaurantId: input.restaurantId,
-            tenantId: restaurant.tenantId,
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      try {
+        return await this.prisma.$transaction(
+          async (tx) => {
+            const restaurant = await tx.restaurant.findUnique({
+              where: { id: input.restaurantId },
+              select: { tenantId: true },
+            });
+            if (!restaurant) {
+              throw new WalletSettlementConflictError('Restaurant not found');
+            }
+            await tx.restaurantPayoutSchedule.upsert({
+              where: { restaurantId: input.restaurantId },
+              create: {
+                restaurantId: input.restaurantId,
+                tenantId: restaurant.tenantId,
+              },
+              update: { tenantId: restaurant.tenantId },
+            });
+            const claimed = await tx.restaurantPayoutSchedule.updateMany({
+              where: {
+                restaurantId: input.restaurantId,
+                OR: [
+                  { lockToken: null },
+                  { lockExpiresAt: null },
+                  { lockExpiresAt: { lte: input.now } },
+                ],
+              },
+              data: {
+                lockToken: input.lockToken,
+                lockExpiresAt: input.lockExpiresAt,
+              },
+            });
+            if (claimed.count === 0) return null;
+            return tx.restaurantPayoutSchedule.findUniqueOrThrow({
+              where: { restaurantId: input.restaurantId },
+            });
           },
-          update: { tenantId: restaurant.tenantId },
-        });
-        const claimed = await tx.restaurantPayoutSchedule.updateMany({
-          where: {
-            restaurantId: input.restaurantId,
-            OR: [
-              { lockToken: null },
-              { lockExpiresAt: null },
-              { lockExpiresAt: { lte: input.now } },
-            ],
-          },
-          data: {
-            lockToken: input.lockToken,
-            lockExpiresAt: input.lockExpiresAt,
-          },
-        });
-        if (claimed.count === 0) return null;
-        return tx.restaurantPayoutSchedule.findUniqueOrThrow({
-          where: { restaurantId: input.restaurantId },
-        });
-      },
-      { isolationLevel: Prisma.TransactionIsolationLevel.Serializable },
+          { isolationLevel: Prisma.TransactionIsolationLevel.Serializable },
+        );
+      } catch (error) {
+        if (attempt < 2 && this.isPrismaError(error, 'P2034')) continue;
+        throw error;
+      }
+    }
+    throw new WalletSettlementConflictError(
+      'Payout schedule changed during lock acquisition',
     );
   }
 
