@@ -842,6 +842,12 @@ describe('PackagePlansService', () => {
       grossAmount: 1060,
       restaurantTransactionFeeAmount: 10,
       restaurantTransactionFeesTaxIncluded: true,
+      platformCommissionAmount: 0,
+      vatPercentage: 15,
+      vatAmount: 0,
+      monthlyFeeVatAmount: 0,
+      monthlyFeeOutstandingAmount: 0,
+      currentPeriodNetContributionAmount: 1050,
       totalDeductionsAmount: 10,
       currentNetAmount: 1050,
       reconciliationDifferenceAmount: 0,
@@ -860,10 +866,7 @@ describe('PackagePlansService', () => {
         payoutCycle: PackagePayoutCycle.WEEKLY,
       },
     });
-    expect(result).not.toHaveProperty('vatAmount');
-    expect(result).not.toHaveProperty('monthlyFeeVatAmount');
-    expect(result).not.toHaveProperty('monthlyFeeOutstandingAmount');
-    expect(result).not.toHaveProperty('billingPeriod');
+    expect(result.billingPeriod).toEqual(result.payoutPeriod);
   });
 
   it('reconciles successful order totals to cents', async () => {
@@ -1053,6 +1056,9 @@ describe('PackagePlansService', () => {
       billingMonth: '2026-09',
       platformHeldAmount: 4059,
       restaurantTransactionFeeAmount: 160.05,
+      platformCommissionAmount: 117.81,
+      vatPercentage: 19,
+      vatAmount: 0,
       monthlyFeeAmount: 99,
       monthlyFeeDeductedBefore: 0,
       serviceFeeNetAmount: 99,
@@ -1062,14 +1068,25 @@ describe('PackagePlansService', () => {
       serviceFeeTaxIncluded: true,
       serviceFeeTaxRatePercentage: 19,
       monthlyFeeDeductedThisMonth: 99,
+      monthlyFeeDeductedAmount: 0,
+      monthlyFeeVatAmount: 0,
+      monthlyFeeOutstandingAmount: 0,
+      monthlyFeeDueNextPayoutAmount: 0,
+      monthlyFee: { dueNextPayoutAmount: 0 },
       totalDeductionsAmount: 277.86,
       currentNetAmount: 3781.14,
+      currentPeriodNetContributionAmount: 3781.14,
       restaurantPayoutAmount: 3781.14,
       currency: 'EUR',
     });
-    expect(result).not.toHaveProperty('vatAmount');
-    expect(result).not.toHaveProperty('monthlyFeeVatAmount');
-    expect(result).not.toHaveProperty('monthlyFeeOutstandingAmount');
+    expect(result.billingPeriod).toEqual(result.payoutPeriod);
+    expect(result.billingPeriodSummary).toEqual(
+      expect.objectContaining({
+        platformCommissionAmount: 117.81,
+        restaurantTransactionFeeAmount: 160.05,
+        vatAmount: 0,
+      }),
+    );
     expect(repository.listRestaurantWalletPayoutOrders).toHaveBeenCalledWith(
       'restaurant-1',
       {

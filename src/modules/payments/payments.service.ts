@@ -5119,8 +5119,22 @@ export class PaymentsService {
         payoutPeriodSummary?.restaurantTransactionFeeAmount ?? null,
       restaurantTransactionFeesTaxIncluded:
         payoutPeriodSummary?.restaurantTransactionFeesTaxIncluded ?? null,
+      /** @deprecated Use serviceFeeDeductedAmount. */
+      commissionLiabilityAmount:
+        payoutSummary?.serviceFeeDeductedAmount ?? null,
+      /** @deprecated Use serviceFeeDeductedNetAmount. */
+      commissionLiabilityNetAmount:
+        payoutSummary?.serviceFeeDeductedNetAmount ?? null,
+      /** @deprecated The compatibility amount already includes VAT. */
+      commissionTaxIncluded: payoutSummary?.serviceFeeTaxIncluded ?? null,
+      /** @deprecated VAT is included in the service fee. */
+      vatPercentage: payoutSummary?.serviceFeeTaxRatePercentage ?? null,
+      /** @deprecated VAT is no longer a separate deduction. */
+      vatAmount: 0,
       billingMonth: payoutSummary?.billingMonth ?? null,
       payoutPeriod: payoutSummary?.payoutPeriod ?? null,
+      /** @deprecated Use payoutPeriod. */
+      billingPeriod: payoutSummary?.payoutPeriod ?? null,
       monthlyFeeAmount: payoutSummary?.monthlyFeeAmount ?? null,
       monthlyFeeDeductedBefore: payoutSummary?.monthlyFeeDeductedBefore ?? null,
       serviceFeeNetAmount: payoutSummary?.serviceFeeNetAmount ?? null,
@@ -5133,6 +5147,18 @@ export class PaymentsService {
         payoutSummary?.serviceFeeTaxRatePercentage ?? null,
       monthlyFeeDeductedThisMonth:
         payoutSummary?.monthlyFeeDeductedThisMonth ?? null,
+      /** @deprecated Service fees are represented by serviceFee* fields. */
+      monthlyFeeScheduledToDate: payoutSummary?.monthlyFeeAmount ?? null,
+      /** @deprecated Use serviceFeeDeductedAmount. */
+      monthlyFeeDeductedAmount: 0,
+      /** @deprecated VAT is included in the service fee. */
+      monthlyFeeVatAmount: 0,
+      /** @deprecated No fee is deferred to a future payout. */
+      monthlyFeeOutstandingAmount: 0,
+      /** @deprecated No fee is deferred to a future payout. */
+      monthlyFeeDueNextPayoutAmount: 0,
+      /** @deprecated No fee is deferred to a future payout. */
+      monthlyFee: { dueNextPayoutAmount: 0 },
       previousPayoutAmount: payoutPeriodSummary?.previousPayoutAmount ?? null,
       priorPeriodEligiblePayoutAmount:
         payoutSummary?.priorPeriodEligiblePayoutAmount ?? null,
@@ -5144,6 +5170,12 @@ export class PaymentsService {
         payoutSummary?.availabilityLimitingReason ?? null,
       totalDeductionsAmount: payoutSummary?.totalDeductionsAmount ?? null,
       currentNetAmount: payoutSummary?.currentNetAmount ?? null,
+      /** @deprecated Use currentNetAmount. */
+      currentPeriodNetContributionAmount:
+        payoutSummary?.currentNetAmount ?? null,
+      /** @deprecated Use priorPeriodEligiblePayoutAmount. */
+      carryForwardAvailableAmount:
+        payoutSummary?.priorPeriodEligiblePayoutAmount ?? null,
       reconciliationDifferenceAmount:
         payoutSummary?.reconciliationDifferenceAmount ?? null,
       availablePayoutBalance: Number(availablePayoutBalance),
