@@ -420,7 +420,7 @@ export class PackagePlansService {
     });
 
     return {
-      data,
+      data: this.toSubscriptionScheduleResponse(data),
       message: 'Tenant subscription assigned successfully',
     };
   }
@@ -434,7 +434,7 @@ export class PackagePlansService {
       await this.packagePlansRepository.listSubscriptions(query);
 
     return {
-      data: items,
+      data: items.map((item) => this.toSubscriptionScheduleResponse(item)),
       message: 'Tenant subscriptions fetched successfully',
       meta: buildPaginationMeta(query, total),
     };
@@ -493,7 +493,7 @@ export class PackagePlansService {
     });
 
     return {
-      data,
+      data: this.toSubscriptionScheduleResponse(data),
       message: 'Tenant subscription updated successfully',
     };
   }
@@ -758,7 +758,10 @@ export class PackagePlansService {
         restaurant.id,
       ) ?? Promise.resolve(null),
     ]);
-    const unsettledFrom = payoutSchedule?.lastFinalizedAt ?? new Date(0);
+    const unsettledFrom =
+      payoutSchedule?.eligibleFromAt ??
+      payoutSchedule?.lastFinalizedAt ??
+      new Date(0);
     const [orders, specialPayouts] = await Promise.all([
       this.listBoundedRestaurantWalletPayoutOrders(
         restaurant.id,
@@ -1567,7 +1570,9 @@ export class PackagePlansService {
       );
     }
     const periodFrom =
-      (dto.fromDate ? new Date(dto.fromDate) : schedule?.lastFinalizedAt) ??
+      (dto.fromDate
+        ? new Date(dto.fromDate)
+        : (schedule?.eligibleFromAt ?? schedule?.lastFinalizedAt)) ??
       (await this.resolveInitialManualPayoutStart(
         dto.restaurantId,
         boundaryTo,
@@ -1707,6 +1712,7 @@ export class PackagePlansService {
 
     const periodTo = new Date(input.paidAt.getTime() + 1);
     const periodFrom =
+      schedule?.eligibleFromAt ??
       schedule?.lastFinalizedAt ??
       (await this.resolveInitialManualPayoutStart(
         input.restaurantId,
@@ -1717,8 +1723,6 @@ export class PackagePlansService {
       'special',
       input.restaurantId,
       input.payoutRequestId,
-      periodFrom.toISOString(),
-      periodTo.toISOString(),
     ].join(':');
     if (
       await this.invoiceRecordsService.hasRecord?.(
@@ -1783,7 +1787,10 @@ export class PackagePlansService {
       ),
       issuedAt: input.paidAt,
       period: {
-        from: schedule?.lastFinalizedAt ?? invoice.period.from,
+        from:
+          schedule?.eligibleFromAt ??
+          schedule?.lastFinalizedAt ??
+          invoice.period.from,
         to: input.paidAt,
       },
       lineItems,
@@ -2190,9 +2197,17 @@ export class PackagePlansService {
           results.skipped += 1;
           continue;
         }
-        const period = schedule?.lastFinalizedAt
-          ? { from: schedule.lastFinalizedAt, to: nextAutomaticAt }
-          : fallbackPeriod;
+        const automaticPeriodFrom = schedule?.lastFinalizedAt
+          ? schedule.lastFinalizedAt
+          : fallbackPeriod.from;
+        const period = {
+          from:
+            schedule?.eligibleFromAt &&
+            schedule.eligibleFromAt > automaticPeriodFrom
+              ? schedule.eligibleFromAt
+              : automaticPeriodFrom,
+          to: nextAutomaticAt,
+        };
 
         try {
           const invoice = await this.buildWeeklyPayoutInvoice({
@@ -2202,15 +2217,16 @@ export class PackagePlansService {
           });
           const recipientEmail = invoice.restaurant.billingEmail;
           const sourceKey = this.buildWeeklyPayoutInvoiceSourceKey(invoice);
-          const hasPayoutActivity =
-            invoice.totals.ordersCount > 0 ||
-            invoice.totals.monthlyFeeDeductedAmount > 0;
+          const hasPayoutActivity = invoice.totals.restaurantPayoutAmount > 0;
 
           if (!hasPayoutActivity) {
             if (supportsScheduleLock) {
-              await this.packagePlansRepository.releaseRestaurantPayoutSchedule(
-                subscription.restaurantId,
-                lockToken,
+              await this.packagePlansRepository.finalizeRestaurantPayoutSchedule(
+                {
+                  restaurantId: subscription.restaurantId,
+                  lockToken,
+                  finalizedAt: period.to,
+                },
               );
             }
             results.skipped += 1;
@@ -4736,6 +4752,7 @@ export class PackagePlansService {
       invoice.packagePlan.billingInterval,
       invoice.servicePeriod.to,
       subscription.endsAt,
+      subscription.startsAt,
     );
     await this.packagePlansRepository.updateSubscription(
       invoice.subscriptionId,
@@ -6031,8 +6048,13 @@ export class PackagePlansService {
     billingInterval: BillingInterval,
     startsAt: Date,
     endsAt: Date | null,
+    billingAnchor = startsAt,
   ) {
-    const nextBillingAt = this.addBillingInterval(startsAt, billingInterval);
+    const nextBillingAt = this.addBillingInterval(
+      startsAt,
+      billingInterval,
+      billingAnchor,
+    );
     return endsAt && endsAt < nextBillingAt ? new Date(endsAt) : nextBillingAt;
   }
 
@@ -6042,17 +6064,29 @@ export class PackagePlansService {
     periodTo: Date,
   ) {
     let periodFrom = new Date(startsAt);
-    let nextBoundary = this.addBillingInterval(periodFrom, billingInterval);
+    let nextBoundary = this.addBillingInterval(
+      periodFrom,
+      billingInterval,
+      startsAt,
+    );
 
     while (nextBoundary < periodTo) {
       periodFrom = nextBoundary;
-      nextBoundary = this.addBillingInterval(periodFrom, billingInterval);
+      nextBoundary = this.addBillingInterval(
+        periodFrom,
+        billingInterval,
+        startsAt,
+      );
     }
 
     return periodFrom;
   }
 
-  private addBillingInterval(date: Date, billingInterval: BillingInterval) {
+  private addBillingInterval(
+    date: Date,
+    billingInterval: BillingInterval,
+    billingAnchor = date,
+  ) {
     const boundary = new Date(date);
 
     switch (billingInterval) {
@@ -6070,11 +6104,38 @@ export class PackagePlansService {
         break;
       case BillingInterval.MONTHLY:
       default:
+        boundary.setUTCDate(1);
         boundary.setUTCMonth(boundary.getUTCMonth() + 1);
+        boundary.setUTCDate(
+          Math.min(
+            billingAnchor.getUTCDate(),
+            new Date(
+              Date.UTC(
+                boundary.getUTCFullYear(),
+                boundary.getUTCMonth() + 1,
+                0,
+              ),
+            ).getUTCDate(),
+          ),
+        );
         break;
     }
 
     return boundary;
+  }
+
+  private toSubscriptionScheduleResponse(
+    subscription: TenantSubscriptionDetails,
+  ) {
+    const snapshot = this.asSubscriptionPlanSnapshot(subscription.planSnapshot);
+    return {
+      ...subscription,
+      billingCycle:
+        snapshot.billingInterval ??
+        subscription.packagePlan?.billingInterval ??
+        BillingInterval.MONTHLY,
+      nextInvoiceAt: subscription.nextBillingAt,
+    };
   }
 
   private buildPlanSnapshot(plan: {

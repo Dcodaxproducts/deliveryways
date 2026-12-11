@@ -2394,6 +2394,7 @@ model RestaurantPayoutSchedule {
   restaurantId    String    @id @map("restaurant_id")
   tenantId        String    @map("tenant_id")
   lastFinalizedAt DateTime? @map("last_finalized_at") @db.Timestamptz
+  eligibleFromAt  DateTime? @map("eligible_from_at") @db.Timestamptz
   lockToken       String?   @unique @map("lock_token") @db.VarChar(64)
   lockExpiresAt   DateTime? @map("lock_expires_at") @db.Timestamptz
   createdAt       DateTime  @default(now()) @map("created_at") @db.Timestamptz
