@@ -635,6 +635,105 @@ describe('PackagePlansService', () => {
     );
   });
 
+  it('clamps a January 31 monthly cycle to February and restores the anchor in March', async () => {
+    const assignmentRepository = {
+      findTenantById: jest.fn().mockResolvedValue({ id: 'tenant-1' }),
+      findPlanById: jest
+        .fn()
+        .mockResolvedValue(
+          makePlan({ billingInterval: BillingInterval.MONTHLY }),
+        ),
+      findActiveSubscription: jest.fn().mockResolvedValue(null),
+      createSubscription: jest
+        .fn()
+        .mockImplementation((input: Prisma.TenantSubscriptionCreateInput) =>
+          Promise.resolve({
+            ...makeSubscription(),
+            startsAt: input.startsAt,
+            nextBillingAt: input.nextBillingAt,
+          }),
+        ),
+    };
+    const assignmentService = new PackagePlansService(
+      assignmentRepository as never,
+    );
+    await assignmentService.assignSubscription(superAdmin, {
+      tenantId: 'tenant-1',
+      packagePlanId: 'plan-1',
+      startsAt: '2027-01-31T23:30:00.000Z',
+    });
+    expect(assignmentRepository.createSubscription).toHaveBeenCalledWith(
+      expect.objectContaining({
+        nextBillingAt: new Date('2027-02-28T23:30:00.000Z'),
+      }),
+    );
+
+    const subscription = makeSubscription({
+      startsAt: new Date('2027-01-31T23:30:00.000Z'),
+      nextBillingAt: new Date('2027-02-28T23:30:00.000Z'),
+      planSnapshot: {
+        ...makeSubscription().planSnapshot,
+        billingInterval: BillingInterval.MONTHLY,
+      },
+    });
+    const repository = {
+      listDueSubscriptions: jest.fn().mockResolvedValue([subscription]),
+      findSubscriptionById: jest.fn().mockResolvedValue(subscription),
+      listPaidRestaurantOrders: jest.fn().mockResolvedValue([]),
+      settleSubscriptionInvoiceFromWallet: jest.fn().mockResolvedValue({
+        appliedAmount: new Prisma.Decimal(0),
+        balanceAfter: new Prisma.Decimal(0),
+        walletAccountId: 'restaurant-wallet-1',
+        walletTransactionId: null,
+      }),
+      updateSubscription: jest.fn().mockResolvedValue(subscription),
+    };
+    const service = new PackagePlansService(
+      repository as never,
+      { sendEmail: jest.fn().mockResolvedValue(undefined) } as never,
+      undefined,
+      {
+        hasEmailed: jest.fn().mockResolvedValue(false),
+        persist: jest.fn().mockResolvedValue({ id: 'invoice-record' }),
+      } as never,
+    );
+
+    await service.emailDueSubscriptionInvoices(
+      new Date('2027-03-01T00:00:00.000Z'),
+    );
+
+    expect(repository.updateSubscription).toHaveBeenCalledWith(
+      subscription.id,
+      { nextBillingAt: new Date('2027-03-31T23:30:00.000Z') },
+    );
+  });
+
+  it('exposes billingCycle and nextInvoiceAt without removing nextBillingAt', async () => {
+    const subscription = makeSubscription({
+      nextBillingAt: new Date('2027-02-28T23:30:00.000Z'),
+    });
+    const repository = {
+      listSubscriptions: jest.fn().mockResolvedValue({
+        items: [subscription],
+        total: 1,
+      }),
+    };
+    const service = new PackagePlansService(repository as never);
+
+    const result = await service.listSubscriptions(superAdmin, {
+      page: 1,
+      limit: 20,
+      sortBy: 'createdAt',
+      sortOrder: 'DESC',
+    });
+
+    expect(result.data[0]).toMatchObject({
+      billingCycle: BillingInterval.MONTHLY,
+      nextBillingAt: new Date('2027-02-28T23:30:00.000Z'),
+      nextInvoiceAt: new Date('2027-02-28T23:30:00.000Z'),
+    });
+  });
+
   it('rejects an invoice boundary outside the subscription period', async () => {
     const repository = {
       findTenantById: jest.fn().mockResolvedValue({ id: 'tenant-1' }),
@@ -3436,15 +3535,17 @@ describe('PackagePlansService', () => {
     expect(mailerService.sendEmail).toHaveBeenCalledTimes(1);
   });
 
-  it('waits a full local week after a manual payout and uses contiguous boundaries', async () => {
+  it('keeps the configured weekday after a manual payout immediately before the run', async () => {
     const subscription = makeCommissionOnlySubscription();
     const acquireRestaurantPayoutSchedule = jest
       .fn()
       .mockResolvedValueOnce({
-        lastFinalizedAt: new Date('2026-07-05T10:00:00.000Z'),
+        lastFinalizedAt: new Date('2026-07-06T22:00:00.000Z'),
+        eligibleFromAt: new Date('2026-07-13T21:59:00.000Z'),
       })
       .mockResolvedValueOnce({
-        lastFinalizedAt: new Date('2026-07-05T10:00:00.000Z'),
+        lastFinalizedAt: new Date('2026-07-06T22:00:00.000Z'),
+        eligibleFromAt: new Date('2026-07-13T21:59:00.000Z'),
       });
     const finalizedScheduleInputs: Array<{
       restaurantId: string;
@@ -3529,19 +3630,19 @@ describe('PackagePlansService', () => {
     expect(repository.listPaidRestaurantOrders).not.toHaveBeenCalled();
 
     await expect(
-      service.emailDuePayoutInvoices(new Date('2026-07-12T10:00:00.000Z')),
+      service.emailDuePayoutInvoices(new Date('2026-07-13T22:00:00.000Z')),
     ).resolves.toEqual({ sent: 1, skipped: 0 });
     expect(repository.listPaidRestaurantOrders).toHaveBeenCalledWith(
       'restaurant-1',
-      new Date('2026-07-05T10:00:00.000Z'),
-      new Date('2026-07-12T10:00:00.000Z'),
+      new Date('2026-07-13T21:59:00.000Z'),
+      new Date('2026-07-13T22:00:00.000Z'),
       true,
     );
     expect(finalizedScheduleInputs).toHaveLength(1);
     expect(finalizedScheduleInputs[0]?.restaurantId).toBe('restaurant-1');
     expect(typeof finalizedScheduleInputs[0]?.lockToken).toBe('string');
     expect(finalizedScheduleInputs[0]?.finalizedAt).toEqual(
-      new Date('2026-07-12T10:00:00.000Z'),
+      new Date('2026-07-13T22:00:00.000Z'),
     );
   });
 
@@ -3711,6 +3812,66 @@ describe('PackagePlansService', () => {
     expect(persistedInvoice.lineItems.map((item) => item.orderId)).toEqual([
       'order-new',
     ]);
+  });
+
+  it('skips a zero-balance automatic payout and advances only the scheduled boundary', async () => {
+    const subscription = makeSubscription({
+      planSnapshot: {
+        ...makeSubscription().planSnapshot,
+        planPrice: 0,
+        payoutCycle: PackagePayoutCycle.WEEKLY,
+      },
+    });
+    const finalizeRestaurantPayoutSchedule = jest
+      .fn()
+      .mockResolvedValue({ count: 1 });
+    const repository = {
+      listActiveRestaurantSubscriptionsForPayouts: jest
+        .fn()
+        .mockResolvedValue([subscription]),
+      findRestaurantPayoutScope: jest.fn().mockResolvedValue({
+        id: 'restaurant-1',
+        tenantId: 'tenant-1',
+        name: 'Pizza House',
+        slug: 'pizza-house',
+        supportContact: { email: 'support@pizza.test' },
+        settings: {
+          timezone: 'Europe/Berlin',
+          billing: { email: 'billing@pizza.test' },
+        },
+        tenant: { id: 'tenant-1', name: 'Tenant One', slug: 'tenant-one' },
+      }),
+      findActiveRestaurantSubscription: jest
+        .fn()
+        .mockResolvedValue(subscription),
+      listPaidRestaurantOrders: jest.fn().mockResolvedValue([]),
+      acquireRestaurantPayoutSchedule: jest.fn().mockResolvedValue({
+        lastFinalizedAt: new Date('2026-07-06T22:00:00.000Z'),
+        eligibleFromAt: new Date('2026-07-13T21:59:00.000Z'),
+      }),
+      finalizeRestaurantPayoutSchedule,
+      releaseRestaurantPayoutSchedule: jest
+        .fn()
+        .mockResolvedValue({ count: 1 }),
+    };
+    const persist = jest.fn();
+    const service = new PackagePlansService(
+      repository as never,
+      { sendEmail: jest.fn() } as never,
+      undefined,
+      { hasRecord: jest.fn(), persist } as never,
+    );
+
+    await expect(
+      service.emailDuePayoutInvoices(new Date('2026-07-13T22:00:00.000Z')),
+    ).resolves.toEqual({ sent: 0, skipped: 1 });
+    expect(persist).not.toHaveBeenCalled();
+    expect(finalizeRestaurantPayoutSchedule).toHaveBeenCalledWith(
+      expect.objectContaining({
+        restaurantId: 'restaurant-1',
+        finalizedAt: new Date('2026-07-13T22:00:00.000Z'),
+      }),
+    );
   });
 
   it('returns a finalized payout snapshot without rebuilding changed orders', async () => {
