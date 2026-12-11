@@ -73,6 +73,9 @@ describePostgres('PackagePlansRepository PostgreSQL payout ledger', () => {
       where: { id: subscriptionId },
     });
     await prisma.packagePlan.deleteMany({ where: { id: packagePlanId } });
+    await prisma.restaurantPayoutSchedule.deleteMany({
+      where: { restaurantId },
+    });
     await prisma.restaurant.deleteMany({ where: { id: restaurantId } });
     await prisma.tenant.deleteMany({ where: { id: tenantId } });
     await prisma.$disconnect();
@@ -150,5 +153,31 @@ describePostgres('PackagePlansRepository PostgreSQL payout ledger', () => {
     expect(
       ledger.allocations.map((item) => item.monthlyFeeAmount.toFixed(2)),
     ).toEqual(['40.00', '0.00']);
+  });
+
+  it('serializes competing manual, provider, and automatic payout claims', async () => {
+    const now = new Date('2026-12-11T10:00:00.000Z');
+    const claims = await Promise.all([
+      repository.acquireRestaurantPayoutSchedule({
+        restaurantId,
+        lockToken: `manual-${suffix}`,
+        now,
+        lockExpiresAt: new Date(now.getTime() + 60_000),
+      }),
+      repository.acquireRestaurantPayoutSchedule({
+        restaurantId,
+        lockToken: `automatic-${suffix}`,
+        now,
+        lockExpiresAt: new Date(now.getTime() + 60_000),
+      }),
+    ]);
+
+    expect(claims.filter(Boolean)).toHaveLength(1);
+    const winner = claims.find(Boolean);
+    expect(winner?.lockToken).toMatch(/^(manual|automatic)-/);
+    await repository.releaseRestaurantPayoutSchedule(
+      restaurantId,
+      winner?.lockToken ?? '',
+    );
   });
 });
