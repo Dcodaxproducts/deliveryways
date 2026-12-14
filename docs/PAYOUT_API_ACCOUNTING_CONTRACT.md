@@ -29,3 +29,32 @@ use the explicit `serviceFee*`, `currentNetAmount`, and payout-period fields.
 This contract changes presentation and settlement arithmetic only. It does not
 change payout scheduling, manual payout orchestration, database schema, or
 historical backfills.
+
+## Weekly payout preview semantics
+
+For weekly payout previews and newly persisted payout snapshots,
+`grossAmount` and its explicit alias `platformCollectedAmount` mean funds
+collected by DeliveryWay for the selected payout period. They are not total
+restaurant sales, because restaurant-collected orders are not held for payout.
+
+`platformCommissionAmount` is the tax-inclusive commission accrued for the
+period under the restaurant's monthly commission cap. It is billed separately
+and is not subtracted from this payout; `platformCommissionDeductedAmount` is
+therefore zero and `platformCommissionTreatment` is
+`BILLED_SEPARATELY_NOT_DEDUCTED`. This field must not be presented as a payout
+deduction or confused with the cumulative monthly commission fields under
+`monthlyBilling.months`.
+
+The payout deductions are the tax-inclusive
+`restaurantTransactionFeeAmount`, `serviceFeeAmount`, and
+`previousPayoutAmount`. `totalDeductionsAmount` is their sum, and the snapshot
+must reconcile exactly as follows:
+
+```text
+platformCollectedAmount - totalDeductionsAmount
+  = restaurantPayoutAmount + reconciliationDifferenceAmount
+```
+
+`restaurantTransactionFeesTaxIncluded` and `serviceFeeTaxIncluded` state the
+tax treatment without exposing a second tax amount to subtract. New line-item
+snapshots carry the same explicit deduction total and reconciliation difference.

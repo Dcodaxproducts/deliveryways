@@ -2173,6 +2173,165 @@ describe('PackagePlansService', () => {
     ).toBeCloseTo(1, 10);
   });
 
+  it('reconciles the exact American Corner weekly previews and combined fees', async () => {
+    const previewFor = async (input: {
+      grossAmount: string;
+      transactionFeeAmount: string;
+      commissionAmount: string;
+      fromDate: string;
+      toDate: string;
+    }) => {
+      const plan = makePlan({
+        billingModel: PackageBillingModel.COMMISSION,
+        planPrice: new Prisma.Decimal(0),
+        commissionType: PackageCommissionType.FIXED,
+        commissionFixedAmount: new Prisma.Decimal(input.commissionAmount),
+        commissionPercentage: new Prisma.Decimal(0),
+        commissionCapAmount: null,
+        vatPercentage: new Prisma.Decimal(0),
+        currency: 'EUR',
+      });
+      const subscription = makeSubscription({
+        planSnapshot: {
+          ...makeSubscription().planSnapshot,
+          billingModel: PackageBillingModel.COMMISSION,
+          planPrice: 0,
+          commissionType: PackageCommissionType.FIXED,
+          commissionFixedAmount: Number(input.commissionAmount),
+          commissionPercentage: 0,
+          commissionCapAmount: null,
+          vatPercentage: 0,
+          currency: 'EUR',
+        },
+        packagePlan: plan,
+      });
+      const paidAt = new Date(input.fromDate);
+      const repository = {
+        findRestaurantPayoutScope: jest.fn().mockResolvedValue({
+          id: 'restaurant-american-corner',
+          tenantId: 'tenant-1',
+          name: 'American Corner',
+          slug: 'american-corner',
+          supportContact: { email: 'support@american-corner.test' },
+          settings: { billing: { email: 'owner@american-corner.test' } },
+          tenant: { id: 'tenant-1', name: 'Tenant One', slug: 'tenant-one' },
+        }),
+        findActiveRestaurantSubscription: jest
+          .fn()
+          .mockResolvedValue(subscription),
+        listPaidRestaurantOrders: jest.fn().mockResolvedValue([
+          makePaidOrder({
+            id: `american-corner-${input.fromDate}`,
+            totalAmount: new Prisma.Decimal(input.grossAmount),
+            transactionFeeAmount: new Prisma.Decimal(
+              input.transactionFeeAmount,
+            ),
+            transactionFeePayer: PaymentFeePayer.RESTAURANT,
+            paidAt,
+            createdAt: paidAt,
+            transactions: [
+              {
+                ...makePaidOrder().transactions[0],
+                amount: new Prisma.Decimal(input.grossAmount),
+                currency: 'EUR',
+                processedAt: paidAt,
+              },
+            ],
+          }),
+        ]),
+      };
+      const globalSettingsService = {
+        getDefaultCurrencyCode: jest.fn().mockResolvedValue('EUR'),
+        getSettings: jest.fn().mockResolvedValue({ data: {} }),
+      };
+      const service = new PackagePlansService(
+        repository as never,
+        undefined,
+        globalSettingsService as never,
+      );
+
+      return service.getWeeklyPayoutInvoice(superAdmin, {
+        restaurantId: 'restaurant-american-corner',
+        fromDate: input.fromDate,
+        toDate: input.toDate,
+      });
+    };
+
+    const first = await previewFor({
+      grossAmount: '23.70',
+      transactionFeeAmount: '0.95',
+      commissionAmount: '0.22',
+      fromDate: '2026-11-30T00:00:00.000Z',
+      toDate: '2026-12-07T00:00:00.000Z',
+    });
+    const second = await previewFor({
+      grossAmount: '49.70',
+      transactionFeeAmount: '1.99',
+      commissionAmount: '6.16',
+      fromDate: '2026-12-07T00:00:00.000Z',
+      toDate: '2026-12-14T00:00:00.000Z',
+    });
+
+    expect(first.data.totals).toMatchObject({
+      grossAmount: 23.7,
+      platformCollectedAmount: 23.7,
+      platformCommissionAmount: 0.22,
+      platformCommissionDeductedAmount: 0,
+      platformCommissionTreatment: 'BILLED_SEPARATELY_NOT_DEDUCTED',
+      restaurantTransactionFeeAmount: 0.95,
+      serviceFeeAmount: 0,
+      previousPayoutAmount: 0,
+      totalDeductionsAmount: 0.95,
+      restaurantPayoutAmount: 22.75,
+      reconciliationDifferenceAmount: 0,
+      currency: 'EUR',
+    });
+    expect(second.data.totals).toMatchObject({
+      grossAmount: 49.7,
+      platformCollectedAmount: 49.7,
+      platformCommissionAmount: 6.16,
+      platformCommissionDeductedAmount: 0,
+      platformCommissionTreatment: 'BILLED_SEPARATELY_NOT_DEDUCTED',
+      restaurantTransactionFeeAmount: 1.99,
+      serviceFeeAmount: 0,
+      previousPayoutAmount: 0,
+      totalDeductionsAmount: 1.99,
+      restaurantPayoutAmount: 47.71,
+      reconciliationDifferenceAmount: 0,
+      currency: 'EUR',
+    });
+    expect(
+      first.data.totals.restaurantTransactionFeeAmount +
+        second.data.totals.restaurantTransactionFeeAmount,
+    ).toBe(2.94);
+
+    const storedService = new PackagePlansService({
+      findRestaurantPayoutScope: jest.fn().mockResolvedValue({
+        id: 'restaurant-american-corner',
+        tenantId: 'tenant-1',
+        name: 'American Corner',
+        settings: {},
+        tenant: { id: 'tenant-1', name: 'Tenant One', slug: 'tenant-one' },
+      }),
+      findActiveRestaurantSubscription: jest.fn().mockResolvedValue(null),
+      findFinalizedPayoutInvoice: jest.fn().mockResolvedValue({
+        snapshot: first.data as unknown as Prisma.JsonValue,
+      }),
+    } as never);
+    const stored = await storedService.getWeeklyPayoutInvoice(superAdmin, {
+      restaurantId: 'restaurant-american-corner',
+      fromDate: '2026-11-30T00:00:00.000Z',
+      toDate: '2026-12-07T00:00:00.000Z',
+    });
+
+    expect(stored.data.totals).toMatchObject({
+      grossAmount: 23.7,
+      totalDeductionsAmount: 0.95,
+      restaurantPayoutAmount: 22.75,
+      reconciliationDifferenceAmount: 0,
+    });
+  });
+
   it('deducts only the remaining calendar-month commission cap', async () => {
     const order = makePaidOrder({
       totalAmount: new Prisma.Decimal(700),
@@ -2652,6 +2811,10 @@ describe('PackagePlansService', () => {
     expect(pdfText).toContain('15.11.2026');
     expect(pdfText).not.toContain('DeliveryWays');
     expect(pdfText).toContain('Accounting invariant');
+    expect(pdfText).toContain('billed separately, not deducted');
+    expect(pdfText).toContain('Previous Payouts Deducted');
+    expect(pdfText).toContain('Total Payout Deductions');
+    expect(pdfText).toContain('Reconciliation Difference');
   });
 
   it('rebuilds a detailed payout PDF from a stored JSON snapshot', async () => {

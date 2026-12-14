@@ -1785,12 +1785,16 @@ export class PackagePlansService {
 
       lineItems.push({
         ...lineItem,
+        grossAmount: Number(payoutAmount),
         platformCommissionAmount: 0,
+        platformCommissionDeductedAmount: 0,
         transactionFeeAmount: 0,
         vatAmount: 0,
         previousPayoutAmount: 0,
         monthlyFeeAmount: 0,
         monthlyFeeVatAmount: 0,
+        totalDeductionsAmount: 0,
+        reconciliationDifferenceAmount: 0,
         restaurantPayoutAmount: Number(payoutAmount),
       });
       remaining = remaining.minus(payoutAmount);
@@ -1862,8 +1866,14 @@ export class PackagePlansService {
           (sum, item) => sum + Number(item.grossAmount),
           0,
         ),
+        platformCollectedAmount: lineItems.reduce(
+          (sum, item) => sum + Number(item.grossAmount),
+          0,
+        ),
         platformCommissionNetAmount: 0,
         platformCommissionAmount: 0,
+        platformCommissionDeductedAmount: 0,
+        platformCommissionTreatment: 'BILLED_SEPARATELY_NOT_DEDUCTED' as const,
         platformCommissionTaxIncluded: true,
         restaurantTransactionFeeNetAmount: 0,
         restaurantTransactionFeeAmount: 0,
@@ -1876,8 +1886,13 @@ export class PackagePlansService {
         serviceFeeNetAmount: 0,
         serviceFeeAmount: 0,
         serviceFeeTaxIncluded: true,
+        totalDeductionsAmount: 0,
         restaurantPayoutAmount: lineItems.reduce(
           (sum, item) => sum + Number(item.restaurantPayoutAmount),
+          0,
+        ),
+        reconciliationDifferenceAmount: lineItems.reduce(
+          (sum, item) => sum + Number(item.reconciliationDifferenceAmount),
           0,
         ),
         currency: input.currency,
@@ -2752,6 +2767,14 @@ export class PackagePlansService {
       serviceFeeAmount: monthlyFeeDeductedAmount,
       serviceFeeTaxAmount,
     });
+    const totalDeductionsAmount = grossRestaurantTransactionFeeAmount
+      .plus(previousPayoutAmount)
+      .plus(serviceFeeAmount)
+      .toDecimalPlaces(2);
+    const reconciliationDifferenceAmount = grossAmount
+      .minus(totalDeductionsAmount)
+      .minus(restaurantPayoutAmount)
+      .toDecimalPlaces(2);
     const currency = defaultCurrency;
 
     return {
@@ -2794,28 +2817,45 @@ export class PackagePlansService {
         : null,
       issuedAt: new Date(),
       period,
-      lineItems: lineItems.map((item) => ({
-        ...item,
-        branch: item.branch
-          ? {
-              id: item.branch.id,
-              name: item.branch.name,
-              ownerName: this.resolveBranchOwnerName(item.branch),
-              address: this.resolveCompactBranchAddress(item.branch.settings),
-            }
-          : null,
-        grossAmount: Number(item.grossAmount),
-        totalOrderAmount: Number(item.totalOrderAmount),
-        platformCommissionAmount: Number(item.platformCommissionAmount),
-        transactionFeeAmount: Number(item.transactionFeeAmount),
-        platformCommissionVatAmount: Number(item.platformCommissionVatAmount),
-        transactionFeeVatAmount: Number(item.transactionFeeVatAmount),
-        vatAmount: Number(item.vatAmount),
-        restaurantPayoutAmount: Number(item.restaurantPayoutAmount),
-        previousPayoutAmount: Number(item.previousPayoutAmount),
-        monthlyFeeAmount: Number(item.monthlyFeeAmount),
-        monthlyFeeVatAmount: Number(item.monthlyFeeVatAmount),
-      })),
+      lineItems: lineItems.map((item) => {
+        const itemTotalDeductionsAmount = item.transactionFeeAmount
+          .plus(item.transactionFeeVatAmount)
+          .plus(item.previousPayoutAmount)
+          .plus(item.monthlyFeeAmount)
+          .plus(item.monthlyFeeVatAmount)
+          .toDecimalPlaces(2);
+
+        return {
+          ...item,
+          branch: item.branch
+            ? {
+                id: item.branch.id,
+                name: item.branch.name,
+                ownerName: this.resolveBranchOwnerName(item.branch),
+                address: this.resolveCompactBranchAddress(item.branch.settings),
+              }
+            : null,
+          grossAmount: Number(item.grossAmount),
+          totalOrderAmount: Number(item.totalOrderAmount),
+          platformCommissionAmount: Number(item.platformCommissionAmount),
+          platformCommissionDeductedAmount: 0,
+          transactionFeeAmount: Number(item.transactionFeeAmount),
+          platformCommissionVatAmount: Number(item.platformCommissionVatAmount),
+          transactionFeeVatAmount: Number(item.transactionFeeVatAmount),
+          vatAmount: Number(item.vatAmount),
+          restaurantPayoutAmount: Number(item.restaurantPayoutAmount),
+          previousPayoutAmount: Number(item.previousPayoutAmount),
+          monthlyFeeAmount: Number(item.monthlyFeeAmount),
+          monthlyFeeVatAmount: Number(item.monthlyFeeVatAmount),
+          totalDeductionsAmount: Number(itemTotalDeductionsAmount),
+          reconciliationDifferenceAmount: Number(
+            item.grossAmount
+              .minus(itemTotalDeductionsAmount)
+              .minus(item.restaurantPayoutAmount)
+              .toDecimalPlaces(2),
+          ),
+        };
+      }),
       monthlyBilling: {
         months: monthlyBilling.map((item) => {
           const { monthlyFeeOutstandingAmount, ...visibleItem } = item;
@@ -2832,10 +2872,13 @@ export class PackagePlansService {
         ordersCount: lineItems.length,
         totalOrderAmount: Number(totalOrderAmount.toDecimalPlaces(2)),
         grossAmount: Number(grossAmount.toDecimalPlaces(2)),
+        platformCollectedAmount: Number(grossAmount.toDecimalPlaces(2)),
         platformCommissionNetAmount: Number(
           platformCommissionAmount.toDecimalPlaces(2),
         ),
         platformCommissionAmount: Number(grossPlatformCommissionAmount),
+        platformCommissionDeductedAmount: 0,
+        platformCommissionTreatment: 'BILLED_SEPARATELY_NOT_DEDUCTED',
         platformCommissionTaxIncluded: true,
         restaurantTransactionFeeNetAmount: Number(
           restaurantTransactionFeeAmount.toDecimalPlaces(2),
@@ -2849,7 +2892,9 @@ export class PackagePlansService {
         serviceFeeNetAmount: Number(monthlyFeeDeductedAmount),
         serviceFeeAmount: Number(serviceFeeAmount),
         serviceFeeTaxIncluded: true,
+        totalDeductionsAmount: Number(totalDeductionsAmount),
         restaurantPayoutAmount: Number(restaurantPayoutAmount),
+        reconciliationDifferenceAmount: Number(reconciliationDifferenceAmount),
         currency,
       },
       note: 'Customer order payments are collected by super admin first; this weekly invoice summarizes the net payout due to the restaurant.',
@@ -4356,6 +4401,9 @@ export class PackagePlansService {
     locale: 'en' | 'de' = 'en',
   ): InvoicePdfSection {
     const t = (en: string, de: string) => (locale === 'de' ? de : en);
+    const usesExplicitReconciliation =
+      invoice.totals.platformCommissionTreatment ===
+      'BILLED_SEPARATELY_NOT_DEDUCTED';
     if (!invoice.lineItems.length) {
       return {
         title: t('Order Payout Details', 'Details zur Bestellauszahlung'),
@@ -4420,9 +4468,16 @@ export class PackagePlansService {
         `${t('Total Orders', 'Bestellungen gesamt')}: ${invoice.totals.ordersCount}`,
         `${t('Total Successful Order Amount', 'Gesamtbetrag erfolgreicher Bestellungen')}: ${this.formatInvoiceMoney(invoice.totals.totalOrderAmount, locale)} ${invoice.totals.currency}`,
         `${t('Gross Collected', 'Brutto vereinnahmt')}: ${this.formatInvoiceMoney(invoice.totals.grossAmount, locale)} ${invoice.totals.currency}`,
-        `${t('Platform Commission - tax included', 'Plattformprovision - einschließlich Steuern')}: ${this.formatInvoiceMoney(invoice.totals.platformCommissionAmount, locale)} ${invoice.totals.currency}`,
+        `${usesExplicitReconciliation ? t('Platform Commission Accrued - billed separately, not deducted', 'Angefallene Plattformprovision - separat abgerechnet, nicht abgezogen') : t('Platform Commission - tax included', 'Plattformprovision - einschließlich Steuern')}: ${this.formatInvoiceMoney(invoice.totals.platformCommissionAmount, locale)} ${invoice.totals.currency}`,
         `${t('Restaurant-paid Transaction Fees - tax included', 'Vom Restaurant getragene Transaktionsgebühren - einschließlich Steuern')}: ${this.formatInvoiceMoney(invoice.totals.restaurantTransactionFeeAmount, locale)} ${invoice.totals.currency}`,
         `${t('Service Fee - tax included', 'Servicegebühr - einschließlich Steuern')}: ${this.formatInvoiceMoney(invoice.totals.serviceFeeAmount, locale)} ${invoice.totals.currency}`,
+        ...(usesExplicitReconciliation
+          ? [
+              `${t('Previous Payouts Deducted', 'Abgezogene frühere Auszahlungen')}: ${this.formatInvoiceMoney(invoice.totals.previousPayoutAmount, locale)} ${invoice.totals.currency}`,
+              `${t('Total Payout Deductions', 'Auszahlungsabzüge gesamt')}: ${this.formatInvoiceMoney(invoice.totals.totalDeductionsAmount, locale)} ${invoice.totals.currency}`,
+              `${t('Reconciliation Difference', 'Abstimmungsdifferenz')}: ${this.formatInvoiceMoney(invoice.totals.reconciliationDifferenceAmount, locale)} ${invoice.totals.currency}`,
+            ]
+          : []),
         `${t('Restaurant Payout Due', 'Auszahlung an Restaurant')}: ${this.formatInvoiceMoney(invoice.totals.restaurantPayoutAmount, locale)} ${invoice.totals.currency}`,
       ],
     };
@@ -4516,6 +4571,9 @@ export class PackagePlansService {
     locale: 'en' | 'de' = 'en',
   ) {
     const t = (en: string, de: string) => (locale === 'de' ? de : en);
+    const usesExplicitReconciliation =
+      invoice.totals.platformCommissionTreatment ===
+      'BILLED_SEPARATELY_NOT_DEDUCTED';
     const payoutCycle =
       invoice.subscription?.payoutCycle ?? PackagePayoutCycle.WEEKLY;
     const payoutCycleLabel =
@@ -4628,7 +4686,12 @@ export class PackagePlansService {
                   this.formatInvoiceMoney(invoice.totals.grossAmount, locale),
                 ],
                 [
-                  t('Platform Commission', 'Plattformprovision'),
+                  usesExplicitReconciliation
+                    ? t(
+                        'Platform Commission Accrued - billed separately, not deducted',
+                        'Angefallene Plattformprovision - separat abgerechnet, nicht abgezogen',
+                      )
+                    : t('Platform Commission', 'Plattformprovision'),
                   this.formatInvoiceMoney(
                     invoice.totals.platformCommissionAmount,
                     locale,
@@ -4654,6 +4717,37 @@ export class PackagePlansService {
                     locale,
                   ),
                 ],
+                ...(usesExplicitReconciliation
+                  ? [
+                      [
+                        t(
+                          'Previous Payouts Deducted',
+                          'Abgezogene frühere Auszahlungen',
+                        ),
+                        this.formatInvoiceMoney(
+                          invoice.totals.previousPayoutAmount,
+                          locale,
+                        ),
+                      ],
+                      [
+                        t(
+                          'Total Payout Deductions',
+                          'Auszahlungsabzüge gesamt',
+                        ),
+                        this.formatInvoiceMoney(
+                          invoice.totals.totalDeductionsAmount,
+                          locale,
+                        ),
+                      ],
+                      [
+                        t('Reconciliation Difference', 'Abstimmungsdifferenz'),
+                        this.formatInvoiceMoney(
+                          invoice.totals.reconciliationDifferenceAmount,
+                          locale,
+                        ),
+                      ],
+                    ]
+                  : []),
                 [
                   t('Restaurant Payout Due', 'Auszahlung an Restaurant'),
                   this.formatInvoiceMoney(
@@ -4668,10 +4762,15 @@ export class PackagePlansService {
             locale === 'de'
               ? 'Diese Abrechnung fasst die Nettoauszahlung an das Restaurant zusammen.'
               : invoice.note,
-            t(
-              'Accounting invariant: payout due equals gross collected minus the tax-inclusive commission, restaurant-paid transaction fees, service fee, and prior payouts shown above.',
-              'Abrechnungsregel: Die Auszahlung entspricht den Bruttoeinnahmen abzüglich der steuerinkludierten Provision, der vom Restaurant getragenen Transaktionsgebühren, der Servicegebühr und der oben ausgewiesenen vorherigen Auszahlungen.',
-            ),
+            usesExplicitReconciliation
+              ? t(
+                  'Accounting invariant: payout due equals gross collected minus the restaurant-paid transaction fees, service fee, and previous payouts shown above. Commission is billed separately and is not deducted here.',
+                  'Abrechnungsregel: Die Auszahlung entspricht den Bruttoeinnahmen abzüglich der oben ausgewiesenen, vom Restaurant getragenen Transaktionsgebühren, Servicegebühr und früheren Auszahlungen. Die Provision wird separat abgerechnet und hier nicht abgezogen.',
+                )
+              : t(
+                  'Accounting invariant: payout due equals gross collected minus the tax-inclusive commission, restaurant-paid transaction fees, service fee, and prior payouts shown above.',
+                  'Abrechnungsregel: Die Auszahlung entspricht den Bruttoeinnahmen abzüglich der steuerinkludierten Provision, der vom Restaurant getragenen Transaktionsgebühren, der Servicegebühr und der oben ausgewiesenen vorherigen Auszahlungen.',
+                ),
           ],
         },
         {
@@ -4755,6 +4854,9 @@ export class PackagePlansService {
     locale: 'en' | 'de',
   ) {
     const t = (en: string, de: string) => (locale === 'de' ? de : en);
+    const usesExplicitReconciliation =
+      invoice.totals.platformCommissionTreatment ===
+      'BILLED_SEPARATELY_NOT_DEDUCTED';
     const money = (value: number) =>
       `${this.formatInvoiceMoney(value, locale)} ${invoice.totals.currency}`;
     return [
@@ -4764,9 +4866,16 @@ export class PackagePlansService {
       '',
       `${t('Payout Period', 'Auszahlungszeitraum')}: ${this.formatInvoiceDate(invoice.period.from, invoice.restaurant.timezone, locale)} - ${this.formatPayoutPeriodEnd(invoice.period.to, invoice.restaurant.timezone, locale)}`,
       `${t('Gross Collected', 'Brutto vereinnahmt')}: ${money(invoice.totals.grossAmount)}`,
-      `${t('Platform Commission - tax included', 'Plattformprovision - einschließlich Steuern')}: ${money(invoice.totals.platformCommissionAmount)}`,
+      `${usesExplicitReconciliation ? t('Platform Commission Accrued - billed separately, not deducted', 'Angefallene Plattformprovision - separat abgerechnet, nicht abgezogen') : t('Platform Commission - tax included', 'Plattformprovision - einschließlich Steuern')}: ${money(invoice.totals.platformCommissionAmount)}`,
       `${t('Restaurant-paid Transaction Fees - tax included', 'Vom Restaurant getragene Transaktionsgebühren - einschließlich Steuern')}: ${money(invoice.totals.restaurantTransactionFeeAmount)}`,
       `${t('Service Fee - tax included', 'Servicegebühr - einschließlich Steuern')}: ${money(invoice.totals.serviceFeeAmount)}`,
+      ...(usesExplicitReconciliation
+        ? [
+            `${t('Previous Payouts Deducted', 'Abgezogene frühere Auszahlungen')}: ${money(invoice.totals.previousPayoutAmount)}`,
+            `${t('Total Payout Deductions', 'Auszahlungsabzüge gesamt')}: ${money(invoice.totals.totalDeductionsAmount)}`,
+            `${t('Reconciliation Difference', 'Abstimmungsdifferenz')}: ${money(invoice.totals.reconciliationDifferenceAmount)}`,
+          ]
+        : []),
       `${t('Restaurant Payout Due', 'Auszahlung an Restaurant')}: ${money(invoice.totals.restaurantPayoutAmount)}`,
       '',
       'DeliveryWay',
@@ -5686,21 +5795,31 @@ export class PackagePlansService {
       vatAmount?: number;
       monthlyFeeDeductedAmount?: number;
       monthlyFeeOutstandingAmount?: number;
+      platformCommissionDeductedAmount?: number;
+      platformCommissionTreatment?: string;
+      totalDeductionsAmount?: number;
     };
     const monthlyFeeDeductedAmount = legacyTotals.monthlyFeeDeductedAmount ?? 0;
     const usesTaxInclusiveTotals =
       typeof invoice.totals.serviceFeeAmount === 'number';
+    const usesExplicitReconciliation =
+      legacyTotals.platformCommissionTreatment ===
+        'BILLED_SEPARATELY_NOT_DEDUCTED' &&
+      typeof legacyTotals.totalDeductionsAmount === 'number';
     const calculatedRestaurantPayoutAmount = Number(
       Prisma.Decimal.max(
-        new Prisma.Decimal(invoice.totals.grossAmount)
-          .minus(invoice.totals.platformCommissionAmount)
-          .minus(invoice.totals.restaurantTransactionFeeAmount)
-          .minus(invoice.totals.previousPayoutAmount ?? 0)
-          .minus(
-            usesTaxInclusiveTotals
-              ? invoice.totals.serviceFeeAmount
-              : (legacyTotals.vatAmount ?? 0) + monthlyFeeDeductedAmount,
-          ),
+        new Prisma.Decimal(invoice.totals.grossAmount).minus(
+          usesExplicitReconciliation
+            ? (legacyTotals.totalDeductionsAmount ?? 0)
+            : new Prisma.Decimal(invoice.totals.platformCommissionAmount)
+                .plus(invoice.totals.restaurantTransactionFeeAmount)
+                .plus(invoice.totals.previousPayoutAmount ?? 0)
+                .plus(
+                  usesTaxInclusiveTotals
+                    ? invoice.totals.serviceFeeAmount
+                    : (legacyTotals.vatAmount ?? 0) + monthlyFeeDeductedAmount,
+                ),
+        ),
         new Prisma.Decimal(0),
       ).toDecimalPlaces(2),
     );
