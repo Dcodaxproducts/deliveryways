@@ -1192,6 +1192,7 @@ describe('PackagePlansService', () => {
       totalDeductionsAmount: 277.86,
       currentNetAmount: 3781.14,
       currentPeriodNetContributionAmount: 3781.14,
+      reconciliationDifferenceAmount: 0,
       restaurantPayoutAmount: 3781.14,
       currency: 'EUR',
     });
