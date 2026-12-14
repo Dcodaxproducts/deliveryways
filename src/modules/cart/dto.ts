@@ -202,6 +202,11 @@ export class UpdateCartDealDto {
 }
 
 export class UpdateCartDto {
+  @ApiPropertyOptional({ nullable: true })
+  @IsOptional()
+  @IsString()
+  deliveryAddressId?: string | null;
+
   @ApiPropertyOptional({ enum: OrderTypeEnum })
   @IsOptional()
   @IsEnum(OrderTypeEnum)
@@ -299,12 +304,25 @@ export class CartCustomerScopeDto {
 }
 
 export class QuoteCartDto {
+  @ApiPropertyOptional({
+    enum: OrderTypeEnum,
+    description:
+      'Optional order type used only for this quote. It does not mutate the saved cart.',
+  })
+  @IsOptional()
+  @IsEnum(OrderTypeEnum)
+  orderType?: OrderTypeEnum;
+
   @ApiPropertyOptional({ enum: PaymentMethodEnum })
   @IsOptional()
   @IsEnum(PaymentMethodEnum)
   paymentMethod?: PaymentMethodEnum;
 
-  @ApiPropertyOptional({ nullable: true })
+  @ApiPropertyOptional({
+    nullable: true,
+    description:
+      'Address used for quoting. When orderType is supplied, the quote is non-mutating. Without orderType, legacy clients retain address-persistence behavior.',
+  })
   @IsOptional()
   @IsString()
   deliveryAddressId?: string | null;

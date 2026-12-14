@@ -1,5 +1,6 @@
 import {
   BadRequestException,
+  ConflictException,
   ForbiddenException,
   Injectable,
   Logger,
@@ -9,6 +10,7 @@ import {
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import {
+  AutomaticPayoutTransferState,
   OrderStatus,
   OrderType,
   PaymentMethod,
@@ -1934,19 +1936,6 @@ export class PaymentsService {
     ).configurations;
     const stripeEnabled = payoutProviders.STRIPE?.enabled === true;
     const paypalEnabled = payoutProviders.PAYPAL?.enabled === true;
-    const currentPeriodNetContributionAmount =
-      balanceSummary.platformCollectedAmount === null ||
-      balanceSummary.commissionLiabilityAmount === null ||
-      balanceSummary.restaurantTransactionFeeAmount === null ||
-      balanceSummary.vatAmount === null
-        ? null
-        : Math.max(
-            balanceSummary.platformCollectedAmount -
-              balanceSummary.commissionLiabilityAmount -
-              balanceSummary.restaurantTransactionFeeAmount -
-              balanceSummary.vatAmount,
-            0,
-          );
     const carryForwardAvailableAmount =
       balanceSummary.priorPeriodEligiblePayoutAmount;
 
@@ -1959,7 +1948,6 @@ export class PaymentsService {
           accountCount: customerWalletExposure._count._all,
           totalBalance: Number(customerWalletExposure._sum.balance ?? 0),
         },
-        currentPeriodNetContributionAmount,
         currentPeriodEligiblePayoutAmount:
           balanceSummary.currentPeriodEligiblePayoutAmount,
         priorPeriodEligiblePayoutAmount:
@@ -1980,6 +1968,7 @@ export class PaymentsService {
         },
         availablePayout: balanceSummary.availablePayoutBalance,
         payoutCycle: balanceSummary.payoutCycle,
+        payoutTimezone: balanceSummary.payoutTimezone,
         nextPayoutAt: balanceSummary.nextPayoutAt,
         automaticPayout: {
           enabled: stripeEnabled && !paypalEnabled,
@@ -2006,12 +1995,12 @@ export class PaymentsService {
                   ? null
                   : 'No approved and enabled Stripe payout configuration'),
         },
-        monthlyFee: {
-          configuredAmount: balanceSummary.monthlyFeeAmount,
-          scheduledToDateAmount: balanceSummary.monthlyFeeScheduledToDate,
+        serviceFee: {
+          configuredNetAmount: balanceSummary.monthlyFeeAmount,
+          deductedNetAmount: balanceSummary.serviceFeeDeductedNetAmount,
+          deductedGrossAmount: balanceSummary.serviceFeeDeductedAmount,
+          taxIncluded: balanceSummary.serviceFeeTaxIncluded,
           deductedThisMonthAmount: balanceSummary.monthlyFeeDeductedThisMonth,
-          dueNextPayoutAmount: balanceSummary.monthlyFeeDeductedAmount,
-          outstandingAmount: balanceSummary.monthlyFeeOutstandingAmount,
         },
         transactions: transactions.map((item) => ({
           ...item,
@@ -2540,18 +2529,58 @@ export class PaymentsService {
       dto.currency ?? (await this.resolvePreferredCurrency(restaurant.id)),
     );
     const amount = new Prisma.Decimal(dto.amount).toDecimalPlaces(2);
-    const request = await this.automaticPayoutDispatcher.executeManualPayout({
-      tenantId: restaurant.tenantId,
-      restaurantId: restaurant.id,
-      actorId: user.uid,
-      provider: dto.provider,
-      amount,
-      currency: (dto.currency ?? wallet.currency).trim().toUpperCase(),
-      idempotencyKey: this.requirePayoutIdempotencyKey(dto.idempotencyKey),
-      description:
-        this.resolveOptionalString(dto.description) ??
-        `DeliveryWays restaurant payout ${restaurant.id}`,
-    });
+    const paidAt = new Date();
+    const scheduleLock =
+      await this.packagePlansService?.acquireRestaurantPayoutCompletionLock(
+        restaurant.id,
+        paidAt,
+      );
+    if (this.packagePlansService && !scheduleLock) {
+      throw new ConflictException(
+        'A payout is already being finalized for this restaurant',
+      );
+    }
+    let request;
+    try {
+      // A response-loss replay can arrive after the first attempt already
+      // debited the wallet. New requests still require canonical eligibility;
+      // an underfunded replay is safe because the dispatcher accepts only its
+      // already-persisted idempotency identity and rejects a new reservation.
+      if (wallet.balance.greaterThanOrEqualTo(amount)) {
+        await this.assertRestaurantPayoutAvailable(
+          restaurant.id,
+          amount,
+          wallet.balance,
+        );
+      }
+      request = await this.automaticPayoutDispatcher.executeManualPayout({
+        tenantId: restaurant.tenantId,
+        restaurantId: restaurant.id,
+        actorId: user.uid,
+        provider: dto.provider,
+        amount,
+        currency: (dto.currency ?? wallet.currency).trim().toUpperCase(),
+        idempotencyKey: this.requirePayoutIdempotencyKey(dto.idempotencyKey),
+        description:
+          this.resolveOptionalString(dto.description) ??
+          `DeliveryWays restaurant payout ${restaurant.id}`,
+      });
+      if (request && scheduleLock) {
+        await this.persistCompletedPayoutInvoice(
+          request,
+          user.uid,
+          scheduleLock,
+        );
+      }
+    } catch (error) {
+      if (scheduleLock) {
+        await this.packagePlansService?.releaseRestaurantPayoutCompletionLock(
+          restaurant.id,
+          scheduleLock.lockToken,
+        );
+      }
+      throw error;
+    }
     if (!request) {
       throw new ServiceUnavailableException(
         'Payout completed without a durable request record',
@@ -2589,6 +2618,38 @@ export class PaymentsService {
       providerReference: dto.providerReference,
       providerConfirmedNotSubmitted: dto.providerConfirmedNotSubmitted,
     });
+    if (
+      data.state === AutomaticPayoutTransferState.SUCCEEDED &&
+      !data.generatedInvoiceId &&
+      data.payoutRequest
+    ) {
+      const paidAt = data.payoutRequest.paidAt ?? new Date();
+      const scheduleLock =
+        await this.packagePlansService?.acquireRestaurantPayoutCompletionLock(
+          data.restaurantId,
+          paidAt,
+        );
+      if (this.packagePlansService && !scheduleLock) {
+        throw new ConflictException(
+          'Provider payout was delivered; cutoff finalization is already in progress',
+        );
+      }
+      if (scheduleLock) {
+        try {
+          await this.persistCompletedPayoutInvoice(
+            data.payoutRequest,
+            user.uid,
+            scheduleLock,
+          );
+        } catch (error) {
+          await this.packagePlansService?.releaseRestaurantPayoutCompletionLock(
+            data.restaurantId,
+            scheduleLock.lockToken,
+          );
+          throw error;
+        }
+      }
+    }
     return { data, message: 'Provider payout reconciled successfully' };
   }
 
@@ -2653,20 +2714,49 @@ export class PaymentsService {
     if (!request) {
       throw new NotFoundException('Restaurant payout request not found');
     }
-    if (request.status === RestaurantPayoutRequestStatus.APPROVED) {
-      await this.assertRestaurantPayoutAvailable(
+    const paidAt = new Date();
+    const scheduleLock =
+      await this.packagePlansService?.acquireRestaurantPayoutCompletionLock(
         request.restaurantId,
-        request.amount,
-        request.walletAccount.balance,
+        paidAt,
+      );
+    if (this.packagePlansService && !scheduleLock) {
+      throw new ConflictException(
+        'A payout is already being finalized for this restaurant',
       );
     }
-    const completion = await this.completeRestaurantPayoutRequest(
-      user,
-      id,
-      this.resolveOptionalString(dto.paymentReference) ?? null,
-      this.resolveOptionalString(dto.note) ??
-        'Manual bank payout completed by super admin',
-    );
+    let completion;
+    try {
+      if (request.status === RestaurantPayoutRequestStatus.APPROVED) {
+        await this.assertRestaurantPayoutAvailable(
+          request.restaurantId,
+          request.amount,
+          request.walletAccount.balance,
+        );
+      }
+      completion = await this.completeRestaurantPayoutRequest(
+        user,
+        id,
+        this.resolveOptionalString(dto.paymentReference) ?? null,
+        this.resolveOptionalString(dto.note) ??
+          'Manual bank payout completed by super admin',
+      );
+      if (scheduleLock) {
+        await this.persistCompletedPayoutInvoice(
+          completion.data,
+          user.uid,
+          scheduleLock,
+        );
+      }
+    } catch (error) {
+      if (scheduleLock) {
+        await this.packagePlansService?.releaseRestaurantPayoutCompletionLock(
+          request.restaurantId,
+          scheduleLock.lockToken,
+        );
+      }
+      throw error;
+    }
 
     return {
       data: this.serializeRestaurantPayoutRequest(completion.data),
@@ -5018,34 +5108,61 @@ export class PaymentsService {
       Prisma.Decimal.min(normalizedLedgerBalance, calculatedAvailablePayout),
       new Prisma.Decimal(0),
     ).toDecimalPlaces(2);
-    const billingPeriodSummary = payoutSummary?.billingPeriodSummary;
+    const payoutPeriodSummary = payoutSummary?.payoutPeriodSummary;
 
     return {
       ledgerBalance: Number(normalizedLedgerBalance),
-      totalOrderAmount: billingPeriodSummary?.totalOrderAmount ?? null,
+      totalOrderAmount: payoutPeriodSummary?.totalOrderAmount ?? null,
       platformCollectedAmount:
-        billingPeriodSummary?.platformCollectedAmount ?? null,
+        payoutPeriodSummary?.platformCollectedAmount ?? null,
+      platformHeldAmount: payoutPeriodSummary?.platformHeldAmount ?? null,
       grossCollectedAmount:
-        billingPeriodSummary?.platformCollectedAmount ?? null,
-      commissionLiabilityAmount:
-        billingPeriodSummary?.platformCommissionAmount ?? null,
+        payoutPeriodSummary?.platformCollectedAmount ?? null,
       restaurantTransactionFeeAmount:
-        billingPeriodSummary?.restaurantTransactionFeeAmount ?? null,
-      vatPercentage: payoutSummary?.vatPercentage ?? null,
-      vatAmount: billingPeriodSummary?.vatAmount ?? null,
+        payoutPeriodSummary?.restaurantTransactionFeeAmount ?? null,
+      restaurantTransactionFeesTaxIncluded:
+        payoutPeriodSummary?.restaurantTransactionFeesTaxIncluded ?? null,
+      /** @deprecated Use serviceFeeDeductedAmount. */
+      commissionLiabilityAmount:
+        payoutSummary?.serviceFeeDeductedAmount ?? null,
+      /** @deprecated Use serviceFeeDeductedNetAmount. */
+      commissionLiabilityNetAmount:
+        payoutSummary?.serviceFeeDeductedNetAmount ?? null,
+      /** @deprecated The compatibility amount already includes VAT. */
+      commissionTaxIncluded: payoutSummary?.serviceFeeTaxIncluded ?? null,
+      /** @deprecated VAT is included in the service fee. */
+      vatPercentage: payoutSummary?.serviceFeeTaxRatePercentage ?? null,
+      /** @deprecated VAT is no longer a separate deduction. */
+      vatAmount: 0,
       billingMonth: payoutSummary?.billingMonth ?? null,
-      billingPeriod: payoutSummary?.billingPeriod ?? null,
+      payoutPeriod: payoutSummary?.payoutPeriod ?? null,
+      /** @deprecated Use payoutPeriod. */
+      billingPeriod: payoutSummary?.payoutPeriod ?? null,
       monthlyFeeAmount: payoutSummary?.monthlyFeeAmount ?? null,
-      monthlyFeeScheduledToDate:
-        payoutSummary?.monthlyFeeScheduledToDate ?? null,
       monthlyFeeDeductedBefore: payoutSummary?.monthlyFeeDeductedBefore ?? null,
-      monthlyFeeDeductedAmount: payoutSummary?.monthlyFeeDeductedAmount ?? null,
-      monthlyFeeVatAmount: payoutSummary?.monthlyFeeVatAmount ?? null,
+      serviceFeeNetAmount: payoutSummary?.serviceFeeNetAmount ?? null,
+      serviceFeeAmount: payoutSummary?.serviceFeeAmount ?? null,
+      serviceFeeDeductedNetAmount:
+        payoutSummary?.serviceFeeDeductedNetAmount ?? null,
+      serviceFeeDeductedAmount: payoutSummary?.serviceFeeDeductedAmount ?? null,
+      serviceFeeTaxIncluded: payoutSummary?.serviceFeeTaxIncluded ?? null,
+      serviceFeeTaxRatePercentage:
+        payoutSummary?.serviceFeeTaxRatePercentage ?? null,
       monthlyFeeDeductedThisMonth:
         payoutSummary?.monthlyFeeDeductedThisMonth ?? null,
-      monthlyFeeOutstandingAmount:
-        payoutSummary?.monthlyFeeOutstandingAmount ?? null,
-      previousPayoutAmount: billingPeriodSummary?.previousPayoutAmount ?? null,
+      /** @deprecated Service fees are represented by serviceFee* fields. */
+      monthlyFeeScheduledToDate: payoutSummary?.monthlyFeeAmount ?? null,
+      /** @deprecated Use serviceFeeDeductedAmount. */
+      monthlyFeeDeductedAmount: 0,
+      /** @deprecated VAT is included in the service fee. */
+      monthlyFeeVatAmount: 0,
+      /** @deprecated No fee is deferred to a future payout. */
+      monthlyFeeOutstandingAmount: 0,
+      /** @deprecated No fee is deferred to a future payout. */
+      monthlyFeeDueNextPayoutAmount: 0,
+      /** @deprecated No fee is deferred to a future payout. */
+      monthlyFee: { dueNextPayoutAmount: 0 },
+      previousPayoutAmount: payoutPeriodSummary?.previousPayoutAmount ?? null,
       priorPeriodEligiblePayoutAmount:
         payoutSummary?.priorPeriodEligiblePayoutAmount ?? null,
       currentPeriodEligiblePayoutAmount:
@@ -5055,9 +5172,19 @@ export class PaymentsService {
       availabilityLimitingReason:
         payoutSummary?.availabilityLimitingReason ?? null,
       totalDeductionsAmount: payoutSummary?.totalDeductionsAmount ?? null,
+      currentNetAmount: payoutSummary?.currentNetAmount ?? null,
+      /** @deprecated Use currentNetAmount. */
+      currentPeriodNetContributionAmount:
+        payoutSummary?.currentNetAmount ?? null,
+      /** @deprecated Use priorPeriodEligiblePayoutAmount. */
+      carryForwardAvailableAmount:
+        payoutSummary?.priorPeriodEligiblePayoutAmount ?? null,
+      reconciliationDifferenceAmount:
+        payoutSummary?.reconciliationDifferenceAmount ?? null,
       availablePayoutBalance: Number(availablePayoutBalance),
       activePlan: payoutSummary?.activePlan ?? null,
       payoutCycle: payoutSummary?.payoutCycle ?? null,
+      payoutTimezone: payoutSummary?.payoutTimezone ?? null,
       nextPayoutAt: payoutSummary?.nextPayoutAt ?? null,
     };
   }
@@ -5186,6 +5313,35 @@ export class PaymentsService {
       });
 
       return { data, completed: true };
+    });
+  }
+
+  private async persistCompletedPayoutInvoice(
+    request: {
+      id: string;
+      tenantId: string;
+      restaurantId: string;
+      amount: Prisma.Decimal;
+      currency: string;
+      paidAt: Date | null;
+      paidBy: string | null;
+    },
+    actorId: string,
+    scheduleLock: {
+      lockToken: string;
+      eligibleFromAt: Date | null;
+      lastFinalizedAt: Date | null;
+    },
+  ) {
+    await this.packagePlansService?.persistSpecialPayoutInvoiceForPaidRequest({
+      payoutRequestId: request.id,
+      tenantId: request.tenantId,
+      restaurantId: request.restaurantId,
+      amount: request.amount,
+      currency: request.currency,
+      paidBy: request.paidBy ?? actorId,
+      paidAt: request.paidAt ?? new Date(),
+      scheduleLock,
     });
   }
 

@@ -66,4 +66,28 @@ describe('WinOrderStatusRepository', () => {
       expect.objectContaining({ skipDuplicates: true }),
     );
   });
+
+  it('records connection errors only inside the authenticated machine scope', async () => {
+    const updateMany = jest.fn().mockResolvedValue({ count: 1 });
+    const repository = new WinOrderStatusRepository({
+      winOrderConnection: { updateMany },
+    } as never);
+
+    await repository.recordConnectionError(machine, 'Import failed');
+
+    const [query] = updateMany.mock.calls[0] as unknown as [
+      {
+        where: Record<string, string>;
+        data: { lastErrorAt: Date; lastError: string };
+      },
+    ];
+    expect(query.where).toEqual({
+      id: 'connection-1',
+      tenantId: 'tenant-1',
+      restaurantId: 'restaurant-1',
+      branchId: 'branch-1',
+    });
+    expect(query.data.lastErrorAt).toBeInstanceOf(Date);
+    expect(query.data.lastError).toBe('Import failed');
+  });
 });

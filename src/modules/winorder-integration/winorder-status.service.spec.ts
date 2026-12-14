@@ -124,6 +124,52 @@ describe('WinOrderStatusService', () => {
       expect.objectContaining({ result: WinOrderStatusEventResult.PROCESSED }),
     );
   });
+
+  it('audits status 9 as failed and records the scoped connection error', async () => {
+    const { service, orders, repository } = makeService();
+
+    await service.process(machine, undefined, undefined, {
+      ordersid: 'order-1',
+      trackingstatus: '9',
+      message: 'Import rejected by WinOrder',
+    });
+
+    expect(orders.applyStatus).not.toHaveBeenCalled();
+    expect(repository.recordConnectionError).toHaveBeenCalledWith(
+      machine,
+      'Import rejected by WinOrder',
+    );
+    expect(repository.record).toHaveBeenCalledWith(
+      expect.objectContaining({
+        machine,
+        result: WinOrderStatusEventResult.FAILED,
+        trackingStatus: '9',
+      }),
+    );
+  });
+
+  it.each(['8', '11'])(
+    'audits informational status %s as ignored without lifecycle mutation',
+    async (trackingstatus) => {
+      const { service, orders, repository } = makeService();
+
+      await service.process(machine, undefined, undefined, {
+        ordersid: 'order-1',
+        trackingstatus,
+      });
+
+      expect(orders.applyStatus).not.toHaveBeenCalled();
+      expect(repository.recordConnectionError).not.toHaveBeenCalled();
+      expect(repository.record).toHaveBeenCalledWith(
+        expect.objectContaining({
+          machine,
+          result: WinOrderStatusEventResult.IGNORED,
+          trackingStatus: trackingstatus,
+        }),
+      );
+    },
+  );
+
   it('accepts the published PascalCase WinOrder callback field names', async () => {
     const { service, orders, repository } = makeService();
 

@@ -87,6 +87,42 @@ describe('AuthService registerCustomer', () => {
     expect(result.data.accessToken).toBe('access-token');
   });
 
+  it('persists an empty last name for a valid single-token customer name', async () => {
+    let createInput: unknown;
+    prisma.restaurant.findFirst.mockResolvedValue({ tenantId: 'tenant-1' });
+    usersService.findByEmail!.mockResolvedValue(null);
+    usersService.create!.mockImplementation((input: unknown) => {
+      createInput = input;
+      return Promise.resolve({
+        id: 'customer-single-name',
+        email: 'prince@example.com',
+        role: 'CUSTOMER',
+        tenantId: 'tenant-1',
+        restaurantId: 'restaurant-1',
+        branchId: null,
+        isVerified: true,
+        isApproved: true,
+        isGuest: false,
+      });
+    });
+
+    await service.registerCustomer({
+      email: 'prince@example.com',
+      password: 'Password@123',
+      restaurantId: 'restaurant-1',
+      firstName: 'Prince',
+      lastName: '',
+    });
+
+    expect(usersService.create).toHaveBeenCalled();
+    expect(createInput).toMatchObject({
+      profile: {
+        firstName: 'Prince',
+        lastName: '',
+      },
+    });
+  });
+
   it('rejects duplicate customer email within the same restaurant', async () => {
     prisma.restaurant.findFirst.mockResolvedValue({ tenantId: 'tenant-1' });
     usersService.findByEmail!.mockResolvedValue({

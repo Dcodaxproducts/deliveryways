@@ -12,6 +12,7 @@ describe('AdminPrintingService', () => {
             enabled: true,
             autoPrintOnNewOrder: true,
             printKitchenTicket: true,
+            paperSize: 'A5',
             printerName: 'Restaurant Printer',
           },
         },
@@ -60,7 +61,7 @@ describe('AdminPrintingService', () => {
           printCustomerReceipt: false,
           printKitchenTicket: true,
           connectionType: null,
-          paperSize: '80MM',
+          paperSize: 'A5',
           printMode: 'PIXEL_HTML',
           printerName: 'Branch Printer',
           printerTarget: null,
@@ -74,6 +75,83 @@ describe('AdminPrintingService', () => {
       message: 'Admin printing settings fetched successfully',
     });
   });
+
+  it.each(['58MM', '80MM', 'A5', 'A4'] as const)(
+    'returns the configured %s paper size without coercing it to 80MM',
+    async (paperSize) => {
+      const repository = {
+        getRestaurantWithSettings: jest.fn().mockResolvedValue({
+          id: 'restaurant-1',
+          tenantId: 'tenant-1',
+          settings: { printing: { paperSize } },
+        }),
+      };
+      const service = new AdminPrintingService(
+        repository as never,
+        {
+          getIntegrationLogs: jest.fn().mockReturnValue({ items: [] }),
+        } as never,
+      );
+
+      const result = await service.getSettings(
+        {
+          uid: 'business-1',
+          tid: 'tenant-1',
+          rid: 'restaurant-1',
+          role: 'BUSINESS_ADMIN',
+        } as never,
+        {},
+      );
+
+      expect(result.data.settings.paperSize).toBe(paperSize);
+    },
+  );
+
+  it.each(['A5', 'A4'] as const)(
+    'round-trips %s through update, read and JSON serialization',
+    async (paperSize) => {
+      const repository = {
+        getRestaurantWithSettings: jest
+          .fn()
+          .mockResolvedValueOnce({
+            id: 'restaurant-1',
+            tenantId: 'tenant-1',
+            settings: {},
+          })
+          .mockResolvedValueOnce({
+            id: 'restaurant-1',
+            tenantId: 'tenant-1',
+            settings: { printing: { paperSize } },
+          }),
+        updateRestaurantSettings: jest
+          .fn()
+          .mockResolvedValue({ id: 'restaurant-1' }),
+      };
+      const service = new AdminPrintingService(
+        repository as never,
+        {
+          getIntegrationLogs: jest.fn().mockReturnValue({ items: [] }),
+        } as never,
+      );
+      const user = {
+        uid: 'business-1',
+        tid: 'tenant-1',
+        rid: 'restaurant-1',
+        role: 'BUSINESS_ADMIN',
+      } as never;
+
+      const response = await service.updateSettings(user, {}, { paperSize });
+      const serialized = JSON.parse(JSON.stringify(response)) as {
+        data: { settings: { paperSize: string } };
+      };
+
+      expect(repository.updateRestaurantSettings).toHaveBeenCalledWith(
+        'restaurant-1',
+        { printing: { paperSize } },
+      );
+      expect(serialized.data.settings.paperSize).toBe(paperSize);
+    },
+  );
 
   it('updates restaurant printing settings for business admin restaurant scope', async () => {
     const repository = {
