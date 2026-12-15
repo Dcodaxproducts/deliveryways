@@ -1,11 +1,15 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
+import { Type } from 'class-transformer';
 import {
   IsBoolean,
   IsEmail,
+  IsInt,
   IsOptional,
   IsString,
   Matches,
+  Max,
   MaxLength,
+  Min,
   MinLength,
 } from 'class-validator';
 
@@ -63,4 +67,29 @@ export class ResetPosPrinterPasswordDto {
   @IsString()
   @MinLength(12)
   newPassword!: string;
+}
+
+export class ListPosPrinterAccountsDto {
+  @ApiProperty({ description: 'Currently selected restaurant' })
+  @IsString()
+  restaurantId!: string;
+
+  @ApiPropertyOptional({ description: 'Opaque account cursor' })
+  @IsOptional()
+  @IsString()
+  cursor?: string;
+
+  @ApiPropertyOptional({ default: 20, minimum: 1, maximum: 100 })
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  @Max(100)
+  limit = 20;
+}
+
+export class ListPosPrinterBranchesDto {
+  @ApiProperty({ description: 'Currently selected restaurant' })
+  @IsString()
+  restaurantId!: string;
 }

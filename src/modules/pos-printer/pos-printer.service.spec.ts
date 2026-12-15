@@ -76,7 +76,11 @@ describe('PosPrinterService security boundaries', () => {
     repository.findById.mockResolvedValue(account);
     repository.update.mockResolvedValue(account);
     repository.deactivatePushTokens.mockResolvedValue({ count: 1 });
-    repository.list.mockResolvedValue([account]);
+    repository.list.mockResolvedValue({
+      items: [account],
+      hasMore: false,
+      nextCursor: null,
+    });
     repository.listBranches.mockResolvedValue([
       { id: 'branch-1', name: 'Main' },
     ]);
@@ -134,19 +138,80 @@ describe('PosPrinterService security boundaries', () => {
   });
 
   it('limits branch choices to the scoped super admin staff assignment', async () => {
-    await service.listBranches({
-      uid: 'staff-1',
-      role: UserRoleEnum.STAFF,
-      ownerUserId: 'owner-1',
-      panelType: 'SUPER_ADMIN',
-      tid: 'tenant-1',
-      restaurantAccess: { branchIds: ['branch-1'] },
-    });
+    await service.listBranches(
+      {
+        uid: 'staff-1',
+        role: UserRoleEnum.STAFF,
+        ownerUserId: 'owner-1',
+        panelType: 'SUPER_ADMIN',
+        tid: 'tenant-1',
+        restaurantAccess: { branchIds: ['branch-1'] },
+      },
+      { restaurantId: 'restaurant-1' },
+    );
 
     expect(repository.listBranches).toHaveBeenCalledWith({
       tenantId: 'tenant-1',
+      restaurantId: 'restaurant-1',
       OR: [{ id: { in: ['branch-1'] } }],
     });
+  });
+
+  it('scopes every page to the selected restaurant and authenticated tenant', async () => {
+    repository.list.mockResolvedValueOnce({
+      items: [account],
+      hasMore: true,
+      nextCursor: 'printer-1',
+    });
+
+    const result = await service.list(businessAdmin, {
+      restaurantId: 'restaurant-1',
+      cursor: 'previous-printer',
+      limit: 1,
+    });
+
+    expect(repository.list).toHaveBeenCalledWith(
+      expect.objectContaining({
+        tenantId: 'tenant-1',
+        restaurantId: 'restaurant-1',
+        ownerUserId: 'owner-1',
+      }),
+      expect.objectContaining({ cursor: 'previous-printer', limit: 1 }),
+    );
+    expect(result.meta).toEqual({
+      nextCursor: 'printer-1',
+      hasMore: true,
+      limit: 1,
+    });
+  });
+
+  it('does not broaden a selected restaurant to another tenant', async () => {
+    await service.list(
+      { ...businessAdmin, tid: 'tenant-2' },
+      { restaurantId: 'restaurant-1', limit: 20 },
+    );
+
+    expect(repository.list).toHaveBeenCalledWith(
+      expect.objectContaining({
+        tenantId: 'tenant-2',
+        restaurantId: 'restaurant-1',
+      }),
+      expect.any(Object),
+    );
+    expect(repository.list).not.toHaveBeenCalledWith(
+      expect.objectContaining({ tenantId: 'tenant-1' }),
+      expect.any(Object),
+    );
+  });
+
+  it('rejects branch admins selecting another restaurant', async () => {
+    await expect(
+      service.list(branchAdmin, {
+        restaurantId: 'restaurant-2',
+        limit: 20,
+      }),
+    ).rejects.toThrow(ForbiddenException);
+    expect(repository.list).not.toHaveBeenCalled();
   });
 
   it('rejects scoped staff provisioning outside assigned branches', async () => {

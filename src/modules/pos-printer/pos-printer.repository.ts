@@ -127,12 +127,24 @@ export class PosPrinterRepository {
     });
   }
 
-  list(where: Prisma.StaffUserWhereInput) {
-    return this.prisma.staffUser.findMany({
+  async list(
+    where: Prisma.StaffUserWhereInput,
+    query: { cursor?: string; limit: number },
+  ) {
+    const accounts = await this.prisma.staffUser.findMany({
       where,
+      ...(query.cursor ? { cursor: { id: query.cursor }, skip: 1 } : {}),
+      take: query.limit + 1,
       include: { branch: { select: { id: true, name: true } } },
-      orderBy: { createdAt: 'desc' },
+      orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
     });
+    const hasMore = accounts.length > query.limit;
+    const items = hasMore ? accounts.slice(0, query.limit) : accounts;
+    return {
+      items,
+      hasMore,
+      nextCursor: hasMore ? (items.at(-1)?.id ?? null) : null,
+    };
   }
 
   deactivatePushTokens(id: string) {

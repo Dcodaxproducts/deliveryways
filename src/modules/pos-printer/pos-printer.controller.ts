@@ -1,9 +1,19 @@
-import { Body, Controller, Get, Param, Patch, Post } from '@nestjs/common';
+import {
+  Body,
+  Controller,
+  Get,
+  Param,
+  Patch,
+  Post,
+  Query,
+} from '@nestjs/common';
 import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
 import { AuthUserContext, CurrentUser, Roles } from '../../common/decorators';
 import { RolesEnum } from '../../common/enums';
 import {
   CreatePosPrinterAccountDto,
+  ListPosPrinterAccountsDto,
+  ListPosPrinterBranchesDto,
   ResetPosPrinterPasswordDto,
   UpdatePosPrinterStatusDto,
 } from './dto';
@@ -25,13 +35,19 @@ export class PosPrinterController {
   }
 
   @Get()
-  list(@CurrentUser() user: AuthUserContext) {
-    return this.service.list(user);
+  list(
+    @CurrentUser() user: AuthUserContext,
+    @Query() query: ListPosPrinterAccountsDto,
+  ) {
+    return this.service.list(user, query);
   }
 
   @Get('branches')
-  listBranches(@CurrentUser() user: AuthUserContext) {
-    return this.service.listBranches(user);
+  listBranches(
+    @CurrentUser() user: AuthUserContext,
+    @Query() query: ListPosPrinterBranchesDto,
+  ) {
+    return this.service.listBranches(user, query);
   }
 
   @Patch(':id/status')

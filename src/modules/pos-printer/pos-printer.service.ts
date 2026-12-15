@@ -12,6 +12,8 @@ import { AuthUserContext } from '../../common/decorators';
 import { UserRoleEnum } from '../../common/enums';
 import {
   CreatePosPrinterAccountDto,
+  ListPosPrinterAccountsDto,
+  ListPosPrinterBranchesDto,
   ResetPosPrinterPasswordDto,
   UpdatePosPrinterStatusDto,
 } from './dto';
@@ -93,18 +95,25 @@ export class PosPrinterService {
     };
   }
 
-  async list(user: AuthUserContext) {
-    const where = this.buildScopeWhere(user);
-    const accounts = await this.repository.list(where);
+  async list(user: AuthUserContext, query: ListPosPrinterAccountsDto) {
+    const restaurantId = this.assertRestaurantScope(user, query.restaurantId);
+    const where = this.buildScopeWhere(user, restaurantId);
+    const page = await this.repository.list(where, query);
     return {
-      data: accounts.map((account) => this.toResponse(account)),
+      data: page.items.map((account) => this.toResponse(account)),
+      meta: {
+        nextCursor: page.nextCursor,
+        hasMore: page.hasMore,
+        limit: query.limit,
+      },
       message: 'POS printer accounts fetched successfully',
     };
   }
 
-  async listBranches(user: AuthUserContext) {
+  async listBranches(user: AuthUserContext, query: ListPosPrinterBranchesDto) {
+    const restaurantId = this.assertRestaurantScope(user, query.restaurantId);
     const branches = await this.repository.listBranches(
-      this.buildBranchScopeWhere(user),
+      this.buildBranchScopeWhere(user, restaurantId),
     );
     return {
       data: branches,
@@ -160,11 +169,15 @@ export class PosPrinterService {
     return account;
   }
 
-  private buildScopeWhere(user: AuthUserContext): Prisma.StaffUserWhereInput {
+  private buildScopeWhere(
+    user: AuthUserContext,
+    restaurantId: string,
+  ): Prisma.StaffUserWhereInput {
     if (user.role === UserRoleEnum.BUSINESS_ADMIN && user.tid) {
       return {
         ownerUserId: user.uid,
         tenantId: user.tid,
+        restaurantId,
         accountType: StaffAccountType.POS_PRINTER,
         deletedAt: null,
       };
@@ -189,6 +202,7 @@ export class PosPrinterService {
       return {
         ownerUserId: user.ownerUserId,
         ...(user.tid ? { tenantId: user.tid } : {}),
+        restaurantId,
         accountType: StaffAccountType.POS_PRINTER,
         deletedAt: null,
         ...this.buildStaffScopeFilter(scope, 'branchId'),
@@ -199,19 +213,52 @@ export class PosPrinterService {
 
   private buildBranchScopeWhere(
     user: AuthUserContext,
+    restaurantId: string,
   ): Prisma.BranchWhereInput {
     if (user.role === UserRoleEnum.BUSINESS_ADMIN && user.tid) {
-      return { tenantId: user.tid };
+      return { tenantId: user.tid, restaurantId };
     }
     if (user.role === UserRoleEnum.BRANCH_ADMIN && user.tid && user.bid) {
-      return { tenantId: user.tid, id: user.bid };
+      return { tenantId: user.tid, restaurantId, id: user.bid };
     }
     if (user.role === UserRoleEnum.STAFF && user.ownerUserId) {
       const scope = this.resolveStaffScope(user);
       return {
         ...(user.tid ? { tenantId: user.tid } : {}),
+        restaurantId,
         ...this.buildStaffScopeFilter(scope, 'id'),
       };
+    }
+    throw new ForbiddenException('Restaurant admin scope is required');
+  }
+
+  private assertRestaurantScope(
+    user: AuthUserContext,
+    requestedRestaurantId: string,
+  ): string {
+    if (!user.tid) {
+      throw new ForbiddenException('Tenant scope is required');
+    }
+    if (user.role === UserRoleEnum.BUSINESS_ADMIN) {
+      return requestedRestaurantId;
+    }
+    if (user.role === UserRoleEnum.BRANCH_ADMIN) {
+      if (user.rid !== requestedRestaurantId) {
+        throw new ForbiddenException('Restaurant is outside your admin scope');
+      }
+      return requestedRestaurantId;
+    }
+    if (user.role === UserRoleEnum.STAFF) {
+      const scope = this.resolveStaffScope(user);
+      if (
+        !scope.hasAllRestaurantsAccess &&
+        user.rid !== requestedRestaurantId &&
+        !scope.restaurantIds.includes(requestedRestaurantId) &&
+        scope.branchIds.length === 0
+      ) {
+        throw new ForbiddenException('Restaurant is outside your staff scope');
+      }
+      return requestedRestaurantId;
     }
     throw new ForbiddenException('Restaurant admin scope is required');
   }
