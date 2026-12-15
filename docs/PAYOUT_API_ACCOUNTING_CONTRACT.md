@@ -35,9 +35,15 @@ platformCollectedAmount - totalDeductionsAmount
   = restaurantPayoutAmount + reconciliationDifferenceAmount
 ```
 
-VAT and transaction fees are never recomputed from an aggregate rate. Refunds
-reduce provider-collected funds and the commissionable amount. Direct payments
-may accrue commission under the subscription snapshot, but are never treated as
+Transaction fees are never recomputed from an aggregate rate. Service-fee VAT
+is calculated once on the capped aggregate net service fee, never by summing
+rounded per-order VAT. Monetary outputs use decimal minor-unit arithmetic and
+commercial half-up rounding (positive half-cent values round up) only at that
+aggregate boundary. The exact gross fee is then allocated back to order lines;
+line allocations must sum to the aggregate without changing payout totals.
+Refunds reduce provider-collected funds and the commissionable amount. Direct
+payments may accrue commission under the subscription snapshot, but are never
+treated as
 platform-held customer funds; a service fee is withheld only up to the available
 platform-collected payout. Payout calculation remains bounded, tenant-scoped,
 and idempotent under the existing payout source key and finalization lock.
@@ -54,7 +60,25 @@ reconciliationDifferenceAmount = 0.00
 ```
 
 Customer-paid charges and any transaction fee already included in the persisted
-EUR 3.68 are not deducted again.
+EUR 3.68 are not deducted again. Therefore the canonical value for this dataset
+is EUR 15.47 service fee, EUR 19.15 total deductions, and EUR 72.65 payout.
+
+For the 01.12.2026–15.12.2026 acceptance dataset (85 orders, EUR 1,835.25
+platform-collected), the calendar-month commission cap is applied to net
+commission before VAT. No elapsed-day proration is applied because the payout
+contract defines a calendar-month cap, not a prorated subscription charge:
+
+```text
+capped net service fee = min(accrued commission, 99.00) = 99.00
+VAT = round-half-up(99.00 × 19%, 2) = 18.81
+gross service fee = 99.00 + 18.81 = 117.81
+payout before other deductions = 1,835.25 - 117.81 = 1,717.44
+```
+
+Wallet and payout-invoice calculations use this same aggregate minor-unit rule.
+Equivalent restaurant, order set, calendar period, cap history, and snapshot
+inputs must therefore produce identical canonical totals and a zero
+reconciliation difference.
 
 ## Compatibility and historical snapshots
 
@@ -65,6 +89,13 @@ through subscription invoicing and are not a second payout deduction.
 
 `payoutPeriod` and `payoutPeriodSummary` are canonical. `billingPeriod` and
 `billingPeriodSummary` remain deprecated aliases.
+
+Live wallet and invoice previews use the same half-open `[from, to)` period
+rule. `paidAt` is the canonical occurrence timestamp; orders without
+a payment timestamp use `createdAt`. A finalized invoice returns its immutable
+stored snapshot, so it is comparable to a wallet calculation only when restaurant,
+order set, period boundaries, plan snapshot, and prior monthly-cap history are the
+same. The API does not silently rewrite historical evidence to match current data.
 
 Stored snapshots are immutable accounting evidence. Snapshots marked
 `BILLED_SEPARATELY_NOT_DEDUCTED` retain their original payout, deduction total,

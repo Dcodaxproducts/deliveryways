@@ -59,6 +59,7 @@ import {
   PackagePlansRepository,
 } from './package-plans.repository';
 import {
+  calculateCanonicalServiceFee,
   lastCompletedRestaurantPayoutPeriod,
   listRestaurantLocalMonths,
   nextRestaurantPayoutAt,
@@ -921,23 +922,21 @@ export class PackagePlansService {
     const serviceFeeNetAmount = this.sumDecimalValues(
       lineItems.map((item) => item.platformCommissionAmount),
     );
-    const serviceFeeVatMultiplier = new Prisma.Decimal(1).plus(
-      vatPercentage.div(100),
-    );
-    const serviceFeeDeductedNetAmount = Prisma.Decimal.min(
-      serviceFeeNetAmount,
-      availablePayoutBeforeMonthlyFee.div(serviceFeeVatMultiplier),
-    ).toDecimalPlaces(2);
-    const serviceFeeVatAmount = serviceFeeDeductedNetAmount
-      .mul(vatPercentage)
-      .div(100)
-      .toDecimalPlaces(2);
-    const grossServiceFeeAmount = serviceFeeDeductedNetAmount
-      .plus(serviceFeeVatAmount)
-      .toDecimalPlaces(2);
-    const grossAccruedServiceFeeAmount = serviceFeeNetAmount
-      .mul(serviceFeeVatMultiplier)
-      .toDecimalPlaces(2);
+    const deductedServiceFee = calculateCanonicalServiceFee({
+      accruedNetAmount: serviceFeeNetAmount,
+      availableAmount: availablePayoutBeforeMonthlyFee,
+      taxRatePercentage: vatPercentage,
+    });
+    const serviceFeeDeductedNetAmount = deductedServiceFee.netAmount;
+    const serviceFeeVatAmount = deductedServiceFee.taxAmount;
+    const grossServiceFeeAmount = deductedServiceFee.grossAmount;
+    const grossAccruedServiceFeeAmount = calculateCanonicalServiceFee({
+      accruedNetAmount: serviceFeeNetAmount,
+      availableAmount: serviceFeeNetAmount.mul(
+        new Prisma.Decimal(1).plus(vatPercentage.div(100)),
+      ),
+      taxRatePercentage: vatPercentage,
+    }).grossAmount;
     const totalDeductionsAmount = deductionsBeforeMonthlyFee
       .plus(grossServiceFeeAmount)
       .toDecimalPlaces(2);
@@ -2646,33 +2645,81 @@ export class PackagePlansService {
       const availablePayout = this.sumDecimalValues(
         monthLineItems.map((item) => item.restaurantPayoutAmount),
       );
+      const taxRatePercentage = new Prisma.Decimal(plan?.vatPercentage ?? 0);
       const monthlyFeeVatMultiplier = new Prisma.Decimal(1).plus(
-        new Prisma.Decimal(plan?.vatPercentage ?? 0).div(100),
+        taxRatePercentage.div(100),
       );
-      let serviceFeeDeductedThisPayout = Prisma.Decimal.min(
-        commissionAccruedThisPayout,
-        availablePayout.div(monthlyFeeVatMultiplier),
-      ).toDecimalPlaces(2);
+      const canonicalServiceFee = calculateCanonicalServiceFee({
+        accruedNetAmount: commissionAccruedThisPayout,
+        availableAmount: availablePayout,
+        taxRatePercentage,
+      });
+      let serviceFeeDeductedThisPayout = canonicalServiceFee.netAmount;
 
       for (const item of monthLineItems) {
         if (serviceFeeDeductedThisPayout.lessThanOrEqualTo(0)) break;
         const lineFee = Prisma.Decimal.min(
           item.restaurantPayoutAmount.div(monthlyFeeVatMultiplier),
           serviceFeeDeductedThisPayout,
-        ).toDecimalPlaces(2);
-        const lineFeeVat = lineFee
-          .mul(plan?.vatPercentage ?? 0)
-          .div(100)
-          .toDecimalPlaces(2);
+        ).toDecimalPlaces(2, Prisma.Decimal.ROUND_DOWN);
         item.monthlyFeeAmount = lineFee;
-        item.monthlyFeeVatAmount = lineFeeVat;
-        item.vatAmount = item.vatAmount.plus(lineFeeVat).toDecimalPlaces(2);
-        item.restaurantPayoutAmount = Prisma.Decimal.max(
-          item.restaurantPayoutAmount.minus(lineFee).minus(lineFeeVat),
-          new Prisma.Decimal(0),
-        ).toDecimalPlaces(2);
+        item.restaurantPayoutAmount = item.restaurantPayoutAmount
+          .minus(lineFee)
+          .toDecimalPlaces(2);
         serviceFeeDeductedThisPayout =
           serviceFeeDeductedThisPayout.minus(lineFee);
+      }
+      for (const item of monthLineItems) {
+        if (serviceFeeDeductedThisPayout.lessThanOrEqualTo(0)) break;
+        const roundingRemainder = Prisma.Decimal.min(
+          item.restaurantPayoutAmount,
+          serviceFeeDeductedThisPayout,
+        ).toDecimalPlaces(2, Prisma.Decimal.ROUND_DOWN);
+        item.monthlyFeeAmount = item.monthlyFeeAmount
+          .plus(roundingRemainder)
+          .toDecimalPlaces(2);
+        item.restaurantPayoutAmount = item.restaurantPayoutAmount
+          .minus(roundingRemainder)
+          .toDecimalPlaces(2);
+        serviceFeeDeductedThisPayout =
+          serviceFeeDeductedThisPayout.minus(roundingRemainder);
+      }
+
+      let serviceFeeTaxToAllocate = canonicalServiceFee.taxAmount;
+      for (const item of monthLineItems) {
+        if (serviceFeeTaxToAllocate.lessThanOrEqualTo(0)) break;
+        const lineFeeVat = Prisma.Decimal.min(
+          item.monthlyFeeAmount
+            .mul(taxRatePercentage)
+            .div(100)
+            .toDecimalPlaces(2, Prisma.Decimal.ROUND_HALF_UP),
+          item.restaurantPayoutAmount,
+          serviceFeeTaxToAllocate,
+        );
+        item.monthlyFeeVatAmount = lineFeeVat;
+        item.vatAmount = item.vatAmount.plus(lineFeeVat).toDecimalPlaces(2);
+        item.restaurantPayoutAmount = item.restaurantPayoutAmount
+          .minus(lineFeeVat)
+          .toDecimalPlaces(2);
+        serviceFeeTaxToAllocate = serviceFeeTaxToAllocate.minus(lineFeeVat);
+      }
+      for (const item of monthLineItems) {
+        if (serviceFeeTaxToAllocate.lessThanOrEqualTo(0)) break;
+        const roundingRemainder = Prisma.Decimal.min(
+          item.restaurantPayoutAmount,
+          serviceFeeTaxToAllocate,
+        ).toDecimalPlaces(2, Prisma.Decimal.ROUND_DOWN);
+        item.monthlyFeeVatAmount = item.monthlyFeeVatAmount
+          .plus(roundingRemainder)
+          .toDecimalPlaces(2);
+        item.vatAmount = item.vatAmount
+          .plus(roundingRemainder)
+          .toDecimalPlaces(2);
+        item.restaurantPayoutAmount = item.restaurantPayoutAmount
+          .minus(roundingRemainder)
+          .toDecimalPlaces(2);
+        serviceFeeTaxToAllocate =
+          serviceFeeTaxToAllocate.minus(roundingRemainder);
       }
 
       const deductedThisPayout = this.sumDecimalValues(

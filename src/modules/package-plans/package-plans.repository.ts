@@ -753,16 +753,20 @@ export class PackagePlansRepository {
         ...(recognizeConfirmedOrders
           ? {
               status: { in: SUCCESSFUL_ORDER_STATUSES },
-              createdAt: { gte: fromDate, lt: toDate },
+              OR: [
+                { paidAt: { gte: fromDate, lt: toDate } },
+                {
+                  paidAt: null,
+                  createdAt: { gte: fromDate, lt: toDate },
+                },
+              ],
             }
           : {
               paymentStatus: PaymentStatus.PAID,
               paidAt: { gte: fromDate, lt: toDate },
             }),
       },
-      orderBy: recognizeConfirmedOrders
-        ? [{ createdAt: 'asc' }]
-        : [{ paidAt: 'asc' }, { createdAt: 'asc' }],
+      orderBy: [{ paidAt: 'asc' }, { createdAt: 'asc' }, { id: 'asc' }],
       select: {
         id: true,
         branchId: true,

@@ -6,6 +6,7 @@ import {
 import {
   allocateMonthlyCommission,
   allocateMonthlyFee,
+  calculateCanonicalServiceFee,
   lastCompletedRestaurantPayoutPeriod,
   listRestaurantLocalMonths,
   monthlyFeeInstallment,
@@ -17,6 +18,32 @@ import {
 } from './payout-accounting';
 
 describe('payout accounting', () => {
+  it('calculates capped service-fee VAT once at the aggregate boundary', () => {
+    const fee = calculateCanonicalServiceFee({
+      accruedNetAmount: new Prisma.Decimal('99.00'),
+      availableAmount: new Prisma.Decimal('1835.25'),
+      taxRatePercentage: new Prisma.Decimal(19),
+    });
+
+    expect(fee.netAmount.toNumber()).toBe(99);
+    expect(fee.taxAmount.toNumber()).toBe(18.81);
+    expect(fee.grossAmount.toNumber()).toBe(117.81);
+  });
+
+  it('uses commercial half-up rounding at exact half-cent VAT boundaries', () => {
+    const fee = calculateCanonicalServiceFee({
+      accruedNetAmount: new Prisma.Decimal('0.05'),
+      availableAmount: new Prisma.Decimal(1),
+      taxRatePercentage: new Prisma.Decimal(10),
+    });
+
+    expect(fee).toEqual({
+      netAmount: new Prisma.Decimal('0.05'),
+      taxAmount: new Prisma.Decimal('0.01'),
+      grossAmount: new Prisma.Decimal('0.06'),
+    });
+  });
+
   it('allocates an explicit 7% commission up to 100 in one local month', () => {
     let allocated = new Prisma.Decimal(0);
     const deductions = [400, 500, 700, 800].map((grossAmount) => {

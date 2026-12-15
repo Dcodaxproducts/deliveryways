@@ -1323,6 +1323,131 @@ describe('PackagePlansService', () => {
     ).toHaveBeenCalledTimes(1);
   });
 
+  it('returns identical capped service fees for wallet and invoice screenshot periods', async () => {
+    const subscription = makeSubscription({
+      startsAt: new Date('2026-12-01T00:00:00.000Z'),
+      nextBillingAt: new Date('2027-01-01T00:00:00.000Z'),
+      planSnapshot: {
+        ...makeSubscription().planSnapshot,
+        commissionType: PackageCommissionType.PERCENTAGE,
+        commissionPercentage: 10,
+        commissionFixedAmount: 0,
+        commissionCapAmount: 99,
+        vatPercentage: 19,
+      },
+    });
+    const paidAt = new Date('2026-12-10T12:00:00.000Z');
+    const amounts = [
+      ...Array.from({ length: 84 }, () => new Prisma.Decimal('21.59')),
+      new Prisma.Decimal('21.69'),
+    ];
+    const orders = amounts.map((amount, index) =>
+      makePaidOrder({
+        id: `screenshot-order-${index + 1}`,
+        totalAmount: amount,
+        transactionFeeAmount: new Prisma.Decimal(0),
+        paidAt,
+        createdAt: new Date(paidAt.getTime() - 60_000),
+        transactions: [
+          {
+            ...makePaidOrder().transactions[0],
+            id: `screenshot-transaction-${index + 1}`,
+            amount,
+            currency: 'EUR',
+            processedAt: paidAt,
+          },
+        ],
+      }),
+    );
+    const restaurant = {
+      id: 'restaurant-american-corner',
+      tenantId: 'tenant-1',
+      name: 'American Corner',
+      slug: 'american-corner',
+      supportContact: { email: 'support@american-corner.test' },
+      settings: { timezone: 'Europe/Berlin' },
+      tenant: {
+        id: 'tenant-1',
+        name: 'Tenant One',
+        slug: 'tenant-one',
+        owner: {
+          id: 'owner-1',
+          email: 'owner@american-corner.test',
+          role: 'BUSINESS_ADMIN',
+          tenantId: 'tenant-1',
+          isApproved: true,
+          isActive: true,
+          deletedAt: null,
+        },
+      },
+    };
+    const repository = {
+      findRestaurantPayoutScope: jest.fn().mockResolvedValue(restaurant),
+      findActiveRestaurantSubscription: jest
+        .fn()
+        .mockResolvedValue(subscription),
+      listPaidRestaurantOrders: jest.fn().mockResolvedValue(orders),
+      listRestaurantWalletPayoutOrders: jest.fn().mockResolvedValue(orders),
+      listRestaurantSpecialPayoutInvoices: jest.fn().mockResolvedValue([]),
+      listRestaurantMonthlyPayoutInvoices: jest.fn().mockResolvedValue([]),
+      findRestaurantWalletAccount: jest.fn().mockResolvedValue({
+        balance: new Prisma.Decimal('1835.25'),
+        currency: 'EUR',
+      }),
+      findRestaurantPayoutSchedule: jest.fn().mockResolvedValue({
+        eligibleFromAt: new Date('2026-11-30T23:00:00.000Z'),
+        lastFinalizedAt: null,
+        automaticAnchorAt: null,
+      }),
+    };
+    const service = new PackagePlansService(repository as never, undefined, {
+      getDefaultCurrencyCode: jest.fn().mockResolvedValue('EUR'),
+      getSettings: jest.fn().mockResolvedValue({ data: {} }),
+    } as never);
+
+    const wallet = await service.getRestaurantPayoutBalanceSummary(
+      restaurant.id,
+      new Date('2026-12-15T12:00:00.000Z'),
+    );
+    const invoice = await service.getWeeklyPayoutInvoice(superAdmin, {
+      restaurantId: restaurant.id,
+      fromDate: '2026-11-30T23:00:00.000Z',
+      toDate: '2026-12-15T23:00:00.000Z',
+    });
+
+    const walletContract = {
+      ordersCount: wallet.ordersCount,
+      platformCollectedAmount: wallet.platformCollectedAmount,
+      serviceFeeDeductedNetAmount: wallet.serviceFeeDeductedNetAmount,
+      serviceFeeDeductedAmount: wallet.serviceFeeDeductedAmount,
+      totalDeductionsAmount: wallet.totalDeductionsAmount,
+      restaurantPayoutAmount: wallet.restaurantPayoutAmount,
+      reconciliationDifferenceAmount: wallet.reconciliationDifferenceAmount,
+    };
+    const invoiceContract = {
+      ordersCount: invoice.data.totals.ordersCount,
+      platformCollectedAmount: invoice.data.totals.platformCollectedAmount,
+      serviceFeeDeductedNetAmount:
+        invoice.data.totals.serviceFeeDeductedNetAmount,
+      serviceFeeDeductedAmount: invoice.data.totals.serviceFeeDeductedAmount,
+      totalDeductionsAmount: invoice.data.totals.totalDeductionsAmount,
+      restaurantPayoutAmount: invoice.data.totals.restaurantPayoutAmount,
+      reconciliationDifferenceAmount:
+        invoice.data.totals.reconciliationDifferenceAmount,
+    };
+
+    expect(invoiceContract).toEqual(walletContract);
+    expect(walletContract).toEqual({
+      ordersCount: 85,
+      platformCollectedAmount: 1835.25,
+      serviceFeeDeductedNetAmount: 99,
+      serviceFeeDeductedAmount: 117.81,
+      totalDeductionsAmount: 117.81,
+      restaurantPayoutAmount: 1717.44,
+      reconciliationDifferenceAmount: 0,
+    });
+  });
+
   it('does not reinterpret legacy separately billed commission snapshots', () => {
     const service = new PackagePlansService({} as never);
     const hydrate = (
@@ -2159,7 +2284,7 @@ describe('PackagePlansService', () => {
     });
   });
 
-  it('sums actual many-small-order fee components without residual tax derivation', async () => {
+  it('rounds VAT once on the aggregate service fee for many small orders', async () => {
     const subscription = makeSubscription({
       planSnapshot: {
         ...makeSubscription().planSnapshot,
@@ -2210,7 +2335,10 @@ describe('PackagePlansService', () => {
       grossAmount: 5,
       restaurantTransactionFeeNetAmount: 1,
       restaurantTransactionFeeAmount: 1,
-      restaurantPayoutAmount: 2.68,
+      serviceFeeDeductedNetAmount: 0.99,
+      serviceFeeDeductedAmount: 1.18,
+      restaurantPayoutAmount: 2.82,
+      reconciliationDifferenceAmount: 0,
     });
     expect(
       result.data.lineItems.reduce(

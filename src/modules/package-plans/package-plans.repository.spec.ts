@@ -311,7 +311,7 @@ describe('PackagePlansRepository wallet settlement', () => {
 });
 
 describe('PackagePlansRepository commission order recognition', () => {
-  it('filters confirmed fulfillment states by order creation period', async () => {
+  it('uses paid-at with an unpaid creation fallback for payout periods', async () => {
     const findMany = jest
       .fn<Promise<unknown[]>, [Prisma.OrderFindManyArgs]>()
       .mockResolvedValue([]);
@@ -342,11 +342,15 @@ describe('PackagePlansRepository commission order recognition', () => {
         OrderStatus.DELIVERED,
       ],
     });
-    expect(findManyArgs?.where?.createdAt).toEqual({
-      gte: fromDate,
-      lt: toDate,
-    });
-    expect(findManyArgs?.orderBy).toEqual([{ createdAt: 'asc' }]);
+    expect(findManyArgs?.where?.OR).toEqual([
+      { paidAt: { gte: fromDate, lt: toDate } },
+      { paidAt: null, createdAt: { gte: fromDate, lt: toDate } },
+    ]);
+    expect(findManyArgs?.orderBy).toEqual([
+      { paidAt: 'asc' },
+      { createdAt: 'asc' },
+      { id: 'asc' },
+    ]);
   });
 });
 

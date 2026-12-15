@@ -308,6 +308,61 @@ export function payoutOpportunitiesInLocalMonth(
   return new Date(Date.UTC(Number(match[1]), Number(match[2]), 0)).getUTCDate();
 }
 
+export type CanonicalServiceFee = {
+  netAmount: Prisma.Decimal;
+  taxAmount: Prisma.Decimal;
+  grossAmount: Prisma.Decimal;
+};
+
+/**
+ * Calculates the tax-inclusive service fee at the legal invoice-total boundary.
+ * Net commission is capped first, then VAT is calculated once on that aggregate.
+ * Every published amount is converted to minor units with commercial half-up
+ * rounding; VAT must never be accumulated from rounded per-order tax amounts.
+ */
+export function calculateCanonicalServiceFee(input: {
+  accruedNetAmount: Prisma.Decimal;
+  availableAmount: Prisma.Decimal;
+  taxRatePercentage: Prisma.Decimal;
+}): CanonicalServiceFee {
+  const toMinorUnits = (value: Prisma.Decimal) =>
+    Prisma.Decimal.max(value, 0)
+      .mul(100)
+      .toDecimalPlaces(0, Prisma.Decimal.ROUND_HALF_UP);
+  const fromMinorUnits = (value: Prisma.Decimal) => value.div(100);
+  const availableMinorUnits = toMinorUnits(input.availableAmount);
+  const taxMultiplier = new Prisma.Decimal(1).plus(
+    input.taxRatePercentage.div(100),
+  );
+  let netMinorUnits = Prisma.Decimal.min(
+    toMinorUnits(input.accruedNetAmount),
+    availableMinorUnits
+      .div(taxMultiplier)
+      .toDecimalPlaces(0, Prisma.Decimal.ROUND_DOWN),
+  );
+
+  const taxMinorUnitsFor = (net: Prisma.Decimal) =>
+    net
+      .mul(input.taxRatePercentage)
+      .div(100)
+      .toDecimalPlaces(0, Prisma.Decimal.ROUND_HALF_UP);
+
+  while (
+    netMinorUnits
+      .plus(taxMinorUnitsFor(netMinorUnits))
+      .greaterThan(availableMinorUnits)
+  ) {
+    netMinorUnits = netMinorUnits.minus(1);
+  }
+
+  const taxMinorUnits = taxMinorUnitsFor(netMinorUnits);
+  return {
+    netAmount: fromMinorUnits(netMinorUnits),
+    taxAmount: fromMinorUnits(taxMinorUnits),
+    grossAmount: fromMinorUnits(netMinorUnits.plus(taxMinorUnits)),
+  };
+}
+
 export function monthlyFeeInstallment(
   monthlyFee: Prisma.Decimal,
   payoutSequence: number,
