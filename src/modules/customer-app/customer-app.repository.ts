@@ -35,6 +35,7 @@ const publicMenuItemVariationCardSelect = {
 
 const PUBLIC_CUISINE_MENU_LIMIT = 500;
 const PUBLIC_CUISINE_CATEGORY_LIMIT_PER_CUISINE = 200;
+const LEGACY_RESERVATION_CUSTOMER_SCAN_LIMIT = 100;
 
 const publicMenuItemDetailVariationSelect = {
   id: true,
@@ -546,6 +547,8 @@ export class CustomerAppRepository {
           },
         },
       },
+      orderBy: { id: 'asc' },
+      take: params.customerId ? 1 : LEGACY_RESERVATION_CUSTOMER_SCAN_LIMIT,
     });
   }
 
@@ -2516,14 +2519,21 @@ export class CustomerAppRepository {
         where: {
           id: { in: input.reservationIds },
           tenantId: input.tenantId,
-          restaurantId: input.restaurantId,
-          branchId: input.branchId,
         },
-        select: { id: true },
+        select: { id: true, restaurantId: true, branchId: true },
         take: input.reservationIds.length,
       });
-      if (reservations.length !== input.reservationIds.length) {
+      if (
+        reservations.some(
+          (reservation) =>
+            reservation.restaurantId !== input.restaurantId ||
+            reservation.branchId !== input.branchId,
+        )
+      ) {
         return { matched: false, created: 0 };
+      }
+      if (reservations.length === 0) {
+        return { matched: true, created: 0 };
       }
 
       const result = await tx.tableReservationReadReceipt.createMany({

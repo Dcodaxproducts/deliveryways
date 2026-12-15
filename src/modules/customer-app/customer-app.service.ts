@@ -1871,6 +1871,8 @@ export class CustomerAppService {
         )
         .map((reservation) => ({
           ...reservation,
+          readTrackingSupported: false,
+          durableReservationId: null,
           customer: {
             id: customer.id,
             email: reservation.guestEmail ?? customer.email,
@@ -1891,6 +1893,8 @@ export class CustomerAppService {
     const reservations = [
       ...durableReservations.map((item) => ({
         ...this.toTableReservationRecord(item),
+        readTrackingSupported: true,
+        durableReservationId: item.id,
         customer: {
           id: item.customerId,
           email: item.guestEmail,

@@ -76,7 +76,13 @@ describe('CustomerAppRepository', () => {
   });
 
   it('creates idempotent read receipts only after all IDs match the exact scope', async () => {
-    const findMany = jest.fn().mockResolvedValue([{ id: 'reservation-1' }]);
+    const findMany = jest.fn().mockResolvedValue([
+      {
+        id: 'reservation-1',
+        restaurantId: 'restaurant-1',
+        branchId: 'branch-1',
+      },
+    ]);
     const createMany = jest.fn().mockResolvedValue({ count: 0 });
     const tx = {
       tableReservation: { findMany },
@@ -99,6 +105,14 @@ describe('CustomerAppRepository', () => {
         reservationIds: ['reservation-1'],
       }),
     ).resolves.toEqual({ matched: true, created: 0 });
+    expect(findMany).toHaveBeenCalledWith({
+      where: {
+        id: { in: ['reservation-1'] },
+        tenantId: 'tenant-1',
+      },
+      select: { id: true, restaurantId: true, branchId: true },
+      take: 1,
+    });
     expect(createMany).toHaveBeenCalledWith({
       data: [
         {
@@ -112,6 +126,125 @@ describe('CustomerAppRepository', () => {
       ],
       skipDuplicates: true,
     });
+  });
+
+  it('marks durable IDs from mixed durable and legacy batches', async () => {
+    const findMany = jest.fn().mockResolvedValue([
+      {
+        id: 'durable-1',
+        restaurantId: 'restaurant-1',
+        branchId: 'branch-1',
+      },
+    ]);
+    const createMany = jest.fn().mockResolvedValue({ count: 1 });
+    const tx = {
+      tableReservation: { findMany },
+      tableReservationReadReceipt: { createMany },
+    };
+    const repository = new CustomerAppRepository({
+      $transaction: async <T>(callback: (client: typeof tx) => Promise<T>) =>
+        callback(tx),
+    } as unknown as PrismaService);
+
+    await expect(
+      repository.markTableReservationsSeen({
+        tenantId: 'tenant-1',
+        restaurantId: 'restaurant-1',
+        branchId: 'branch-1',
+        principalType: 'STAFF',
+        principalId: 'staff-1',
+        reservationIds: ['legacy-1', 'durable-1'],
+      }),
+    ).resolves.toEqual({ matched: true, created: 1 });
+    expect(createMany).toHaveBeenCalledWith({
+      data: [
+        expect.objectContaining({
+          reservationId: 'durable-1',
+          principalType: 'STAFF',
+          principalId: 'staff-1',
+        }),
+      ],
+      skipDuplicates: true,
+    });
+  });
+
+  it('treats a legacy-only seen batch as an idempotent no-op', async () => {
+    const findMany = jest.fn().mockResolvedValue([]);
+    const createMany = jest.fn();
+    const tx = {
+      tableReservation: { findMany },
+      tableReservationReadReceipt: { createMany },
+    };
+    const repository = new CustomerAppRepository({
+      $transaction: async <T>(callback: (client: typeof tx) => Promise<T>) =>
+        callback(tx),
+    } as unknown as PrismaService);
+
+    await expect(
+      repository.markTableReservationsSeen({
+        tenantId: 'tenant-1',
+        restaurantId: 'restaurant-1',
+        branchId: 'branch-1',
+        principalType: 'USER',
+        principalId: 'admin-1',
+        reservationIds: ['legacy-1'],
+      }),
+    ).resolves.toEqual({ matched: true, created: 0 });
+    expect(createMany).not.toHaveBeenCalled();
+  });
+
+  it('atomically rejects an out-of-scope durable ID in a mixed batch', async () => {
+    const findMany = jest.fn().mockResolvedValue([
+      {
+        id: 'durable-1',
+        restaurantId: 'restaurant-1',
+        branchId: 'branch-1',
+      },
+      {
+        id: 'durable-other-branch',
+        restaurantId: 'restaurant-1',
+        branchId: 'branch-2',
+      },
+    ]);
+    const createMany = jest.fn();
+    const tx = {
+      tableReservation: { findMany },
+      tableReservationReadReceipt: { createMany },
+    };
+    const repository = new CustomerAppRepository({
+      $transaction: async <T>(callback: (client: typeof tx) => Promise<T>) =>
+        callback(tx),
+    } as unknown as PrismaService);
+
+    await expect(
+      repository.markTableReservationsSeen({
+        tenantId: 'tenant-1',
+        restaurantId: 'restaurant-1',
+        branchId: 'branch-1',
+        principalType: 'USER',
+        principalId: 'admin-1',
+        reservationIds: ['legacy-1', 'durable-1', 'durable-other-branch'],
+      }),
+    ).resolves.toEqual({ matched: false, created: 0 });
+    expect(createMany).not.toHaveBeenCalled();
+  });
+
+  it('bounds legacy reservation customer metadata lookup', async () => {
+    const findMany = jest.fn().mockResolvedValue([]);
+    const repository = new CustomerAppRepository({
+      user: { findMany },
+    } as unknown as PrismaService);
+
+    await repository.findCustomersForTableReservations({
+      restaurantId: 'restaurant-1',
+    });
+
+    expect(findMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        orderBy: { id: 'asc' },
+        take: 100,
+      }),
+    );
   });
 
   it('canonicalizes apex and www custom domains to the same verified restaurant', async () => {

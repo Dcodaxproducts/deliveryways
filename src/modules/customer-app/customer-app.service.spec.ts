@@ -3619,8 +3619,32 @@ describe('CustomerAppService', () => {
     expect(result.message).toBe('Loyalty points redeemed successfully');
   });
 
-  it('lists admin table reservations with customer and branch details', async () => {
+  it('lists mixed durable and legacy reservations with explicit read tracking', async () => {
     const { service, repository } = makeService();
+    repository.findAdminTableReservations.mockResolvedValue([
+      {
+        id: 'durable-reservation-1',
+        tenantId: 'tenant-1',
+        restaurantId: 'restaurant-1',
+        branchId: 'branch-1',
+        customerId: null,
+        reservationDate: new Date('2099-03-31T19:30:00.000Z'),
+        durationMinutes: 30,
+        guestCount: 2,
+        note: null,
+        status: 'REQUESTED',
+        guestName: 'Durable Guest',
+        guestEmail: 'durable@example.com',
+        guestPhone: '+491701111111',
+        idempotencyScope: 'guest:restaurant-1',
+        clientRequestId: '0f26c438-f7e0-4caf-aab4-c43b116b5724',
+        requestFingerprint: 'fingerprint',
+        cancelledAt: null,
+        createdAt: new Date('2099-03-30T10:00:00.000Z'),
+        updatedAt: new Date('2099-03-30T10:00:00.000Z'),
+        customer: null,
+      },
+    ] as never);
     repository.findCustomersForTableReservations.mockResolvedValue([
       {
         id: 'customer-1',
@@ -3668,19 +3692,42 @@ describe('CustomerAppService', () => {
       { page: 1, limit: 20, sortBy: 'createdAt', sortOrder: 'DESC' } as never,
     );
 
+    expect(repository.findAdminTableReservations).toHaveBeenCalledTimes(1);
+    expect(repository.findCustomersForTableReservations).toHaveBeenCalledTimes(
+      1,
+    );
     expect(repository.findCustomersForTableReservations).toHaveBeenCalledWith({
       restaurantId: 'restaurant-1',
       customerId: undefined,
       search: undefined,
     });
-    expect(result.data[0]?.customer).toEqual({
-      id: 'customer-1',
-      email: 'customer@example.com',
-      firstName: 'Bilal',
-      lastName: 'Shah',
-      phone: '03001234567',
-      avatarUrl: 'avatar.jpg',
-    });
+    expect(repository.findBranchesPublicContent).toHaveBeenCalledTimes(1);
+    const durable = result.data.find(
+      (reservation) => reservation.id === 'durable-reservation-1',
+    );
+    const legacy = result.data.find(
+      (reservation) => reservation.id === 'reservation-1',
+    );
+    expect(durable).toEqual(
+      expect.objectContaining({
+        readTrackingSupported: true,
+        durableReservationId: 'durable-reservation-1',
+      }),
+    );
+    expect(legacy).toEqual(
+      expect.objectContaining({
+        readTrackingSupported: false,
+        durableReservationId: null,
+        customer: {
+          id: 'customer-1',
+          email: 'customer@example.com',
+          firstName: 'Bilal',
+          lastName: 'Shah',
+          phone: '03001234567',
+          avatarUrl: 'avatar.jpg',
+        },
+      }),
+    );
     expect(result.data[0]?.branch).toEqual({
       id: 'branch-1',
       name: 'Main Branch',
@@ -3688,6 +3735,42 @@ describe('CustomerAppService', () => {
       coverImage: 'cover.jpg',
       description: 'Downtown branch',
     });
+  });
+
+  it('accepts a mixed durable and legacy seen batch without blocking the durable receipt', async () => {
+    const { service, repository } = makeService();
+    repository.findBranchPublicContent.mockResolvedValue({
+      id: 'branch-1',
+      tenantId: 'tenant-1',
+      restaurantId: 'restaurant-1',
+    });
+    repository.markTableReservationsSeen.mockResolvedValue({
+      matched: true,
+      created: 1,
+    });
+
+    const result = await service.markAdminTableReservationsSeen(
+      {
+        uid: 'staff-1',
+        rid: 'restaurant-1',
+        bid: 'branch-1',
+        tid: 'tenant-1',
+        role: UserRoleEnum.STAFF,
+        restaurantAccess: { branchIds: ['branch-1'] },
+      },
+      {
+        branchId: 'branch-1',
+        reservationIds: ['legacy-reservation-1', 'durable-reservation-1'],
+      },
+    );
+
+    expect(repository.markTableReservationsSeen).toHaveBeenCalledWith(
+      expect.objectContaining({
+        branchId: 'branch-1',
+        reservationIds: ['legacy-reservation-1', 'durable-reservation-1'],
+      }),
+    );
+    expect(result.data).toEqual({ markedCount: 1 });
   });
 
   it('maps durable guest contact details without exposing a reservation id as customer id', async () => {
