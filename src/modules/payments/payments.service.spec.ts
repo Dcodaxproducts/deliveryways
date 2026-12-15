@@ -71,6 +71,13 @@ describe('PaymentsService', () => {
         restaurantTransactionFeeNetAmount: number;
         restaurantTransactionFeesTaxIncluded: boolean;
         previousPayoutAmount: number;
+        serviceFeeDeductedNetAmount?: number;
+        serviceFeeDeductedAmount?: number;
+        serviceFeeTaxIncluded?: boolean;
+        serviceFeeTaxRatePercentage?: number;
+        totalDeductionsAmount?: number;
+        currentNetAmount?: number;
+        reconciliationDifferenceAmount?: number;
       };
       monthlyFeeAmount?: number;
       monthlyFeeDeductedBefore?: number;
@@ -87,6 +94,8 @@ describe('PaymentsService', () => {
       availabilityAdjustmentAmount?: number;
       availabilityLimitingReason?: string | null;
       totalDeductionsAmount?: number;
+      currentNetAmount?: number;
+      reconciliationDifferenceAmount?: number;
       restaurantPayoutAmount: number;
       currency: string;
       payoutCycle?: string | null;
@@ -2219,6 +2228,13 @@ describe('PaymentsService', () => {
         restaurantTransactionFeeAmount: 11.9,
         restaurantTransactionFeesTaxIncluded: true,
         previousPayoutAmount: 0,
+        serviceFeeDeductedNetAmount: 13,
+        serviceFeeDeductedAmount: 15.48,
+        serviceFeeTaxIncluded: true,
+        serviceFeeTaxRatePercentage: 19,
+        totalDeductionsAmount: 19.16,
+        currentNetAmount: 72.64,
+        reconciliationDifferenceAmount: 0,
       },
       monthlyFeeAmount: 159,
       monthlyFeeDeductedBefore: 39.75,
@@ -2227,6 +2243,9 @@ describe('PaymentsService', () => {
       serviceFeeDeductedNetAmount: 39.75,
       serviceFeeDeductedAmount: 47.3,
       serviceFeeTaxIncluded: true,
+      totalDeductionsAmount: 51,
+      currentNetAmount: 749,
+      reconciliationDifferenceAmount: 0,
       monthlyFeeDeductedThisMonth: 39.75,
       priorPeriodEligiblePayoutAmount: 100,
       currentPeriodEligiblePayoutAmount: 740.5,
@@ -2301,10 +2320,15 @@ describe('PaymentsService', () => {
         status: 'READY',
         reason: null,
       },
+      serviceFeeDeductedNetAmount: 13,
+      serviceFeeDeductedAmount: 15.48,
+      totalDeductionsAmount: 19.16,
+      currentNetAmount: 72.64,
+      reconciliationDifferenceAmount: 0,
       serviceFee: {
         configuredNetAmount: 159,
-        deductedNetAmount: 39.75,
-        deductedGrossAmount: 47.3,
+        deductedNetAmount: 13,
+        deductedGrossAmount: 15.48,
         taxIncluded: true,
         deductedThisMonthAmount: 39.75,
       },

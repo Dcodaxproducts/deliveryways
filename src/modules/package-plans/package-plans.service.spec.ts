@@ -1359,6 +1359,22 @@ describe('PackagePlansService', () => {
         ],
       }),
     );
+    const priorPeriodOrder = makePaidOrder({
+      id: 'prior-period-order',
+      totalAmount: new Prisma.Decimal('1.00'),
+      transactionFeeAmount: new Prisma.Decimal(0),
+      paidAt: new Date('2026-11-15T12:00:00.000Z'),
+      createdAt: new Date('2026-11-15T11:59:00.000Z'),
+      transactions: [
+        {
+          ...makePaidOrder().transactions[0],
+          id: 'prior-period-transaction',
+          amount: new Prisma.Decimal('1.00'),
+          currency: 'EUR',
+          processedAt: new Date('2026-11-15T12:00:00.000Z'),
+        },
+      ],
+    });
     const restaurant = {
       id: 'restaurant-american-corner',
       tenantId: 'tenant-1',
@@ -1387,15 +1403,17 @@ describe('PackagePlansService', () => {
         .fn()
         .mockResolvedValue(subscription),
       listPaidRestaurantOrders: jest.fn().mockResolvedValue(orders),
-      listRestaurantWalletPayoutOrders: jest.fn().mockResolvedValue(orders),
+      listRestaurantWalletPayoutOrders: jest
+        .fn()
+        .mockResolvedValue([priorPeriodOrder, ...orders]),
       listRestaurantSpecialPayoutInvoices: jest.fn().mockResolvedValue([]),
       listRestaurantMonthlyPayoutInvoices: jest.fn().mockResolvedValue([]),
       findRestaurantWalletAccount: jest.fn().mockResolvedValue({
-        balance: new Prisma.Decimal('1835.25'),
+        balance: new Prisma.Decimal('1836.25'),
         currency: 'EUR',
       }),
       findRestaurantPayoutSchedule: jest.fn().mockResolvedValue({
-        eligibleFromAt: new Date('2026-11-30T23:00:00.000Z'),
+        eligibleFromAt: new Date('2026-11-01T00:00:00.000Z'),
         lastFinalizedAt: null,
         automaticAnchorAt: null,
       }),
@@ -1416,13 +1434,17 @@ describe('PackagePlansService', () => {
     });
 
     const walletContract = {
-      ordersCount: wallet.ordersCount,
-      platformCollectedAmount: wallet.platformCollectedAmount,
-      serviceFeeDeductedNetAmount: wallet.serviceFeeDeductedNetAmount,
-      serviceFeeDeductedAmount: wallet.serviceFeeDeductedAmount,
-      totalDeductionsAmount: wallet.totalDeductionsAmount,
-      restaurantPayoutAmount: wallet.restaurantPayoutAmount,
-      reconciliationDifferenceAmount: wallet.reconciliationDifferenceAmount,
+      ordersCount: wallet.payoutPeriodSummary.ordersCount,
+      platformCollectedAmount:
+        wallet.payoutPeriodSummary.platformCollectedAmount,
+      serviceFeeDeductedNetAmount:
+        wallet.payoutPeriodSummary.serviceFeeDeductedNetAmount,
+      serviceFeeDeductedAmount:
+        wallet.payoutPeriodSummary.serviceFeeDeductedAmount,
+      totalDeductionsAmount: wallet.payoutPeriodSummary.totalDeductionsAmount,
+      restaurantPayoutAmount: wallet.payoutPeriodSummary.currentNetAmount,
+      reconciliationDifferenceAmount:
+        wallet.payoutPeriodSummary.reconciliationDifferenceAmount,
     };
     const invoiceContract = {
       ordersCount: invoice.data.totals.ordersCount,
@@ -1437,6 +1459,8 @@ describe('PackagePlansService', () => {
     };
 
     expect(invoiceContract).toEqual(walletContract);
+    expect(wallet.ordersCount).toBe(86);
+    expect(wallet.payoutPeriodSummary.ordersCount).toBe(85);
     expect(walletContract).toEqual({
       ordersCount: 85,
       platformCollectedAmount: 1835.25,

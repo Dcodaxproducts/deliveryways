@@ -5143,11 +5143,21 @@ export class PaymentsService {
       serviceFeeNetAmount: payoutSummary?.serviceFeeNetAmount ?? null,
       serviceFeeAmount: payoutSummary?.serviceFeeAmount ?? null,
       serviceFeeDeductedNetAmount:
-        payoutSummary?.serviceFeeDeductedNetAmount ?? null,
-      serviceFeeDeductedAmount: payoutSummary?.serviceFeeDeductedAmount ?? null,
-      serviceFeeTaxIncluded: payoutSummary?.serviceFeeTaxIncluded ?? null,
+        payoutPeriodSummary?.serviceFeeDeductedNetAmount ??
+        payoutSummary?.serviceFeeDeductedNetAmount ??
+        null,
+      serviceFeeDeductedAmount:
+        payoutPeriodSummary?.serviceFeeDeductedAmount ??
+        payoutSummary?.serviceFeeDeductedAmount ??
+        null,
+      serviceFeeTaxIncluded:
+        payoutPeriodSummary?.serviceFeeTaxIncluded ??
+        payoutSummary?.serviceFeeTaxIncluded ??
+        null,
       serviceFeeTaxRatePercentage:
-        payoutSummary?.serviceFeeTaxRatePercentage ?? null,
+        payoutPeriodSummary?.serviceFeeTaxRatePercentage ??
+        payoutSummary?.serviceFeeTaxRatePercentage ??
+        null,
       monthlyFeeDeductedThisMonth:
         payoutSummary?.monthlyFeeDeductedThisMonth ?? null,
       /** @deprecated Service fees are represented by serviceFee* fields. */
@@ -5171,16 +5181,26 @@ export class PaymentsService {
         payoutSummary?.availabilityAdjustmentAmount ?? null,
       availabilityLimitingReason:
         payoutSummary?.availabilityLimitingReason ?? null,
-      totalDeductionsAmount: payoutSummary?.totalDeductionsAmount ?? null,
-      currentNetAmount: payoutSummary?.currentNetAmount ?? null,
+      totalDeductionsAmount:
+        payoutPeriodSummary?.totalDeductionsAmount ??
+        payoutSummary?.totalDeductionsAmount ??
+        null,
+      currentNetAmount:
+        payoutPeriodSummary?.currentNetAmount ??
+        payoutSummary?.currentNetAmount ??
+        null,
       /** @deprecated Use currentNetAmount. */
       currentPeriodNetContributionAmount:
-        payoutSummary?.currentNetAmount ?? null,
+        payoutPeriodSummary?.currentNetAmount ??
+        payoutSummary?.currentNetAmount ??
+        null,
       /** @deprecated Use priorPeriodEligiblePayoutAmount. */
       carryForwardAvailableAmount:
         payoutSummary?.priorPeriodEligiblePayoutAmount ?? null,
       reconciliationDifferenceAmount:
-        payoutSummary?.reconciliationDifferenceAmount ?? null,
+        payoutPeriodSummary?.reconciliationDifferenceAmount ??
+        payoutSummary?.reconciliationDifferenceAmount ??
+        null,
       availablePayoutBalance: Number(availablePayoutBalance),
       activePlan: payoutSummary?.activePlan ?? null,
       payoutCycle: payoutSummary?.payoutCycle ?? null,

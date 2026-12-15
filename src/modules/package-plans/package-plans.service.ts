@@ -969,6 +969,37 @@ export class PackagePlansService {
     const billingPeriodPreviousPayoutAmount = this.sumDecimalValues(
       billingPeriodLineItems.map((item) => item.previousPayoutAmount),
     ).toDecimalPlaces(2);
+    const billingPeriodServiceFeeNetAmount = this.sumDecimalValues(
+      billingPeriodLineItems.map((item) => item.platformCommissionAmount),
+    );
+    const billingPeriodAvailableBeforeServiceFee = Prisma.Decimal.max(
+      billingPeriodPlatformCollectedAmount
+        .minus(billingPeriodTransactionFeeAmount)
+        .minus(billingPeriodPreviousPayoutAmount),
+      new Prisma.Decimal(0),
+    ).toDecimalPlaces(2);
+    const billingPeriodServiceFee = calculateCanonicalServiceFee({
+      accruedNetAmount: billingPeriodServiceFeeNetAmount,
+      availableAmount: billingPeriodAvailableBeforeServiceFee,
+      taxRatePercentage: vatPercentage,
+    });
+    const billingPeriodTotalDeductionsAmount = billingPeriodTransactionFeeAmount
+      .plus(billingPeriodPreviousPayoutAmount)
+      .plus(billingPeriodServiceFee.grossAmount)
+      .toDecimalPlaces(2);
+    const billingPeriodNetAmount = this.calculateSettlementPayout({
+      grossAmount: billingPeriodPlatformCollectedAmount,
+      transactionFeeAmount: billingPeriodTransactionFeeAmount,
+      transactionFeeTaxAmount: new Prisma.Decimal(0),
+      previousPayoutAmount: billingPeriodPreviousPayoutAmount,
+      serviceFeeAmount: billingPeriodServiceFee.netAmount,
+      serviceFeeTaxAmount: billingPeriodServiceFee.taxAmount,
+    });
+    const billingPeriodReconciliationDifferenceAmount =
+      billingPeriodPlatformCollectedAmount
+        .minus(billingPeriodTotalDeductionsAmount)
+        .minus(billingPeriodNetAmount)
+        .toDecimalPlaces(2);
     const currentPeriodEligiblePayoutAmount = Prisma.Decimal.max(
       billingPeriodPlatformCollectedAmount
         .minus(billingPeriodTransactionFeeAmount)
@@ -1070,11 +1101,21 @@ export class PackagePlansService {
           billingPeriodTransactionFeeAmount,
         ),
         restaurantTransactionFeesTaxIncluded: true,
-        /** @deprecated Use serviceFeeDeductedAmount on the parent summary. */
-        platformCommissionAmount: Number(grossServiceFeeAmount),
+        platformCommissionAmount: Number(billingPeriodServiceFee.grossAmount),
         /** @deprecated VAT is included in the service fee. */
         vatAmount: 0,
         previousPayoutAmount: Number(billingPeriodPreviousPayoutAmount),
+        serviceFeeNetAmount: Number(billingPeriodServiceFeeNetAmount),
+        serviceFeeAmount: Number(billingPeriodServiceFee.grossAmount),
+        serviceFeeDeductedNetAmount: Number(billingPeriodServiceFee.netAmount),
+        serviceFeeDeductedAmount: Number(billingPeriodServiceFee.grossAmount),
+        serviceFeeTaxIncluded: true,
+        serviceFeeTaxRatePercentage: Number(vatPercentage),
+        totalDeductionsAmount: Number(billingPeriodTotalDeductionsAmount),
+        currentNetAmount: Number(billingPeriodNetAmount),
+        reconciliationDifferenceAmount: Number(
+          billingPeriodReconciliationDifferenceAmount,
+        ),
       },
       /** @deprecated Use payoutPeriodSummary. */
       billingPeriodSummary: {
