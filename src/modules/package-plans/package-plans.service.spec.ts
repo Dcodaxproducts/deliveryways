@@ -1018,16 +1018,16 @@ describe('PackagePlansService', () => {
       grossAmount: 1060,
       restaurantTransactionFeeAmount: 10,
       restaurantTransactionFeesTaxIncluded: true,
-      platformCommissionAmount: 0,
+      platformCommissionAmount: 95.34,
       vatPercentage: 15,
       vatAmount: 0,
       monthlyFeeVatAmount: 0,
       monthlyFeeOutstandingAmount: 0,
-      currentPeriodNetContributionAmount: 1050,
-      totalDeductionsAmount: 10,
-      currentNetAmount: 1050,
+      currentPeriodNetContributionAmount: 954.66,
+      totalDeductionsAmount: 105.34,
+      currentNetAmount: 954.66,
       reconciliationDifferenceAmount: 0,
-      restaurantPayoutAmount: 1050,
+      restaurantPayoutAmount: 954.66,
       currency: 'PKR',
       activePlan: {
         subscriptionId: 'subscription-12345678',
@@ -1195,13 +1195,16 @@ describe('PackagePlansService', () => {
     );
   });
 
-  it('reconciles 4059 held minus 117.81 service fee minus 160.05 transaction fees', async () => {
+  it('reconciles the Production screenshot payout with commission deducted as service fee', async () => {
     const subscription = makeSubscription({
       nextBillingAt: new Date('2026-10-01T00:00:00.000Z'),
       planSnapshot: {
         ...makeSubscription().planSnapshot,
         planPrice: 99,
-        commissionCapAmount: 79,
+        commissionType: PackageCommissionType.FIXED,
+        commissionPercentage: 0,
+        commissionFixedAmount: 13,
+        commissionCapAmount: 13,
         vatPercentage: 19,
       },
     });
@@ -1233,8 +1236,8 @@ describe('PackagePlansService', () => {
         .mockResolvedValue(subscription),
       listRestaurantWalletPayoutOrders: jest.fn().mockResolvedValue([
         makePaidOrder({
-          totalAmount: new Prisma.Decimal('4059.00'),
-          transactionFeeAmount: new Prisma.Decimal('160.05'),
+          totalAmount: new Prisma.Decimal('91.80'),
+          transactionFeeAmount: new Prisma.Decimal('3.68'),
           transactionFeePayer: PaymentFeePayer.RESTAURANT,
           paidAt: new Date('2026-09-29T10:00:00.000Z'),
           createdAt: new Date('2026-09-29T09:55:00.000Z'),
@@ -1242,7 +1245,7 @@ describe('PackagePlansService', () => {
             {
               id: 'txn-1',
               type: PaymentTransactionType.CHARGE,
-              amount: new Prisma.Decimal('4059.00'),
+              amount: new Prisma.Decimal('91.80'),
               currency: 'PKR',
               paymentMethod: PaymentMethod.STRIPE,
               providerRef: 'pi_123',
@@ -1254,7 +1257,7 @@ describe('PackagePlansService', () => {
       listRestaurantSpecialPayoutInvoices: jest.fn().mockResolvedValue([]),
       listRestaurantMonthlyPayoutInvoices: jest.fn().mockResolvedValue([]),
       findRestaurantWalletAccount: jest.fn().mockResolvedValue({
-        balance: new Prisma.Decimal('4059.00'),
+        balance: new Prisma.Decimal('91.80'),
         currency: 'EUR',
       }),
     };
@@ -1269,36 +1272,38 @@ describe('PackagePlansService', () => {
 
     expect(result).toMatchObject({
       billingMonth: '2026-09',
-      platformHeldAmount: 4059,
-      restaurantTransactionFeeAmount: 160.05,
-      platformCommissionAmount: 117.81,
+      platformHeldAmount: 91.8,
+      restaurantTransactionFeeAmount: 3.68,
+      platformCommissionAmount: 15.47,
+      platformCommissionDeductedAmount: 15.47,
+      platformCommissionTreatment: 'DEDUCTED_AS_SERVICE_FEE',
       vatPercentage: 19,
       vatAmount: 0,
       monthlyFeeAmount: 99,
       monthlyFeeDeductedBefore: 0,
-      serviceFeeNetAmount: 99,
-      serviceFeeAmount: 117.81,
-      serviceFeeDeductedNetAmount: 99,
-      serviceFeeDeductedAmount: 117.81,
+      serviceFeeNetAmount: 13,
+      serviceFeeAmount: 15.47,
+      serviceFeeDeductedNetAmount: 13,
+      serviceFeeDeductedAmount: 15.47,
       serviceFeeTaxIncluded: true,
       serviceFeeTaxRatePercentage: 19,
-      monthlyFeeDeductedThisMonth: 99,
+      monthlyFeeDeductedThisMonth: 0,
       monthlyFeeDeductedAmount: 0,
       monthlyFeeVatAmount: 0,
       monthlyFeeOutstandingAmount: 0,
       monthlyFeeDueNextPayoutAmount: 0,
       monthlyFee: { dueNextPayoutAmount: 0 },
-      totalDeductionsAmount: 277.86,
-      currentNetAmount: 3781.14,
-      currentPeriodNetContributionAmount: 3781.14,
-      restaurantPayoutAmount: 3781.14,
+      totalDeductionsAmount: 19.15,
+      currentNetAmount: 72.65,
+      currentPeriodNetContributionAmount: 72.65,
+      restaurantPayoutAmount: 72.65,
       currency: 'EUR',
     });
     expect(result.billingPeriod).toEqual(result.payoutPeriod);
     expect(result.billingPeriodSummary).toEqual(
       expect.objectContaining({
-        platformCommissionAmount: 117.81,
-        restaurantTransactionFeeAmount: 160.05,
+        platformCommissionAmount: 15.47,
+        restaurantTransactionFeeAmount: 3.68,
         vatAmount: 0,
       }),
     );
@@ -1316,6 +1321,48 @@ describe('PackagePlansService', () => {
     expect(
       repository.listRestaurantMonthlyPayoutInvoices,
     ).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not reinterpret legacy separately billed commission snapshots', () => {
+    const service = new PackagePlansService({} as never);
+    const hydrate = (
+      service as unknown as {
+        hydrateStoredPayoutInvoiceSnapshot: (snapshot: Prisma.JsonValue) => {
+          totals: {
+            serviceFeeDeductedNetAmount: number;
+            serviceFeeDeductedAmount: number;
+            restaurantPayoutAmount: number;
+          };
+        };
+      }
+    ).hydrateStoredPayoutInvoiceSnapshot.bind(service);
+
+    const snapshot = hydrate({
+      issuedAt: '2026-12-14T12:00:00.000Z',
+      period: {
+        from: '2026-12-01T00:00:00.000Z',
+        to: '2026-12-08T00:00:00.000Z',
+      },
+      lineItems: [],
+      monthlyBilling: { months: [] },
+      totals: {
+        grossAmount: 91.8,
+        platformCommissionAmount: 15.47,
+        platformCommissionTreatment: 'BILLED_SEPARATELY_NOT_DEDUCTED',
+        restaurantTransactionFeeAmount: 3.68,
+        previousPayoutAmount: 0,
+        serviceFeeNetAmount: 13,
+        serviceFeeAmount: 15.47,
+        totalDeductionsAmount: 3.68,
+        restaurantPayoutAmount: 88.12,
+      },
+    } as Prisma.JsonValue);
+
+    expect(snapshot.totals).toMatchObject({
+      serviceFeeDeductedNetAmount: 0,
+      serviceFeeDeductedAmount: 0,
+      restaurantPayoutAmount: 88.12,
+    });
   });
 
   it('reduces provider-collected payout after a refund', async () => {
@@ -1383,7 +1430,7 @@ describe('PackagePlansService', () => {
     ).resolves.toMatchObject({
       totalOrderAmount: 60,
       platformCollectedAmount: 60,
-      restaurantPayoutAmount: 60,
+      restaurantPayoutAmount: 56.55,
     });
   });
 
@@ -2031,7 +2078,7 @@ describe('PackagePlansService', () => {
         platformCommissionNetAmount: 50,
         platformCommissionAmount: 57.5,
         taxRatePercentage: 15,
-        restaurantPayoutAmount: 1000,
+        restaurantPayoutAmount: 942.5,
         currency: 'PKR',
       },
     });
@@ -2108,7 +2155,7 @@ describe('PackagePlansService', () => {
       grossAmount: 173.5,
       platformCommissionNetAmount: 16.21,
       platformCommissionAmount: 19.29,
-      restaurantPayoutAmount: 173.5,
+      restaurantPayoutAmount: 154.21,
     });
   });
 
@@ -2163,7 +2210,7 @@ describe('PackagePlansService', () => {
       grossAmount: 5,
       restaurantTransactionFeeNetAmount: 1,
       restaurantTransactionFeeAmount: 1,
-      restaurantPayoutAmount: 4,
+      restaurantPayoutAmount: 2.68,
     });
     expect(
       result.data.lineItems.reduce(
@@ -2276,15 +2323,15 @@ describe('PackagePlansService', () => {
       grossAmount: 23.7,
       platformCollectedAmount: 23.7,
       platformCommissionAmount: 0.22,
-      platformCommissionDeductedAmount: 0,
-      platformCommissionTreatment: 'BILLED_SEPARATELY_NOT_DEDUCTED',
+      platformCommissionDeductedAmount: 0.22,
+      platformCommissionTreatment: 'DEDUCTED_AS_SERVICE_FEE',
       restaurantTransactionFeeAmount: 0.95,
-      serviceFeeAmount: 0,
-      serviceFeeDeductedNetAmount: 0,
-      serviceFeeDeductedAmount: 0,
+      serviceFeeAmount: 0.22,
+      serviceFeeDeductedNetAmount: 0.22,
+      serviceFeeDeductedAmount: 0.22,
       previousPayoutAmount: 0,
-      totalDeductionsAmount: 0.95,
-      restaurantPayoutAmount: 22.75,
+      totalDeductionsAmount: 1.17,
+      restaurantPayoutAmount: 22.53,
       reconciliationDifferenceAmount: 0,
       currency: 'EUR',
     });
@@ -2292,15 +2339,15 @@ describe('PackagePlansService', () => {
       grossAmount: 49.7,
       platformCollectedAmount: 49.7,
       platformCommissionAmount: 6.16,
-      platformCommissionDeductedAmount: 0,
-      platformCommissionTreatment: 'BILLED_SEPARATELY_NOT_DEDUCTED',
+      platformCommissionDeductedAmount: 6.16,
+      platformCommissionTreatment: 'DEDUCTED_AS_SERVICE_FEE',
       restaurantTransactionFeeAmount: 1.99,
-      serviceFeeAmount: 0,
-      serviceFeeDeductedNetAmount: 0,
-      serviceFeeDeductedAmount: 0,
+      serviceFeeAmount: 6.16,
+      serviceFeeDeductedNetAmount: 6.16,
+      serviceFeeDeductedAmount: 6.16,
       previousPayoutAmount: 0,
-      totalDeductionsAmount: 1.99,
-      restaurantPayoutAmount: 47.71,
+      totalDeductionsAmount: 8.15,
+      restaurantPayoutAmount: 41.55,
       reconciliationDifferenceAmount: 0,
       currency: 'EUR',
     });
@@ -2330,10 +2377,10 @@ describe('PackagePlansService', () => {
 
     expect(stored.data.totals).toMatchObject({
       grossAmount: 23.7,
-      serviceFeeDeductedNetAmount: 0,
-      serviceFeeDeductedAmount: 0,
-      totalDeductionsAmount: 0.95,
-      restaurantPayoutAmount: 22.75,
+      serviceFeeDeductedNetAmount: 0.22,
+      serviceFeeDeductedAmount: 0.22,
+      totalDeductionsAmount: 1.17,
+      restaurantPayoutAmount: 22.53,
       reconciliationDifferenceAmount: 0,
     });
   });
@@ -2519,7 +2566,7 @@ describe('PackagePlansService', () => {
     expect(reset.data.totals.platformCommissionAmount).toBe(20);
   });
 
-  it('withholds the remaining monthly fee up to available payout', async () => {
+  it('does not deduct the separately invoiced subscription plan price from payout', async () => {
     const order = makePaidOrder({
       totalAmount: new Prisma.Decimal(100),
       paidAt: new Date('2026-06-10T10:00:00.000Z'),
@@ -2595,26 +2642,26 @@ describe('PackagePlansService', () => {
       toDate: '2026-06-15T00:00:00.000Z',
     });
 
-    expect(result.data.totals.serviceFeeNetAmount).toBe(100);
-    expect(result.data.totals.serviceFeeDeductedNetAmount).toBe(100);
-    expect(result.data.totals.serviceFeeDeductedAmount).toBe(100);
+    expect(result.data.totals.serviceFeeNetAmount).toBe(0);
+    expect(result.data.totals.serviceFeeDeductedNetAmount).toBe(0);
+    expect(result.data.totals.serviceFeeDeductedAmount).toBe(0);
     expect(result.data.lineItems[0]).toMatchObject({
-      serviceFeeDeductedNetAmount: 100,
-      serviceFeeDeductedAmount: 100,
+      serviceFeeDeductedNetAmount: 0,
+      serviceFeeDeductedAmount: 0,
     });
-    expect(result.data.totals.restaurantPayoutAmount).toBe(0);
+    expect(result.data.totals.restaurantPayoutAmount).toBe(100);
     expect(result.data.monthlyBilling.months).toEqual([
       expect.objectContaining({
         monthlyFeeAmount: 159,
         monthlyFeeScheduledToDate: 159,
         monthlyFeeDeductedBefore: 20,
-        monthlyFeeDeductedThisPayout: 100,
-        monthlyFeeDeductedThisMonth: 120,
+        monthlyFeeDeductedThisPayout: 0,
+        monthlyFeeDeductedThisMonth: 20,
       }),
     ]);
   });
 
-  it('caps a monthly-fee installment by payout balance and charges zero after full collection', async () => {
+  it('keeps subscription plan price outside payout regardless of available balance', async () => {
     const makeOrder = (amount: number, paidAt: string) =>
       makePaidOrder({
         totalAmount: new Prisma.Decimal(amount),
@@ -2709,8 +2756,8 @@ describe('PackagePlansService', () => {
       toDate: '2026-07-01T00:00:00.000Z',
     });
 
-    expect(insufficient.data.totals.serviceFeeNetAmount).toBe(10);
-    expect(insufficient.data.totals.restaurantPayoutAmount).toBe(0);
+    expect(insufficient.data.totals.serviceFeeNetAmount).toBe(0);
+    expect(insufficient.data.totals.restaurantPayoutAmount).toBe(10);
     expect(insufficient.data.totals).not.toHaveProperty(
       'monthlyFeeOutstandingAmount',
     );
@@ -2823,10 +2870,9 @@ describe('PackagePlansService', () => {
     expect(pdfText).toContain('15.11.2026');
     expect(pdfText).not.toContain('DeliveryWays');
     expect(pdfText).toContain('Accounting invariant');
-    expect(pdfText).toContain('billed separately, not deducted');
-    expect(pdfText).toContain('Previous Payouts Deducted');
-    expect(pdfText).toContain('Total Payout Deductions');
-    expect(pdfText).toContain('Reconciliation Difference');
+    expect(pdfText).not.toContain('billed separately, not deducted');
+    expect(pdfText).toContain('Service Fee - tax included');
+    expect(pdfText).toContain('Restaurant Payout Due');
   });
 
   it('rebuilds a detailed payout PDF from a stored JSON snapshot', async () => {
