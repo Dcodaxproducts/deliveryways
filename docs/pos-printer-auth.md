@@ -44,12 +44,16 @@ The password is bcrypt-hashed and is never returned or stored in `plainPassword`
 
 `POST /auth/pos-printer/login` accepts email and password and rejects non-POS-printer staff. A successful response includes branch-scoped access and refresh tokens, `accountType: POS_PRINTER`, and permission hints for `order-management` and `table-reservations`.
 
+The endpoint is limited to 10 attempts per minute. HTTP 401 means invalid credentials/account state; HTTP 429 means throttled and must not be presented as an invalid password. HTTP 5xx or a network failure is transient.
+
+Access tokens default to one day and refresh tokens default to 30 days, subject to Production environment overrides. Refresh returns a new access token and the unchanged refresh token. Its expiry is absolute rather than sliding, and parallel refresh calls are safe. Account deactivation, password reset, role or scope changes still revoke the session through the account auth version.
+
 ## Frontend handoff
 
 1. Use only `POST /auth/pos-printer/login` for this login surface.
 2. Route `accountType=POS_PRINTER` users to a shell containing only Order Management and Table Reservations.
 3. Use the JWT branch scope; do not offer tenant, restaurant, or branch switching.
-4. Treat HTTP 401 as an expired/deactivated/invalid session and HTTP 403 as a prohibited feature. Never use hidden navigation as the security boundary.
+4. Treat HTTP 401 from refresh as an expired/deactivated/invalid session and HTTP 403 as a prohibited feature. Preserve credentials/session on network errors, HTTP 429, and HTTP 5xx. Never use hidden navigation as the security boundary.
 5. Do not call dashboard, menu, customer, payment, report, settings, staff, integration, printing-configuration, or other admin APIs; the backend rejects them.
 
 ## Migration

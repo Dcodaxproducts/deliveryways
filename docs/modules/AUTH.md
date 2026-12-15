@@ -121,7 +121,17 @@ Deletion-state contract:
 Body:
 - `refreshToken`
 
-Returns new access/refresh token pair for user, staff, and deliveryman actors.
+Returns a new access token and the same refresh token for user, staff, and deliveryman actors. Refresh tokens have an absolute, non-sliding expiry and are not rotated by this endpoint, so concurrent refresh requests cannot invalidate one another. The endpoint rejects access tokens and validates actor type, auth version, role, tenant, restaurant, branch, staff role, panel, and account type before issuing access.
+
+Default lifetimes are `JWT_ACCESS_EXPIRES_IN=1d` and `JWT_REFRESH_EXPIRES_IN=30d`; deployment environment values override them. Clients must use the JWT `exp` claim rather than assuming either duration.
+
+Authentication failure contract:
+- invalid credentials or refresh token: HTTP 401
+- valid account blocked by account/subscription state: HTTP 403
+- throttled request: HTTP 429 with `error.code=TOO_MANY_REQUESTS`
+- transient backend failure: HTTP 5xx
+
+Only HTTP 401 from refresh proves that the stored session is no longer valid. Network errors, HTTP 429, and HTTP 5xx must retain the local session and be retried with bounded backoff.
 
 #### `POST /auth/dev-token`
 Dev helper to mint an access token from supplied payload.

@@ -39,6 +39,7 @@ describe('AuthService login', () => {
     };
 
     staffManagementRepository = {
+      findById: jest.fn(),
       findByEmail: jest.fn(),
       findPosPrinterByLoginIdentifier: jest.fn(),
       update: jest.fn(),
@@ -919,18 +920,72 @@ describe('AuthService login', () => {
     );
     expect(refreshResult.data).toEqual({
       accessToken: 'access-token-2',
-      refreshToken: 'refresh-token-2',
+      refreshToken: 'refresh-token',
     });
-    expect(usersService.setRefreshTokenHash).toHaveBeenNthCalledWith(
-      1,
+    expect(usersService.setRefreshTokenHash).toHaveBeenCalledTimes(1);
+    expect(usersService.setRefreshTokenHash).toHaveBeenCalledWith(
       businessAdmin.id,
       'hashed-refresh',
     );
-    expect(usersService.setRefreshTokenHash).toHaveBeenNthCalledWith(
-      2,
-      businessAdmin.id,
-      'hashed-refresh',
-    );
+  });
+
+  it('keeps concurrent POS refreshes valid without rotating the shared token', async () => {
+    const printer = {
+      id: 'printer-1',
+      ownerUserId: 'admin-1',
+      staffRoleId: 'role-1',
+      panelType: 'BUSINESS_ADMIN',
+      accountType: StaffAccountType.POS_PRINTER,
+      tenantId: 'tenant-1',
+      restaurantId: 'restaurant-1',
+      branchId: 'branch-1',
+      refreshTokenHash: 'hashed-refresh',
+      authVersion: 3,
+      isActive: true,
+      deletedAt: null,
+      staffRole: { isActive: true, deletedAt: null },
+    };
+    jwtService.verifyAsync.mockResolvedValue({
+      uid: printer.id,
+      type: 'refresh',
+      actorType: 'STAFF',
+      role: UserRoleEnum.STAFF,
+      tid: printer.tenantId,
+      rid: printer.restaurantId,
+      bid: printer.branchId,
+      ownerUserId: printer.ownerUserId,
+      staffRoleId: printer.staffRoleId,
+      panelType: printer.panelType,
+      accountType: printer.accountType,
+      ver: printer.authVersion,
+    });
+    staffManagementRepository.findById = jest.fn().mockResolvedValue(printer);
+
+    const results = await Promise.all([
+      service.refreshTokens({ refreshToken: 'refresh-token' }),
+      service.refreshTokens({ refreshToken: 'refresh-token' }),
+    ]);
+
+    expect(results.map((result) => result.data.refreshToken)).toEqual([
+      'refresh-token',
+      'refresh-token',
+    ]);
+    expect(staffManagementRepository.update).not.toHaveBeenCalled();
+    expect(bcrypt.hash).not.toHaveBeenCalled();
+  });
+
+  it('rejects an access token submitted to the refresh endpoint', async () => {
+    jwtService.verifyAsync.mockResolvedValue({
+      uid: 'printer-1',
+      actorType: 'STAFF',
+      role: UserRoleEnum.STAFF,
+      ver: 0,
+    });
+
+    await expect(
+      service.refreshTokens({ refreshToken: 'access-token' }),
+    ).rejects.toThrow('Invalid refresh token');
+    expect(staffManagementRepository.findById).not.toHaveBeenCalled();
   });
 
   it.each([
@@ -1026,10 +1081,7 @@ describe('AuthService login', () => {
     expect(prismaService.deliveryman.findUnique).toHaveBeenCalledWith({
       where: { id: 'deliveryman-1' },
     });
-    expect(prismaService.deliveryman.update).toHaveBeenCalledWith({
-      where: { id: 'deliveryman-1' },
-      data: { refreshTokenHash: 'hashed-refresh' },
-    });
+    expect(prismaService.deliveryman.update).not.toHaveBeenCalled();
     expect(result.data.accessToken).toBe('access-token');
     expect(result.data.refreshToken).toBe('refresh-token');
   });

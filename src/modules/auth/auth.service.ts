@@ -1543,7 +1543,7 @@ export class AuthService {
       throw new UnauthorizedException('Invalid refresh token');
     }
 
-    if (!payload?.uid) {
+    if (!payload?.uid || payload.type !== 'refresh') {
       throw new UnauthorizedException('Invalid refresh token');
     }
 
@@ -1582,7 +1582,10 @@ export class AuthService {
         throw new UnauthorizedException('Invalid refresh token');
       }
 
-      const auth = await this.issueAuthTokens({
+      // Keep the absolute-lifetime refresh token stable. Rotating the account's
+      // single stored hash made concurrent refreshes invalidate whichever
+      // successful response lost the database write race.
+      const accessToken = await this.issueAccessToken({
         uid: staff.id,
         actorType: 'STAFF',
         role: UserRoleEnum.STAFF,
@@ -1597,10 +1600,7 @@ export class AuthService {
       });
 
       return {
-        data: {
-          accessToken: auth.accessToken,
-          refreshToken: auth.refreshToken,
-        },
+        data: { accessToken, refreshToken: dto.refreshToken },
         message: 'Token refreshed',
       };
     }
@@ -1637,7 +1637,7 @@ export class AuthService {
         throw new UnauthorizedException('Invalid refresh token');
       }
 
-      const auth = await this.issueAuthTokens({
+      const accessToken = await this.issueAccessToken({
         uid: deliveryman.id,
         actorType: 'DELIVERYMAN',
         role: 'DELIVERYMAN',
@@ -1648,10 +1648,7 @@ export class AuthService {
       });
 
       return {
-        data: {
-          accessToken: auth.accessToken,
-          refreshToken: auth.refreshToken,
-        },
+        data: { accessToken, refreshToken: dto.refreshToken },
         message: 'Token refreshed',
       };
     }
@@ -1691,7 +1688,7 @@ export class AuthService {
       throw new UnauthorizedException('Invalid refresh token');
     }
 
-    const auth = await this.issueAuthTokens({
+    const accessToken = await this.issueAccessToken({
       uid: dbUser.id,
       actorType: 'USER',
       role: dbUser.role,
@@ -1703,7 +1700,7 @@ export class AuthService {
     });
 
     return {
-      data: { accessToken: auth.accessToken, refreshToken: auth.refreshToken },
+      data: { accessToken, refreshToken: dto.refreshToken },
       message: 'Token refreshed',
     };
   }
@@ -2555,11 +2552,11 @@ export class AuthService {
     isGuest?: boolean;
     authVersion?: number;
   }) {
+    const accessToken = await this.issueAccessToken(payload);
     const normalizedPayload = this.normalizeAuthPayload({
       ...payload,
       ver: payload.authVersion ?? 0,
     });
-    const accessToken = await this.jwtService.signAsync(normalizedPayload);
 
     const refreshToken = await this.jwtService.signAsync(
       { ...normalizedPayload, type: 'refresh' },
@@ -2591,6 +2588,28 @@ export class AuthService {
       accessToken,
       refreshToken,
     };
+  }
+
+  private issueAccessToken(payload: {
+    uid: string;
+    actorType: 'USER' | 'STAFF' | 'DELIVERYMAN';
+    role: string;
+    tid: string | null | undefined;
+    rid: string | null | undefined;
+    bid: string | null | undefined;
+    ownerUserId?: string;
+    staffRoleId?: string;
+    panelType?: string;
+    accountType?: StaffAccountType;
+    isGuest?: boolean;
+    authVersion?: number;
+  }) {
+    return this.jwtService.signAsync(
+      this.normalizeAuthPayload({
+        ...payload,
+        ver: payload.authVersion ?? 0,
+      }),
+    );
   }
 
   private async issueDeliverymanTwoFactorToken(deliverymanId: string) {
