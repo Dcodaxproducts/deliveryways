@@ -170,6 +170,10 @@ describe('CustomerAppService', () => {
       findActiveCustomer: jest.fn(),
       findCustomersForTableReservations: jest.fn(),
       findAdminTableReservations: jest.fn().mockResolvedValue([]),
+      findUnreadTableReservationIds: jest.fn().mockResolvedValue([]),
+      markTableReservationsSeen: jest
+        .fn()
+        .mockResolvedValue({ matched: true, created: 0 }),
       findAdminTableReservationById: jest.fn().mockResolvedValue(null),
       updateAdminTableReservationStatusAtomic: jest.fn(),
       updateLegacyTableReservationStatusAtomic: jest
@@ -3984,6 +3988,91 @@ describe('CustomerAppService', () => {
       coverImage: 'cover.jpg',
       description: 'Downtown branch',
     });
+  });
+
+  it('returns a bounded branch-scoped unread reservation summary', async () => {
+    const { service, repository } = makeService();
+    repository.findBranchPublicContent.mockResolvedValue({
+      id: 'branch-1',
+      tenantId: 'tenant-1',
+      restaurantId: 'restaurant-1',
+    });
+    repository.findUnreadTableReservationIds.mockResolvedValue(
+      Array.from({ length: 1000 }, (_, index) => `reservation-${index}`),
+    );
+
+    const result = await service.getAdminTableReservationUnreadSummary(
+      {
+        uid: 'staff-1',
+        rid: 'restaurant-1',
+        bid: 'branch-1',
+        tid: 'tenant-1',
+        role: UserRoleEnum.STAFF,
+        restaurantAccess: { branchIds: ['branch-1'] },
+      },
+      { branchId: 'branch-1' },
+    );
+
+    expect(repository.findUnreadTableReservationIds).toHaveBeenCalledWith({
+      tenantId: 'tenant-1',
+      restaurantId: 'restaurant-1',
+      branchId: 'branch-1',
+      principalType: 'STAFF',
+      principalId: 'staff-1',
+      take: 1000,
+    });
+    expect(result.data).toEqual({ unreadCount: 999, hasMore: true });
+  });
+
+  it('marks only rendered scoped reservations seen and stays idempotent', async () => {
+    const { service, repository } = makeService();
+    repository.findBranchPublicContent.mockResolvedValue({
+      id: 'branch-1',
+      tenantId: 'tenant-1',
+      restaurantId: 'restaurant-1',
+    });
+    repository.markTableReservationsSeen.mockResolvedValue({
+      matched: true,
+      created: 1,
+    });
+
+    const result = await service.markAdminTableReservationsSeen(
+      {
+        uid: 'admin-1',
+        rid: 'restaurant-1',
+        tid: 'tenant-1',
+        role: UserRoleEnum.BUSINESS_ADMIN,
+      },
+      { branchId: 'branch-1', reservationIds: ['reservation-1'] },
+    );
+
+    expect(repository.markTableReservationsSeen).toHaveBeenCalledWith({
+      tenantId: 'tenant-1',
+      restaurantId: 'restaurant-1',
+      branchId: 'branch-1',
+      principalType: 'USER',
+      principalId: 'admin-1',
+      reservationIds: ['reservation-1'],
+    });
+    expect(result.data.markedCount).toBe(1);
+  });
+
+  it('rejects staff unread access outside assigned branches', async () => {
+    const { service, repository } = makeService();
+
+    await expect(
+      service.getAdminTableReservationUnreadSummary(
+        {
+          uid: 'staff-1',
+          rid: 'restaurant-1',
+          tid: 'tenant-1',
+          role: UserRoleEnum.STAFF,
+          restaurantAccess: { branchIds: ['branch-1'] },
+        },
+        { branchId: 'branch-2' },
+      ),
+    ).rejects.toThrow('Staff account is not assigned to this branch');
+    expect(repository.findUnreadTableReservationIds).not.toHaveBeenCalled();
   });
 
   it('creates an unauthenticated reservation without exposing contact PII', async () => {

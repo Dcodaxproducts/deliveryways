@@ -33,6 +33,7 @@ import {
   CreatePublicTableReservationDto,
   HomeScreenQueryDto,
   ListAdminTableReservationsQueryDto,
+  MarkTableReservationsSeenDto,
   ListCuisineItemsQueryDto,
   ListCuisinesQueryDto,
   ListMenuCategoriesQueryDto,
@@ -45,6 +46,7 @@ import {
   ListPublicMenuItemsQueryDto,
   ListPromotionalItemsQueryDto,
   ListTableReservationsQueryDto,
+  ReservationUnreadScopeDto,
   PublicBranchStatsQueryDto,
   PublicMenuItemBySlugQueryDto,
   PublicRestaurantQueryDto,
@@ -1932,6 +1934,49 @@ export class CustomerAppService {
     };
   }
 
+  async getAdminTableReservationUnreadSummary(
+    user: AuthUserContext,
+    scope: ReservationUnreadScopeDto,
+  ) {
+    const resolved = await this.resolveReservationUnreadScope(user, scope);
+    const limit = 999;
+    const ids = await this.customerAppRepository.findUnreadTableReservationIds({
+      ...resolved,
+      take: limit + 1,
+    });
+
+    return {
+      data: {
+        unreadCount: Math.min(ids.length, limit),
+        hasMore: ids.length > limit,
+      },
+      message: 'Unread table reservation summary fetched successfully',
+    };
+  }
+
+  async markAdminTableReservationsSeen(
+    user: AuthUserContext,
+    dto: MarkTableReservationsSeenDto,
+  ) {
+    const resolved = await this.resolveReservationUnreadScope(user, dto);
+    const reservationIds = [...new Set(dto.reservationIds)];
+    if (reservationIds.length !== dto.reservationIds.length) {
+      throw new BadRequestException('reservationIds must be unique');
+    }
+    const result = await this.customerAppRepository.markTableReservationsSeen({
+      ...resolved,
+      reservationIds,
+    });
+    if (!result.matched) {
+      throw new NotFoundException('Table reservation not found');
+    }
+
+    return {
+      data: { markedCount: result.created },
+      message: 'Table reservations marked as seen successfully',
+    };
+  }
+
   async listTableReservations(
     user: AuthUserContext,
     query: ListTableReservationsQueryDto,
@@ -3036,6 +3081,58 @@ export class CustomerAppService {
     }
 
     return user.rid;
+  }
+
+  private async resolveReservationUnreadScope(
+    user: AuthUserContext,
+    scope: ReservationUnreadScopeDto,
+  ) {
+    const restaurantId = await this.resolveAdminReservationRestaurantId(
+      user,
+      scope.restaurantId,
+    );
+    const branchId = this.resolveAdminReservationBranchId(user, scope.branchId);
+    if (!branchId) {
+      throw new BadRequestException('branchId is required');
+    }
+
+    if (
+      user.role === UserRoleEnum.STAFF ||
+      user.actorType === UserRoleEnum.STAFF
+    ) {
+      const access = user.restaurantAccess;
+      const branchIds = access?.branchIds ?? [];
+      const allowedByToken =
+        user.bid === branchId || branchIds.includes(branchId);
+      const allRestaurants =
+        access?.allRestaurants === true ||
+        access?.hasAllRestaurantsAccess === true;
+      if (!allowedByToken && !allRestaurants) {
+        throw new ForbiddenException(
+          'Staff account is not assigned to this branch',
+        );
+      }
+    }
+
+    const branch = await this.customerAppRepository.findBranchPublicContent(
+      branchId,
+      restaurantId,
+    );
+    if (!branch || !user.tid || branch.tenantId !== user.tid) {
+      throw new NotFoundException('Branch not found');
+    }
+
+    return {
+      tenantId: user.tid,
+      restaurantId,
+      branchId,
+      principalType:
+        user.role === UserRoleEnum.STAFF ||
+        user.actorType === UserRoleEnum.STAFF
+          ? 'STAFF'
+          : 'USER',
+      principalId: user.uid,
+    };
   }
 
   private resolveAdminReservationBranchId(

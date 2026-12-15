@@ -1,6 +1,9 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { Transform } from 'class-transformer';
 import {
+  ArrayMaxSize,
+  ArrayMinSize,
+  IsArray,
   IsDateString,
   IsEmail,
   IsIn,
@@ -516,6 +519,34 @@ export class ListAdminTableReservationsQueryDto extends ListTableReservationsQue
   @IsOptional()
   @IsIn(TABLE_RESERVATION_STATUS_VALUES)
   status?: (typeof TABLE_RESERVATION_STATUS_VALUES)[number];
+}
+
+export class ReservationUnreadScopeDto {
+  @ApiPropertyOptional({
+    description:
+      'Required for super admin/business admin tokens without restaurant scope',
+  })
+  @IsOptional()
+  @IsString()
+  restaurantId?: string;
+
+  @ApiProperty({ description: 'Exact branch inbox to read' })
+  @IsString()
+  @IsNotEmpty()
+  branchId!: string;
+}
+
+export class MarkTableReservationsSeenDto extends ReservationUnreadScopeDto {
+  @ApiProperty({
+    type: [String],
+    description: 'Reservation IDs actually rendered to the operator',
+    maxItems: 100,
+  })
+  @IsArray()
+  @ArrayMinSize(1)
+  @ArrayMaxSize(100)
+  @IsString({ each: true })
+  reservationIds!: string[];
 }
 
 export class UpdateTableReservationStatusDto {

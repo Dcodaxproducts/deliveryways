@@ -44,6 +44,76 @@ type CompactMenuItemInclude = {
 };
 
 describe('CustomerAppRepository', () => {
+  it('bounds unread reservation lookup by tenant, restaurant, branch and principal', async () => {
+    const findMany = jest.fn().mockResolvedValue([{ id: 'reservation-1' }]);
+    const repository = new CustomerAppRepository({
+      tableReservation: { findMany },
+    } as unknown as PrismaService);
+
+    await expect(
+      repository.findUnreadTableReservationIds({
+        tenantId: 'tenant-1',
+        restaurantId: 'restaurant-1',
+        branchId: 'branch-1',
+        principalType: 'STAFF',
+        principalId: 'staff-1',
+        take: 1000,
+      }),
+    ).resolves.toEqual(['reservation-1']);
+    expect(findMany).toHaveBeenCalledWith({
+      where: {
+        tenantId: 'tenant-1',
+        restaurantId: 'restaurant-1',
+        branchId: 'branch-1',
+        readReceipts: {
+          none: { principalType: 'STAFF', principalId: 'staff-1' },
+        },
+      },
+      select: { id: true },
+      orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+      take: 1000,
+    });
+  });
+
+  it('creates idempotent read receipts only after all IDs match the exact scope', async () => {
+    const findMany = jest.fn().mockResolvedValue([{ id: 'reservation-1' }]);
+    const createMany = jest.fn().mockResolvedValue({ count: 0 });
+    const tx = {
+      tableReservation: { findMany },
+      tableReservationReadReceipt: { createMany },
+    };
+    const transaction = async <T>(
+      callback: (client: typeof tx) => Promise<T>,
+    ) => callback(tx);
+    const repository = new CustomerAppRepository({
+      $transaction: transaction,
+    } as unknown as PrismaService);
+
+    await expect(
+      repository.markTableReservationsSeen({
+        tenantId: 'tenant-1',
+        restaurantId: 'restaurant-1',
+        branchId: 'branch-1',
+        principalType: 'USER',
+        principalId: 'admin-1',
+        reservationIds: ['reservation-1'],
+      }),
+    ).resolves.toEqual({ matched: true, created: 0 });
+    expect(createMany).toHaveBeenCalledWith({
+      data: [
+        {
+          tenantId: 'tenant-1',
+          restaurantId: 'restaurant-1',
+          branchId: 'branch-1',
+          reservationId: 'reservation-1',
+          principalType: 'USER',
+          principalId: 'admin-1',
+        },
+      ],
+      skipDuplicates: true,
+    });
+  });
+
   it('canonicalizes apex and www custom domains to the same verified restaurant', async () => {
     const findFirst = jest
       .fn<ReturnType<FindFirstRestaurant>, Parameters<FindFirstRestaurant>>()

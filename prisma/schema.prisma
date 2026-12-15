@@ -573,6 +573,7 @@ model Branch {
   orderReviews        OrderReview[]
   contactSubmissions  ContactSubmission[]
   tableReservations   TableReservation[]
+  tableReservationReads TableReservationReadReceipt[]
 
   @@map("branches")
 }
@@ -717,12 +718,33 @@ model TableReservation {
   restaurant Restaurant @relation(fields: [restaurantId], references: [id])
   branch     Branch     @relation(fields: [branchId], references: [id])
   customer   User?      @relation("TableReservationCustomer", fields: [customerId], references: [id], onDelete: SetNull)
+  readReceipts TableReservationReadReceipt[]
 
   @@unique([idempotencyScope, clientRequestId])
   @@index([restaurantId, createdAt])
   @@index([branchId, reservationDate, status])
   @@index([customerId, createdAt])
+  @@index([tenantId, restaurantId, branchId, createdAt, id], map: "tr_scope_created_idx")
   @@map("table_reservations")
+}
+
+model TableReservationReadReceipt {
+  id            String   @id @default(cuid())
+  tenantId      String   @map("tenant_id")
+  restaurantId  String   @map("restaurant_id")
+  branchId      String   @map("branch_id")
+  reservationId String   @map("reservation_id")
+  principalType String   @map("principal_type") @db.VarChar(16)
+  principalId   String   @map("principal_id")
+  readAt        DateTime @default(now()) @map("read_at") @db.Timestamptz
+
+  branch      Branch           @relation(fields: [branchId], references: [id], onDelete: Cascade, map: "trr_branch_fk")
+  reservation TableReservation @relation(fields: [reservationId], references: [id], onDelete: Cascade, map: "trr_reservation_fk")
+
+  @@unique([reservationId, principalType, principalId], map: "trr_reservation_principal_key")
+  @@index([principalType, principalId, branchId, readAt], map: "trr_principal_branch_read_idx")
+  @@index([tenantId, restaurantId, branchId], map: "trr_scope_idx")
+  @@map("table_reservation_read_receipts")
 }
 
 model Profile {

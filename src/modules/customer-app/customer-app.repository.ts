@@ -2475,6 +2475,73 @@ export class CustomerAppRepository {
     });
   }
 
+  async findUnreadTableReservationIds(input: {
+    tenantId: string;
+    restaurantId: string;
+    branchId: string;
+    principalType: string;
+    principalId: string;
+    take: number;
+  }) {
+    const reservations = await this.prisma.tableReservation.findMany({
+      where: {
+        tenantId: input.tenantId,
+        restaurantId: input.restaurantId,
+        branchId: input.branchId,
+        readReceipts: {
+          none: {
+            principalType: input.principalType,
+            principalId: input.principalId,
+          },
+        },
+      },
+      select: { id: true },
+      orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+      take: input.take,
+    });
+
+    return reservations.map(({ id }) => id);
+  }
+
+  markTableReservationsSeen(input: {
+    tenantId: string;
+    restaurantId: string;
+    branchId: string;
+    principalType: string;
+    principalId: string;
+    reservationIds: string[];
+  }) {
+    return this.prisma.$transaction(async (tx) => {
+      const reservations = await tx.tableReservation.findMany({
+        where: {
+          id: { in: input.reservationIds },
+          tenantId: input.tenantId,
+          restaurantId: input.restaurantId,
+          branchId: input.branchId,
+        },
+        select: { id: true },
+        take: input.reservationIds.length,
+      });
+      if (reservations.length !== input.reservationIds.length) {
+        return { matched: false, created: 0 };
+      }
+
+      const result = await tx.tableReservationReadReceipt.createMany({
+        data: reservations.map(({ id: reservationId }) => ({
+          tenantId: input.tenantId,
+          restaurantId: input.restaurantId,
+          branchId: input.branchId,
+          reservationId,
+          principalType: input.principalType,
+          principalId: input.principalId,
+        })),
+        skipDuplicates: true,
+      });
+
+      return { matched: true, created: result.count };
+    });
+  }
+
   findAdminTableReservationById(input: {
     id: string;
     restaurantId: string;

@@ -34,6 +34,7 @@ import {
   DomainContextQueryDto,
   HomeScreenQueryDto,
   ListAdminTableReservationsQueryDto,
+  MarkTableReservationsSeenDto,
   ListCuisineItemsQueryDto,
   ListCuisinesQueryDto,
   ListMenuCategoriesQueryDto,
@@ -47,6 +48,7 @@ import {
   ListPublicMenuItemsQueryDto,
   ListPromotionalItemsQueryDto,
   ListTableReservationsQueryDto,
+  ReservationUnreadScopeDto,
   PublicBranchStatsQueryDto,
   PublicMenuItemBySlugQueryDto,
   PublicRestaurantQueryDto,
@@ -556,6 +558,47 @@ export class CustomerAppController {
     @Query() query: ListAdminTableReservationsQueryDto,
   ) {
     return this.customerAppService.listAdminTableReservations(user, query);
+  }
+
+  @ApiBearerAuth()
+  @UseGuards(JwtAuthGuard, RolesGuard, TenantAccessGuard)
+  @Roles(
+    RolesEnum.SUPER_ADMIN,
+    RolesEnum.BUSINESS_ADMIN,
+    RolesEnum.BRANCH_ADMIN,
+    RolesEnum.STAFF,
+  )
+  @Get('admin/table-reservations/unread-summary')
+  @PosPrinterAccess()
+  @ApiOperation({
+    summary: 'Get bounded unread reservation count for one branch',
+  })
+  getAdminTableReservationUnreadSummary(
+    @CurrentUser() user: AuthUserContext,
+    @Query() query: ReservationUnreadScopeDto,
+  ) {
+    return this.customerAppService.getAdminTableReservationUnreadSummary(
+      user,
+      query,
+    );
+  }
+
+  @ApiBearerAuth()
+  @UseGuards(JwtAuthGuard, RolesGuard, TenantAccessGuard)
+  @Roles(
+    RolesEnum.SUPER_ADMIN,
+    RolesEnum.BUSINESS_ADMIN,
+    RolesEnum.BRANCH_ADMIN,
+    RolesEnum.STAFF,
+  )
+  @Post('admin/table-reservations/seen')
+  @PosPrinterAccess()
+  @ApiOperation({ summary: 'Mark rendered reservations seen for one branch' })
+  markAdminTableReservationsSeen(
+    @CurrentUser() user: AuthUserContext,
+    @Body() dto: MarkTableReservationsSeenDto,
+  ) {
+    return this.customerAppService.markAdminTableReservationsSeen(user, dto);
   }
 
   @ApiBearerAuth()
