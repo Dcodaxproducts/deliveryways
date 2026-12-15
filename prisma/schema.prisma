@@ -555,6 +555,7 @@ model Branch {
   staffRoles          StaffRole[]
   staffUsers          StaffUser[]
   menuItemOverrides   BranchMenuItemOverride[]
+  menuVariationOverrides BranchMenuItemVariationOverride[]
   categoryOverrides   BranchCategoryOverride[]
   inventoryMovements  InventoryMovement[]
   coupons             Coupon[]
@@ -834,6 +835,7 @@ model MenuItem {
   variationPriceOverrides         MenuItemVariationPriceOverride[]
   variationModifierPriceOverrides MenuVariationModifierPriceOverride[]
   branchOverrides                 BranchMenuItemOverride[]
+  branchVariationOverrides        BranchMenuItemVariationOverride[]
   recipes                         MenuItemRecipe[]
   couponScopes                    Coupon[]
   couponScopeLinks                CouponScopeMenuItem[]
@@ -952,6 +954,7 @@ model MenuItemVariation {
   couponCategoryScopes   CouponScopeCategory[]                @relation("CouponScopeCategoryForcedVariation")
   modifierPriceOverrides MenuVariationModifierPriceOverride[]
   itemPriceOverrides     MenuItemVariationPriceOverride[]
+  branchPriceOverrides   BranchMenuItemVariationOverride[]
 
   @@index([restaurantId, name])
   @@index([categoryId])
@@ -1146,6 +1149,7 @@ model BranchMenuItemOverride {
   menuItemId    String   @map("menu_item_id")
   isAvailable   Boolean  @default(true) @map("is_available")
   priceOverride Decimal? @map("price_override") @db.Decimal(10, 2)
+  revision      Int      @default(1)
   createdAt     DateTime @default(now()) @map("created_at") @db.Timestamptz
   updatedAt     DateTime @updatedAt @map("updated_at") @db.Timestamptz
 
@@ -1154,6 +1158,25 @@ model BranchMenuItemOverride {
 
   @@unique([branchId, menuItemId])
   @@map("branch_menu_item_overrides")
+}
+
+model BranchMenuItemVariationOverride {
+  id            String   @id @default(cuid())
+  branchId      String   @map("branch_id")
+  menuItemId    String   @map("menu_item_id")
+  variationId   String   @map("variation_id")
+  priceOverride Decimal  @map("price_override") @db.Decimal(10, 2)
+  createdAt     DateTime @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt     DateTime @updatedAt @map("updated_at") @db.Timestamptz
+
+  branch    Branch            @relation(fields: [branchId], references: [id], onDelete: Cascade)
+  menuItem  MenuItem          @relation(fields: [menuItemId], references: [id], onDelete: Cascade)
+  variation MenuItemVariation @relation(fields: [variationId], references: [id], onDelete: Cascade)
+
+  @@unique([branchId, menuItemId, variationId], map: "branch_menu_var_override_scope_key")
+  @@index([menuItemId, variationId], map: "branch_menu_var_override_item_variation_idx")
+  @@index([variationId], map: "branch_menu_var_override_variation_idx")
+  @@map("branch_menu_item_variation_overrides")
 }
 
 model BranchCategoryOverride {

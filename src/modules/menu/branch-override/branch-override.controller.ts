@@ -1,4 +1,13 @@
-import { Body, Controller, Post, UseGuards } from '@nestjs/common';
+import {
+  Body,
+  Controller,
+  Get,
+  Param,
+  Post,
+  Put,
+  Query,
+  UseGuards,
+} from '@nestjs/common';
 import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
 import { CurrentUser, Roles } from '../../../common/decorators';
 import { AuthUserContext } from '../../../common/decorators';
@@ -9,6 +18,8 @@ import {
   TenantAccessGuard,
 } from '../../../common/guards';
 import {
+  GetBranchMenuItemPricesDto,
+  ReplaceBranchMenuItemPricesDto,
   UpsertBranchCategoryOverrideDto,
   UpsertBranchMenuItemOverrideDto,
 } from './dto';
@@ -18,6 +29,40 @@ import { BranchOverrideService } from './branch-override.service';
 @Controller('menu/branch-overrides')
 export class BranchOverrideController {
   constructor(private readonly branchOverrideService: BranchOverrideService) {}
+
+  @ApiBearerAuth()
+  @UseGuards(JwtAuthGuard, RolesGuard, TenantAccessGuard)
+  @Roles(
+    RolesEnum.SUPER_ADMIN,
+    RolesEnum.BUSINESS_ADMIN,
+    RolesEnum.BRANCH_ADMIN,
+    RolesEnum.STAFF,
+  )
+  @Get('items/:menuItemId/prices')
+  getItemPrices(
+    @CurrentUser() user: AuthUserContext,
+    @Param('menuItemId') menuItemId: string,
+    @Query() query: GetBranchMenuItemPricesDto,
+  ) {
+    return this.branchOverrideService.getItemPrices(user, menuItemId, query);
+  }
+
+  @ApiBearerAuth()
+  @UseGuards(JwtAuthGuard, RolesGuard, TenantAccessGuard)
+  @Roles(
+    RolesEnum.SUPER_ADMIN,
+    RolesEnum.BUSINESS_ADMIN,
+    RolesEnum.BRANCH_ADMIN,
+    RolesEnum.STAFF,
+  )
+  @Put('items/:menuItemId/prices')
+  replaceItemPrices(
+    @CurrentUser() user: AuthUserContext,
+    @Param('menuItemId') menuItemId: string,
+    @Body() dto: ReplaceBranchMenuItemPricesDto,
+  ) {
+    return this.branchOverrideService.replaceItemPrices(user, menuItemId, dto);
+  }
 
   @ApiBearerAuth()
   @UseGuards(JwtAuthGuard, RolesGuard, TenantAccessGuard)
