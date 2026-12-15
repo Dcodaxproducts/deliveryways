@@ -59,6 +59,13 @@ for path in "$DEPLOY/scripts/deploy.sh" "$DEV_ENV" "$PROD_ENV" "$API_REPO/.git" 
   [[ -e "$path" ]] || { echo "Missing required path: $path"; exit 1; }
 done
 
+CURRENT_API_IMAGE_TAG=$(grep '^API_IMAGE=' "$PROD_ENV" | cut -d= -f2-)
+RUNNING_API_CONTAINER=$(docker ps --filter "ancestor=$CURRENT_API_IMAGE_TAG" --format '{{.ID}}' | head -1)
+[[ -n "$RUNNING_API_CONTAINER" ]] || { echo "Running API container not found for $CURRENT_API_IMAGE_TAG"; exit 1; }
+PROD_PROJECT=$(docker inspect "$RUNNING_API_CONTAINER" --format '{{index .Config.Labels "com.docker.compose.project"}}')
+[[ -n "$PROD_PROJECT" ]] || { echo 'Running API container has no Compose project label'; exit 1; }
+echo "Detected Production Compose project: $PROD_PROJECT"
+
 echo '=== Fetch exact candidates ==='
 git -C "$API_REPO" fetch origin "+refs/heads/${API_BRANCH}:refs/remotes/origin/${API_BRANCH}"
 git -C "$ADMIN_REPO" fetch origin "+refs/heads/${ADMIN_BRANCH}:refs/remotes/origin/${ADMIN_BRANCH}"
@@ -121,18 +128,18 @@ retag "$PROD_TMP" MIGRATION_IMAGE "$API_SHA"
 retag "$PROD_TMP" RESTAURANT_ADMIN_IMAGE "$ADMIN_SHA"
 retag "$PROD_TMP" CUSTOMER_IMAGE "$CUSTOMER_SHA"
 DELIVERYWAY_ENV_FILE="$PROD_TMP" docker compose \
-  --project-name deliveryway-production --env-file "$PROD_TMP" \
+  --project-name "$PROD_PROJECT" --env-file "$PROD_TMP" \
   --file "$DEPLOY/compose.yml" --file "$DEPLOY/compose.production.yml" \
   --profile tools build migration api restaurant-admin customer
 TARGET_MIGRATION_IMAGE=$(grep '^MIGRATION_IMAGE=' "$PROD_TMP" | cut -d= -f2-)
 
 echo '=== Capture rollback identities and verify database state ==='
 for service in postgres redis realtime superadmin landing; do
-  id=$(service_id deliveryway-production "$service")
+  id=$(service_id "$PROD_PROJECT" "$service")
   [[ -n "$id" ]] || { echo "Unaffected service not running: $service"; exit 1; }
   echo "${service}=${id}" >> "$BEFORE_IDS"
 done
-PG_CONTAINER=$(docker ps --filter 'label=com.docker.compose.project=deliveryway-production' --filter 'label=com.docker.compose.service=postgres' --format '{{.Names}}' | head -1)
+PG_CONTAINER=$(docker ps --filter "label=com.docker.compose.project=$PROD_PROJECT" --filter 'label=com.docker.compose.service=postgres' --format '{{.Names}}' | head -1)
 [[ -n "$PG_CONTAINER" ]]
 BLOCKING_LOCKS=$(docker exec "$PG_CONTAINER" sh -lc 'psql -X -At -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "SELECT count(*) FROM pg_locks l JOIN pg_stat_activity a ON a.pid=l.pid WHERE NOT l.granted OR (a.pid<>pg_backend_pid() AND a.state<>'"'"'idle'"'"' AND now()-a.query_start>interval '"'"'30 seconds'"'"');"')
 [[ "$BLOCKING_LOCKS" == '0' ]] || { echo "Blocking DB activity: $BLOCKING_LOCKS"; exit 1; }
@@ -182,7 +189,7 @@ LOCAL_RELEASE_SERVICES=migration,api,restaurant-admin,customer LOCAL_RELEASE_APP
 echo '=== Verify exact release and unaffected services ==='
 grep -E '^(API_IMAGE|MIGRATION_IMAGE|RESTAURANT_ADMIN_IMAGE|CUSTOMER_IMAGE)=' "$PROD_ENV"
 while IFS='=' read -r service before; do
-  after=$(service_id deliveryway-production "$service")
+  after=$(service_id "$PROD_PROJECT" "$service")
   [[ "$before" == "$after" ]] || { echo "Unaffected service changed: $service $before -> $after"; exit 1; }
   echo "UNCHANGED $service $after"
 done < "$BEFORE_IDS"
