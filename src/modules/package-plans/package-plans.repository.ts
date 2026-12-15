@@ -869,15 +869,18 @@ export class PackagePlansRepository {
 
   listRestaurantWalletPayoutOrders(
     restaurantId: string,
-    input: { from: Date; cursor?: string; take: number },
+    input: { from: Date; to: Date; cursor?: string; take: number },
   ) {
     return this.prisma.order.findMany({
       where: {
         restaurantId,
         status: { in: SUCCESSFUL_ORDER_STATUSES },
         OR: [
-          { paidAt: { gte: input.from } },
-          { paidAt: null, createdAt: { gte: input.from } },
+          { paidAt: { gte: input.from, lt: input.to } },
+          {
+            paidAt: null,
+            createdAt: { gte: input.from, lt: input.to },
+          },
         ],
       },
       ...(input.cursor ? { cursor: { id: input.cursor }, skip: 1 } : {}),

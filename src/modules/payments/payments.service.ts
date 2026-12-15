@@ -5102,7 +5102,10 @@ export class PaymentsService {
       new Prisma.Decimal(0),
     );
     const calculatedAvailablePayout = payoutSummary
-      ? new Prisma.Decimal(payoutSummary.restaurantPayoutAmount)
+      ? new Prisma.Decimal(
+          payoutSummary.availablePayoutAmount ??
+            payoutSummary.restaurantPayoutAmount,
+        )
       : normalizedLedgerBalance;
     const availablePayoutBalance = Prisma.Decimal.max(
       Prisma.Decimal.min(normalizedLedgerBalance, calculatedAvailablePayout),

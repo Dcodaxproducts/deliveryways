@@ -87,6 +87,7 @@ describe('PaymentsService', () => {
       availabilityAdjustmentAmount?: number;
       availabilityLimitingReason?: string | null;
       totalDeductionsAmount?: number;
+      availablePayoutAmount?: number;
       restaurantPayoutAmount: number;
       currency: string;
       payoutCycle?: string | null;
@@ -2232,6 +2233,7 @@ describe('PaymentsService', () => {
       currentPeriodEligiblePayoutAmount: 740.5,
       availabilityAdjustmentAmount: -240.5,
       availabilityLimitingReason: 'LEDGER_BALANCE_LIMIT',
+      availablePayoutAmount: 650,
       restaurantPayoutAmount: 600,
       currency: 'EUR',
       payoutCycle: PackagePayoutCycle.WEEKLY,
@@ -2278,7 +2280,7 @@ describe('PaymentsService', () => {
 
     expect(result.data).toMatchObject({
       ledgerBalance: 1200,
-      availablePayout: 600,
+      availablePayout: 650,
       customerWalletExposure: { accountCount: 3, totalBalance: 125 },
       carryForwardAvailableAmount: 100,
       priorPeriodEligiblePayoutAmount: 100,
@@ -2289,7 +2291,7 @@ describe('PaymentsService', () => {
         priorPeriodEligibleAmount: 100,
         currentPeriodEligibleAmount: 740.5,
         availabilityAdjustmentAmount: -240.5,
-        availablePayoutAmount: 600,
+        availablePayoutAmount: 650,
         limitingReason: 'LEDGER_BALANCE_LIMIT',
       },
       payoutCycle: PackagePayoutCycle.WEEKLY,

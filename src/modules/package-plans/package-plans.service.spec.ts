@@ -1000,8 +1000,10 @@ describe('PackagePlansService', () => {
     };
     const service = new PackagePlansService(repository as never);
 
-    const result =
-      await service.getRestaurantPayoutBalanceSummary('restaurant-1');
+    const result = await service.getRestaurantPayoutBalanceSummary(
+      'restaurant-1',
+      new Date('2026-06-15T12:00:00.000Z'),
+    );
 
     expect(result).toMatchObject({
       ordersCount: 5,
@@ -1088,13 +1090,16 @@ describe('PackagePlansService', () => {
     const service = new PackagePlansService(repository as never);
 
     await expect(
-      service.getRestaurantPayoutBalanceSummary('restaurant-1'),
+      service.getRestaurantPayoutBalanceSummary(
+        'restaurant-1',
+        new Date('2026-06-15T12:00:00.000Z'),
+      ),
     ).resolves.toMatchObject({
       totalOrderAmount: 200.2,
     });
   });
 
-  it('carries all eligible funds forward from the durable unsettled boundary', async () => {
+  it('uses only the normalized restaurant-local calendar payout period', async () => {
     const repository = {
       findRestaurantPayoutScope: jest.fn().mockResolvedValue({
         id: 'restaurant-1',
@@ -1171,7 +1176,7 @@ describe('PackagePlansService', () => {
       new Date('2026-09-21T12:00:00.000Z'),
     );
 
-    expect(result.totalOrderAmount).toBe(200);
+    expect(result.totalOrderAmount).toBe(100);
     expect(result.payoutPeriod).toEqual({
       from: new Date('2026-08-31T22:00:00.000Z'),
       to: new Date('2026-09-30T22:00:00.000Z'),
@@ -1181,8 +1186,9 @@ describe('PackagePlansService', () => {
       totalOrderAmount: 100,
       platformCollectedAmount: 100,
     });
-    expect(result.restaurantPayoutAmount).toBe(200);
-    expect(result.priorPeriodEligiblePayoutAmount).toBe(100);
+    expect(result.restaurantPayoutAmount).toBe(100);
+    expect(result.availablePayoutAmount).toBe(200);
+    expect(result.priorPeriodEligiblePayoutAmount).toBe(0);
     expect(result.currentPeriodEligiblePayoutAmount).toBe(100);
     expect(result.availabilityAdjustmentAmount).toBe(0);
     expect(result.unsettledFrom).toEqual(new Date('2026-08-01T00:00:00.000Z'));
@@ -1190,12 +1196,13 @@ describe('PackagePlansService', () => {
       'restaurant-1',
       expect.objectContaining({
         from: new Date('2026-08-01T00:00:00.000Z'),
+        to: new Date('2026-09-30T22:00:00.000Z'),
         take: 501,
       }),
     );
   });
 
-  it('reconciles the Production screenshot payout with commission deducted as service fee', async () => {
+  it('deep-equals canonical wallet and invoice fields for the American Corner period', async () => {
     const subscription = makeSubscription({
       nextBillingAt: new Date('2026-10-01T00:00:00.000Z'),
       planSnapshot: {
@@ -1203,8 +1210,8 @@ describe('PackagePlansService', () => {
         planPrice: 99,
         commissionType: PackageCommissionType.FIXED,
         commissionPercentage: 0,
-        commissionFixedAmount: 13,
-        commissionCapAmount: 13,
+        commissionFixedAmount: 13.01,
+        commissionCapAmount: 13.01,
         vatPercentage: 19,
       },
     });
@@ -1263,28 +1270,34 @@ describe('PackagePlansService', () => {
     };
     const service = new PackagePlansService(repository as never, undefined, {
       getDefaultCurrencyCode: jest.fn().mockResolvedValue('EUR'),
+      getSettings: jest.fn().mockResolvedValue({ data: {} }),
     } as never);
 
-    const result = await service.getRestaurantPayoutBalanceSummary(
+    const wallet = await service.getRestaurantPayoutBalanceSummary(
       'restaurant-1',
       new Date('2026-09-29T12:00:00.000Z'),
     );
+    const invoice = await service.getWeeklyPayoutInvoice(superAdmin, {
+      restaurantId: 'restaurant-1',
+      fromDate: '2026-08-31T22:00:00.000Z',
+      toDate: '2026-09-30T22:00:00.000Z',
+    });
 
-    expect(result).toMatchObject({
+    expect(wallet).toMatchObject({
       billingMonth: '2026-09',
       platformHeldAmount: 91.8,
       restaurantTransactionFeeAmount: 3.68,
-      platformCommissionAmount: 15.47,
-      platformCommissionDeductedAmount: 15.47,
+      platformCommissionAmount: 15.48,
+      platformCommissionDeductedAmount: 15.48,
       platformCommissionTreatment: 'DEDUCTED_AS_SERVICE_FEE',
       vatPercentage: 19,
       vatAmount: 0,
       monthlyFeeAmount: 99,
       monthlyFeeDeductedBefore: 0,
-      serviceFeeNetAmount: 13,
-      serviceFeeAmount: 15.47,
-      serviceFeeDeductedNetAmount: 13,
-      serviceFeeDeductedAmount: 15.47,
+      serviceFeeNetAmount: 13.01,
+      serviceFeeAmount: 15.48,
+      serviceFeeDeductedNetAmount: 13.01,
+      serviceFeeDeductedAmount: 15.48,
       serviceFeeTaxIncluded: true,
       serviceFeeTaxRatePercentage: 19,
       monthlyFeeDeductedThisMonth: 0,
@@ -1293,34 +1306,66 @@ describe('PackagePlansService', () => {
       monthlyFeeOutstandingAmount: 0,
       monthlyFeeDueNextPayoutAmount: 0,
       monthlyFee: { dueNextPayoutAmount: 0 },
-      totalDeductionsAmount: 19.15,
-      currentNetAmount: 72.65,
-      currentPeriodNetContributionAmount: 72.65,
-      restaurantPayoutAmount: 72.65,
+      totalDeductionsAmount: 19.16,
+      currentNetAmount: 72.64,
+      currentPeriodNetContributionAmount: 72.64,
+      restaurantPayoutAmount: 72.64,
       currency: 'EUR',
     });
-    expect(result.billingPeriod).toEqual(result.payoutPeriod);
-    expect(result.billingPeriodSummary).toEqual(
+    expect(wallet.billingPeriod).toEqual(wallet.payoutPeriod);
+    expect(wallet.billingPeriodSummary).toEqual(
       expect.objectContaining({
-        platformCommissionAmount: 15.47,
+        platformCommissionAmount: 15.48,
         restaurantTransactionFeeAmount: 3.68,
         vatAmount: 0,
       }),
     );
+    const walletCanonicalFields = {
+      platformCollectedAmount: wallet.platformCollectedAmount,
+      restaurantTransactionFeeAmount: wallet.restaurantTransactionFeeAmount,
+      serviceFeeDeductedNetAmount: wallet.serviceFeeDeductedNetAmount,
+      serviceFeeDeductedAmount: wallet.serviceFeeDeductedAmount,
+      totalDeductionsAmount: wallet.totalDeductionsAmount,
+      restaurantPayoutAmount: wallet.restaurantPayoutAmount,
+      reconciliationDifferenceAmount: wallet.reconciliationDifferenceAmount,
+    };
+    const invoiceCanonicalFields = {
+      platformCollectedAmount: invoice.data.totals.platformCollectedAmount,
+      restaurantTransactionFeeAmount:
+        invoice.data.totals.restaurantTransactionFeeAmount,
+      serviceFeeDeductedNetAmount:
+        invoice.data.totals.serviceFeeDeductedNetAmount,
+      serviceFeeDeductedAmount: invoice.data.totals.serviceFeeDeductedAmount,
+      totalDeductionsAmount: invoice.data.totals.totalDeductionsAmount,
+      restaurantPayoutAmount: invoice.data.totals.restaurantPayoutAmount,
+      reconciliationDifferenceAmount:
+        invoice.data.totals.reconciliationDifferenceAmount,
+    };
+    expect(invoiceCanonicalFields).toEqual(walletCanonicalFields);
+    expect(walletCanonicalFields).toEqual({
+      platformCollectedAmount: 91.8,
+      restaurantTransactionFeeAmount: 3.68,
+      serviceFeeDeductedNetAmount: 13.01,
+      serviceFeeDeductedAmount: 15.48,
+      totalDeductionsAmount: 19.16,
+      restaurantPayoutAmount: 72.64,
+      reconciliationDifferenceAmount: 0,
+    });
     expect(repository.listRestaurantWalletPayoutOrders).toHaveBeenCalledWith(
       'restaurant-1',
       {
-        from: new Date(0),
+        from: new Date('2026-08-31T22:00:00.000Z'),
+        to: new Date('2026-09-30T22:00:00.000Z'),
         cursor: undefined,
         take: 501,
       },
     );
     expect(repository.listRestaurantWalletPayoutOrders).toHaveBeenCalledTimes(
-      1,
+      2,
     );
     expect(
       repository.listRestaurantMonthlyPayoutInvoices,
-    ).toHaveBeenCalledTimes(1);
+    ).toHaveBeenCalledTimes(2);
   });
 
   it('returns identical capped service fees for wallet and invoice screenshot periods', async () => {
@@ -1551,7 +1596,10 @@ describe('PackagePlansService', () => {
     const service = new PackagePlansService(repository as never);
 
     await expect(
-      service.getRestaurantPayoutBalanceSummary('restaurant-1'),
+      service.getRestaurantPayoutBalanceSummary(
+        'restaurant-1',
+        new Date('2026-06-15T12:00:00.000Z'),
+      ),
     ).resolves.toMatchObject({
       totalOrderAmount: 60,
       platformCollectedAmount: 60,
@@ -4609,13 +4657,13 @@ describe('PackagePlansService', () => {
       },
     };
     const internals = service as unknown as {
-      buildWeeklyPayoutInvoice: () => Promise<unknown>;
+      buildCanonicalPayoutSettlement: () => Promise<unknown>;
       persistWeeklyPayoutInvoice: () => Promise<unknown>;
       hydrateStoredPayoutInvoiceSnapshot: () => unknown;
       deliverWeeklyPayoutInvoice: () => Promise<boolean>;
     };
     jest
-      .spyOn(internals, 'buildWeeklyPayoutInvoice')
+      .spyOn(internals, 'buildCanonicalPayoutSettlement')
       .mockResolvedValue(invoice);
     const persist = jest
       .spyOn(internals, 'persistWeeklyPayoutInvoice')

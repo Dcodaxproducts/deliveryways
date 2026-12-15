@@ -51,17 +51,17 @@ and idempotent under the existing payout source key and finalization lock.
 ### Screenshot acceptance example
 
 With EUR 91.80 collected by the platform, EUR 3.68 restaurant-paid transaction
-fees, and EUR 15.47 accrued tax-inclusive service fee:
+fees, and EUR 15.48 accrued tax-inclusive service fee:
 
 ```text
-totalDeductionsAmount = 3.68 + 15.47 = 19.15
-restaurantPayoutAmount = 91.80 - 19.15 = 72.65
+totalDeductionsAmount = 3.68 + 15.48 = 19.16
+restaurantPayoutAmount = 91.80 - 19.16 = 72.64
 reconciliationDifferenceAmount = 0.00
 ```
 
 Customer-paid charges and any transaction fee already included in the persisted
 EUR 3.68 are not deducted again. Therefore the canonical value for this dataset
-is EUR 15.47 service fee, EUR 19.15 total deductions, and EUR 72.65 payout.
+is EUR 15.48 service fee, EUR 19.16 total deductions, and EUR 72.64 payout.
 
 For the 01.12.2026–15.12.2026 acceptance dataset (85 orders, EUR 1,835.25
 platform-collected), the calendar-month commission cap is applied to net
@@ -90,8 +90,9 @@ through subscription invoicing and are not a second payout deduction.
 `payoutPeriod` and `payoutPeriodSummary` are canonical. `billingPeriod` and
 `billingPeriodSummary` remain deprecated aliases.
 
-Live wallet and invoice previews use the same half-open `[from, to)` period
-rule. `paidAt` is the canonical occurrence timestamp; orders without
+Live wallet and invoice previews both call the canonical payout settlement builder
+with the same restaurant-local calendar-month, half-open `[from, to)` period.
+`paidAt` is the canonical occurrence timestamp; orders without
 a payment timestamp use `createdAt`. A finalized invoice returns its immutable
 stored snapshot, so it is comparable to a wallet calculation only when restaurant,
 order set, period boundaries, plan snapshot, and prior monthly-cap history are the

@@ -892,9 +892,11 @@ describe('PackagePlansRepository monthly payout allocation', () => {
       order: { findMany },
     } as never);
     const from = new Date('2026-08-01T00:00:00.000Z');
+    const to = new Date('2026-09-01T00:00:00.000Z');
 
     await repository.listRestaurantWalletPayoutOrders('restaurant-1', {
       from,
+      to,
       cursor: 'order-100',
       take: 501,
     });
@@ -912,8 +914,8 @@ describe('PackagePlansRepository monthly payout allocation', () => {
       where: {
         restaurantId: 'restaurant-1',
         OR: [
-          { paidAt: { gte: from } },
-          { paidAt: null, createdAt: { gte: from } },
+          { paidAt: { gte: from, lt: to } },
+          { paidAt: null, createdAt: { gte: from, lt: to } },
         ],
       },
       cursor: { id: 'order-100' },
