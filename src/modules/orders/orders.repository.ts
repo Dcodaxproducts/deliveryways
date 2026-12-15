@@ -14,6 +14,43 @@ import { SUCCESSFUL_ORDER_STATUSES } from '../../common/utils/successful-order-s
 import { ListOrdersDto } from './dto';
 import { IntegrationScope } from './orders-integration.port';
 
+export interface BatchOrderAccessScope {
+  tenantId?: string;
+  restaurantIds?: string[];
+  branchIds?: string[];
+}
+
+export interface BatchAcceptOrderInput {
+  orderId: string;
+  orderTime: Date;
+}
+
+export interface BatchAcceptOrderResult {
+  orderId: string;
+  outcome: 'UPDATED' | 'ALREADY_APPLIED' | 'FAILED';
+  status?: OrderStatus;
+  orderTime?: Date | null;
+  updatedAt?: Date;
+  code?:
+    | 'ORDER_NOT_FOUND_OR_FORBIDDEN'
+    | 'INVALID_STATUS'
+    | 'ORDER_TIME_CONFLICT'
+    | 'CONCURRENT_MODIFICATION'
+    | 'BATCH_ABORTED';
+  currentStatus?: OrderStatus;
+}
+
+export interface BatchAcceptOrdersResult {
+  committed: boolean;
+  results: BatchAcceptOrderResult[];
+}
+
+class BatchAcceptConcurrencyError extends Error {
+  constructor(readonly orderId: string) {
+    super('Order changed while the acceptance batch was being committed');
+  }
+}
+
 @Injectable()
 export class OrdersRepository {
   constructor(private readonly prisma: PrismaService) {}
@@ -686,6 +723,160 @@ export class OrdersRepository {
     }
 
     return this.findById(id);
+  }
+
+  async acceptPlacedOrdersAtomically(
+    inputs: BatchAcceptOrderInput[],
+    scope: BatchOrderAccessScope,
+  ): Promise<BatchAcceptOrdersResult> {
+    const orderIds = inputs.map((input) => input.orderId);
+    const scopedWhere: Prisma.OrderWhereInput = {
+      id: { in: orderIds },
+      ...(scope.tenantId ? { tenantId: scope.tenantId } : {}),
+      ...(scope.restaurantIds
+        ? { restaurantId: { in: scope.restaurantIds } }
+        : {}),
+      ...(scope.branchIds ? { branchId: { in: scope.branchIds } } : {}),
+    };
+
+    try {
+      return await this.prisma.$transaction(
+        async (tx) => {
+          const currentOrders = await tx.order.findMany({
+            where: scopedWhere,
+            select: {
+              id: true,
+              status: true,
+              orderTime: true,
+              updatedAt: true,
+            },
+          });
+          const currentById = new Map(
+            currentOrders.map((order) => [order.id, order]),
+          );
+          const failures = new Map<
+            string,
+            Exclude<BatchAcceptOrderResult['code'], undefined>
+          >();
+
+          for (const input of inputs) {
+            const current = currentById.get(input.orderId);
+            if (!current) {
+              failures.set(input.orderId, 'ORDER_NOT_FOUND_OR_FORBIDDEN');
+              continue;
+            }
+            if (current.status === OrderStatus.PLACED) {
+              continue;
+            }
+            if (current.status !== OrderStatus.CONFIRMED) {
+              failures.set(input.orderId, 'INVALID_STATUS');
+              continue;
+            }
+            if (current.orderTime?.getTime() !== input.orderTime.getTime()) {
+              failures.set(input.orderId, 'ORDER_TIME_CONFLICT');
+            }
+          }
+
+          if (failures.size > 0) {
+            return {
+              committed: false,
+              results: inputs.map((input) => {
+                const current = currentById.get(input.orderId);
+                return {
+                  orderId: input.orderId,
+                  outcome: 'FAILED' as const,
+                  code: failures.get(input.orderId) ?? 'BATCH_ABORTED',
+                  currentStatus: current?.status,
+                  orderTime: current?.orderTime,
+                  updatedAt: current?.updatedAt,
+                };
+              }),
+            };
+          }
+
+          const changedIds = new Set<string>();
+          for (const input of inputs) {
+            const current = currentById.get(input.orderId);
+            if (current?.status === OrderStatus.CONFIRMED) {
+              continue;
+            }
+            const updated = await tx.order.updateMany({
+              where: {
+                ...scopedWhere,
+                id: input.orderId,
+                status: OrderStatus.PLACED,
+              },
+              data: {
+                status: OrderStatus.CONFIRMED,
+                orderTime: input.orderTime,
+              },
+            });
+            if (updated.count !== 1) {
+              throw new BatchAcceptConcurrencyError(input.orderId);
+            }
+            changedIds.add(input.orderId);
+          }
+
+          const committedOrders = await tx.order.findMany({
+            where: scopedWhere,
+            select: {
+              id: true,
+              status: true,
+              orderTime: true,
+              updatedAt: true,
+            },
+          });
+          const committedById = new Map(
+            committedOrders.map((order) => [order.id, order]),
+          );
+
+          return {
+            committed: true,
+            results: inputs.map((input) => {
+              const order = committedById.get(input.orderId);
+              return {
+                orderId: input.orderId,
+                outcome: changedIds.has(input.orderId)
+                  ? ('UPDATED' as const)
+                  : ('ALREADY_APPLIED' as const),
+                status: order?.status,
+                orderTime: order?.orderTime,
+                updatedAt: order?.updatedAt,
+              };
+            }),
+          };
+        },
+        { isolationLevel: Prisma.TransactionIsolationLevel.Serializable },
+      );
+    } catch (error) {
+      if (
+        error instanceof Prisma.PrismaClientKnownRequestError &&
+        error.code === 'P2034'
+      ) {
+        return {
+          committed: false,
+          results: inputs.map((input) => ({
+            orderId: input.orderId,
+            outcome: 'FAILED',
+            code: 'CONCURRENT_MODIFICATION',
+          })),
+        };
+      }
+      if (!(error instanceof BatchAcceptConcurrencyError)) {
+        throw error;
+      }
+      return {
+        committed: false,
+        results: inputs.map((input) => ({
+          orderId: input.orderId,
+          outcome: 'FAILED',
+          code:
+            input.orderId === error.orderId
+              ? 'CONCURRENT_MODIFICATION'
+              : 'BATCH_ABORTED',
+        })),
+      };
+    }
   }
 
   async completeStatusAndSettlePendingPayment(

@@ -2,6 +2,9 @@ import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { OrderStatus } from '@prisma/client';
 import { Transform, Type } from 'class-transformer';
 import {
+  ArrayMaxSize,
+  ArrayMinSize,
+  ArrayUnique,
   IsArray,
   IsBoolean,
   IsDateString,
@@ -435,6 +438,31 @@ export class UpdateOrderStatusDto {
   @IsOptional()
   @IsString()
   deliveryOtp?: string;
+}
+
+export class AcceptOrderBatchItemDto {
+  @ApiProperty()
+  @IsString()
+  @IsNotEmpty()
+  orderId!: string;
+
+  @ApiProperty({
+    description: 'Branch-confirmed fulfillment time for this order.',
+    example: '2026-03-24T19:30:00.000Z',
+  })
+  @IsDateString()
+  orderTime!: string;
+}
+
+export class AcceptOrdersBatchDto {
+  @ApiProperty({ type: [AcceptOrderBatchItemDto], minItems: 1, maxItems: 50 })
+  @IsArray()
+  @ArrayMinSize(1)
+  @ArrayMaxSize(50)
+  @ArrayUnique((item: AcceptOrderBatchItemDto) => item.orderId)
+  @ValidateNested({ each: true })
+  @Type(() => AcceptOrderBatchItemDto)
+  orders!: AcceptOrderBatchItemDto[];
 }
 
 export class CancelOrderDto {

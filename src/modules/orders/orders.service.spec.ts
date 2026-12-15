@@ -8615,3 +8615,138 @@ describe('OrdersService - restaurant ordering controls', () => {
     ).not.toThrow();
   });
 });
+
+describe('OrdersService - atomic batch acceptance', () => {
+  const orderTime = '2026-12-15T15:00:00.000Z';
+
+  const makeBatchService = (result: {
+    committed: boolean;
+    results: unknown[];
+  }) => {
+    const repository = {
+      acceptPlacedOrdersAtomically: jest.fn().mockResolvedValue(result),
+    };
+    const notifications = {
+      notifyOrderStatusChanged: jest.fn().mockResolvedValue(undefined),
+    };
+    const service = new OrdersService(
+      {} as never,
+      repository as never,
+      {} as never,
+      notifications as never,
+      {} as never,
+      {} as never,
+    );
+    return { service, repository, notifications };
+  };
+
+  it('returns every committed order for UI reconciliation and notifies changed rows once', async () => {
+    const result = {
+      committed: true,
+      results: [
+        { orderId: 'order-1', outcome: 'UPDATED', status: 'CONFIRMED' },
+        {
+          orderId: 'order-2',
+          outcome: 'ALREADY_APPLIED',
+          status: 'CONFIRMED',
+        },
+      ],
+    };
+    const { service, repository, notifications } = makeBatchService(result);
+
+    await expect(
+      service.acceptBatch(
+        {
+          uid: 'staff-1',
+          role: UserRoleEnum.STAFF,
+          actorType: 'STAFF',
+          tid: 'tenant-1',
+          rid: 'restaurant-1',
+          bid: 'branch-1',
+        },
+        {
+          orders: [
+            { orderId: 'order-1', orderTime },
+            { orderId: 'order-2', orderTime },
+          ],
+        },
+      ),
+    ).resolves.toEqual({
+      data: { atomic: true, committed: true, results: result.results },
+      message: 'Orders accepted successfully',
+    });
+    expect(repository.acceptPlacedOrdersAtomically).toHaveBeenCalledWith(
+      [
+        { orderId: 'order-1', orderTime: new Date(orderTime) },
+        { orderId: 'order-2', orderTime: new Date(orderTime) },
+      ],
+      {
+        tenantId: 'tenant-1',
+        restaurantIds: ['restaurant-1'],
+        branchIds: ['branch-1'],
+      },
+    );
+    expect(notifications.notifyOrderStatusChanged).toHaveBeenCalledTimes(1);
+    expect(notifications.notifyOrderStatusChanged).toHaveBeenCalledWith(
+      'order-1',
+    );
+  });
+
+  it('returns an atomic conflict with per-order failures and no side effects', async () => {
+    const result = {
+      committed: false,
+      results: [
+        { orderId: 'order-1', outcome: 'FAILED', code: 'BATCH_ABORTED' },
+        { orderId: 'order-2', outcome: 'FAILED', code: 'INVALID_STATUS' },
+      ],
+    };
+    const { service, notifications } = makeBatchService(result);
+
+    await expect(
+      service.acceptBatch(
+        {
+          uid: 'branch-admin-1',
+          role: UserRoleEnum.BRANCH_ADMIN,
+          tid: 'tenant-1',
+          rid: 'restaurant-1',
+          bid: 'branch-1',
+        },
+        {
+          orders: [
+            { orderId: 'order-1', orderTime },
+            { orderId: 'order-2', orderTime },
+          ],
+        },
+      ),
+    ).rejects.toMatchObject({
+      response: {
+        code: 'BATCH_ORDER_ACCEPTANCE_FAILED',
+        details: {
+          atomic: true,
+          results: result.results,
+        },
+      },
+    });
+    expect(notifications.notifyOrderStatusChanged).not.toHaveBeenCalled();
+  });
+
+  it('rejects POS staff without tenant and branch scope before querying orders', async () => {
+    const { service, repository } = makeBatchService({
+      committed: true,
+      results: [],
+    });
+
+    await expect(
+      service.acceptBatch(
+        {
+          uid: 'staff-1',
+          role: UserRoleEnum.STAFF,
+          actorType: 'STAFF',
+          rid: 'restaurant-1',
+        },
+        { orders: [{ orderId: 'order-1', orderTime }] },
+      ),
+    ).rejects.toThrow('Tenant context is required');
+    expect(repository.acceptPlacedOrdersAtomically).not.toHaveBeenCalled();
+  });
+});

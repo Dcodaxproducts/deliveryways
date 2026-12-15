@@ -2,6 +2,7 @@ import { ArgumentMetadata, ValidationPipe } from '@nestjs/common';
 import { OrderStatus } from '@prisma/client';
 import { OrderTypeEnum, PaymentMethodEnum } from '../../common/enums';
 import {
+  AcceptOrdersBatchDto,
   CreateOrderDto,
   ListOrdersDto,
   QuoteOrderDto,
@@ -215,6 +216,46 @@ describe('Order DTO validation', () => {
           type: 'body',
           metatype: CreateOrderDto,
         },
+      ),
+    ).rejects.toThrow();
+  });
+
+  it('accepts a bounded batch with unique order ids and ISO times', async () => {
+    await expect(
+      validationPipe.transform(
+        {
+          orders: [
+            {
+              orderId: 'order-1',
+              orderTime: '2026-12-15T15:00:00.000Z',
+            },
+            {
+              orderId: 'order-2',
+              orderTime: '2026-12-15T15:05:00.000Z',
+            },
+          ],
+        },
+        { type: 'body', metatype: AcceptOrdersBatchDto },
+      ),
+    ).resolves.toBeInstanceOf(AcceptOrdersBatchDto);
+  });
+
+  it('rejects duplicate ids so one order cannot emit twice in a batch', async () => {
+    await expect(
+      validationPipe.transform(
+        {
+          orders: [
+            {
+              orderId: 'order-1',
+              orderTime: '2026-12-15T15:00:00.000Z',
+            },
+            {
+              orderId: 'order-1',
+              orderTime: '2026-12-15T15:05:00.000Z',
+            },
+          ],
+        },
+        { type: 'body', metatype: AcceptOrdersBatchDto },
       ),
     ).rejects.toThrow();
   });

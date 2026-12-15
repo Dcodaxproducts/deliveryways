@@ -1,4 +1,9 @@
-import { OrderStatus, PaymentMethod, PaymentStatus } from '@prisma/client';
+import {
+  OrderStatus,
+  PaymentMethod,
+  PaymentStatus,
+  Prisma,
+} from '@prisma/client';
 import { OrdersRepository } from './orders.repository';
 
 type OrderSearchWhere = {
@@ -521,5 +526,263 @@ describe('OrdersRepository', () => {
       },
     });
     expect(updateCalls[0][0].data).not.toHaveProperty('isScheduled');
+  });
+
+  it('accepts every selected placed order in one scoped serializable transaction', async () => {
+    const firstTime = new Date('2026-12-15T15:00:00.000Z');
+    const secondTime = new Date('2026-12-15T15:10:00.000Z');
+    const updatedAt = new Date('2026-12-15T14:50:00.000Z');
+    const tx = {
+      order: {
+        findMany: jest
+          .fn()
+          .mockResolvedValueOnce([
+            {
+              id: 'order-1',
+              status: OrderStatus.PLACED,
+              orderTime: null,
+              updatedAt,
+            },
+            {
+              id: 'order-2',
+              status: OrderStatus.PLACED,
+              orderTime: null,
+              updatedAt,
+            },
+          ])
+          .mockResolvedValueOnce([
+            {
+              id: 'order-1',
+              status: OrderStatus.CONFIRMED,
+              orderTime: firstTime,
+              updatedAt,
+            },
+            {
+              id: 'order-2',
+              status: OrderStatus.CONFIRMED,
+              orderTime: secondTime,
+              updatedAt,
+            },
+          ]),
+        updateMany: jest.fn().mockResolvedValue({ count: 1 }),
+      },
+    };
+    const prisma = {
+      $transaction: jest.fn(
+        async (
+          callback: (client: typeof tx) => Promise<unknown>,
+          options?: { isolationLevel?: string },
+        ) => {
+          void options;
+          return callback(tx);
+        },
+      ),
+    };
+    const repository = new OrdersRepository(prisma as never);
+
+    const result = await repository.acceptPlacedOrdersAtomically(
+      [
+        { orderId: 'order-1', orderTime: firstTime },
+        { orderId: 'order-2', orderTime: secondTime },
+      ],
+      {
+        tenantId: 'tenant-1',
+        restaurantIds: ['restaurant-1'],
+        branchIds: ['branch-1'],
+      },
+    );
+
+    expect(result).toMatchObject({
+      committed: true,
+      results: [
+        { orderId: 'order-1', outcome: 'UPDATED', status: 'CONFIRMED' },
+        { orderId: 'order-2', outcome: 'UPDATED', status: 'CONFIRMED' },
+      ],
+    });
+    expect(tx.order.updateMany).toHaveBeenCalledTimes(2);
+    expect(tx.order.updateMany).toHaveBeenNthCalledWith(1, {
+      where: {
+        id: 'order-1',
+        tenantId: 'tenant-1',
+        restaurantId: { in: ['restaurant-1'] },
+        branchId: { in: ['branch-1'] },
+        status: OrderStatus.PLACED,
+      },
+      data: { status: OrderStatus.CONFIRMED, orderTime: firstTime },
+    });
+    expect(prisma.$transaction.mock.calls[0][1]).toEqual({
+      isolationLevel: 'Serializable',
+    });
+  });
+
+  it('rejects the whole batch with per-order results before changing any row', async () => {
+    const orderTime = new Date('2026-12-15T15:00:00.000Z');
+    const tx = {
+      order: {
+        findMany: jest.fn().mockResolvedValue([
+          {
+            id: 'order-1',
+            status: OrderStatus.PLACED,
+            orderTime: null,
+            updatedAt: orderTime,
+          },
+          {
+            id: 'order-2',
+            status: OrderStatus.PREPARING,
+            orderTime,
+            updatedAt: orderTime,
+          },
+        ]),
+        updateMany: jest.fn(),
+      },
+    };
+    const repository = new OrdersRepository({
+      $transaction: async (callback: (client: typeof tx) => Promise<unknown>) =>
+        callback(tx),
+    } as never);
+
+    const result = await repository.acceptPlacedOrdersAtomically(
+      [
+        { orderId: 'order-1', orderTime },
+        { orderId: 'order-2', orderTime },
+        { orderId: 'outside-scope', orderTime },
+      ],
+      { tenantId: 'tenant-1', branchIds: ['branch-1'] },
+    );
+
+    expect(result).toMatchObject({
+      committed: false,
+      results: [
+        { orderId: 'order-1', outcome: 'FAILED', code: 'BATCH_ABORTED' },
+        { orderId: 'order-2', outcome: 'FAILED', code: 'INVALID_STATUS' },
+        {
+          orderId: 'outside-scope',
+          outcome: 'FAILED',
+          code: 'ORDER_NOT_FOUND_OR_FORBIDDEN',
+        },
+      ],
+    });
+    expect(tx.order.updateMany).not.toHaveBeenCalled();
+  });
+
+  it('makes an exact confirmed retry idempotent without another update', async () => {
+    const orderTime = new Date('2026-12-15T15:00:00.000Z');
+    const row = {
+      id: 'order-1',
+      status: OrderStatus.CONFIRMED,
+      orderTime,
+      updatedAt: orderTime,
+    };
+    const tx = {
+      order: {
+        findMany: jest
+          .fn()
+          .mockResolvedValueOnce([row])
+          .mockResolvedValueOnce([row]),
+        updateMany: jest.fn(),
+      },
+    };
+    const repository = new OrdersRepository({
+      $transaction: async (callback: (client: typeof tx) => Promise<unknown>) =>
+        callback(tx),
+    } as never);
+
+    const result = await repository.acceptPlacedOrdersAtomically(
+      [{ orderId: 'order-1', orderTime }],
+      { tenantId: 'tenant-1', branchIds: ['branch-1'] },
+    );
+
+    expect(result.results[0]).toMatchObject({
+      orderId: 'order-1',
+      outcome: 'ALREADY_APPLIED',
+      status: OrderStatus.CONFIRMED,
+    });
+    expect(tx.order.updateMany).not.toHaveBeenCalled();
+  });
+
+  it('rolls back a racing batch and identifies the concurrent order', async () => {
+    const orderTime = new Date('2026-12-15T15:00:00.000Z');
+    const tx = {
+      order: {
+        findMany: jest.fn().mockResolvedValue([
+          {
+            id: 'order-1',
+            status: OrderStatus.PLACED,
+            orderTime: null,
+            updatedAt: orderTime,
+          },
+          {
+            id: 'order-2',
+            status: OrderStatus.PLACED,
+            orderTime: null,
+            updatedAt: orderTime,
+          },
+        ]),
+        updateMany: jest
+          .fn()
+          .mockResolvedValueOnce({ count: 1 })
+          .mockResolvedValueOnce({ count: 0 }),
+      },
+    };
+    const repository = new OrdersRepository({
+      $transaction: async (callback: (client: typeof tx) => Promise<unknown>) =>
+        callback(tx),
+    } as never);
+
+    const result = await repository.acceptPlacedOrdersAtomically(
+      [
+        { orderId: 'order-1', orderTime },
+        { orderId: 'order-2', orderTime },
+      ],
+      { tenantId: 'tenant-1', branchIds: ['branch-1'] },
+    );
+
+    expect(result).toEqual({
+      committed: false,
+      results: [
+        { orderId: 'order-1', outcome: 'FAILED', code: 'BATCH_ABORTED' },
+        {
+          orderId: 'order-2',
+          outcome: 'FAILED',
+          code: 'CONCURRENT_MODIFICATION',
+        },
+      ],
+    });
+  });
+
+  it('returns explicit failures when PostgreSQL aborts a serializable race', async () => {
+    const repository = new OrdersRepository({
+      $transaction: jest.fn().mockRejectedValue(
+        new Prisma.PrismaClientKnownRequestError('transaction conflict', {
+          code: 'P2034',
+          clientVersion: '7.2.0',
+        }),
+      ),
+    } as never);
+    const orderTime = new Date('2026-12-15T15:00:00.000Z');
+
+    await expect(
+      repository.acceptPlacedOrdersAtomically(
+        [
+          { orderId: 'order-1', orderTime },
+          { orderId: 'order-2', orderTime },
+        ],
+        { tenantId: 'tenant-1', branchIds: ['branch-1'] },
+      ),
+    ).resolves.toEqual({
+      committed: false,
+      results: [
+        {
+          orderId: 'order-1',
+          outcome: 'FAILED',
+          code: 'CONCURRENT_MODIFICATION',
+        },
+        {
+          orderId: 'order-2',
+          outcome: 'FAILED',
+          code: 'CONCURRENT_MODIFICATION',
+        },
+      ],
+    });
   });
 });

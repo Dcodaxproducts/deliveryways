@@ -22,6 +22,7 @@ import {
   TenantAccessGuard as TenantGuard,
 } from '../../common/guards';
 import {
+  AcceptOrdersBatchDto,
   CancelOrderDto,
   CreateOrderDto,
   ListOrdersDto,
@@ -120,6 +121,24 @@ export class OrdersController {
   @ApiOperation({ summary: 'Fetch live tracking snapshot for an order' })
   tracking(@CurrentUser() user: AuthUserContext, @Param('id') id: string) {
     return this.ordersService.tracking(user, id);
+  }
+
+  @ApiBearerAuth()
+  @UseGuards(JwtAuthGuard, RolesGuard, TenantGuard)
+  @Roles(
+    RolesEnum.SUPER_ADMIN,
+    RolesEnum.BUSINESS_ADMIN,
+    RolesEnum.BRANCH_ADMIN,
+    RolesEnum.STAFF,
+  )
+  @Patch('status/batch')
+  @PosPrinterAccess()
+  @ApiOperation({ summary: 'Atomically accept one or more placed orders' })
+  acceptBatch(
+    @CurrentUser() user: AuthUserContext,
+    @Body() dto: AcceptOrdersBatchDto,
+  ) {
+    return this.ordersService.acceptBatch(user, dto);
   }
 
   @ApiBearerAuth()

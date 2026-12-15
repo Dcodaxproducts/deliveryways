@@ -1,5 +1,6 @@
 import {
   BadRequestException,
+  ConflictException,
   ForbiddenException,
   Injectable,
   Logger,
@@ -52,6 +53,7 @@ import {
 import { OrderTrackingRealtimeService } from './order-tracking.realtime.service';
 import { StorageService } from '../storage/storage.service';
 import {
+  AcceptOrdersBatchDto,
   CancelOrderDto,
   CreateOrderDto,
   GuestOrderContactDto,
@@ -63,7 +65,7 @@ import {
   SubmitOrderReviewDto,
   UpdateOrderStatusDto,
 } from './dto';
-import { OrdersRepository } from './orders.repository';
+import { BatchOrderAccessScope, OrdersRepository } from './orders.repository';
 import { extractRestaurantOrderingSettings } from '../../common/utils/restaurant-ordering-settings.util';
 
 const DEFAULT_SCHEDULE_TIMEZONE = 'Asia/Karachi';
@@ -796,6 +798,70 @@ export class OrdersService {
 
   private async resolveMediaResponse<T>(data: T) {
     return (await this.storageService?.resolveMediaUrlsDeep(data)) ?? data;
+  }
+
+  async acceptBatch(user: AuthUserContext, dto: AcceptOrdersBatchDto) {
+    const inputs = dto.orders.map((order) => {
+      this.assertValidOrderTime(order.orderTime);
+      return {
+        orderId: order.orderId,
+        orderTime: new Date(order.orderTime),
+      };
+    });
+    const result = await this.ordersRepository.acceptPlacedOrdersAtomically(
+      inputs,
+      this.resolveBatchOrderAccessScope(user),
+    );
+
+    if (!result.committed) {
+      throw new ConflictException({
+        code: 'BATCH_ORDER_ACCEPTANCE_FAILED',
+        message: 'No orders were accepted because the batch could not commit',
+        details: {
+          atomic: true,
+          results: result.results,
+        },
+      });
+    }
+
+    const changedOrderIds = result.results
+      .filter((item) => item.outcome === 'UPDATED')
+      .map((item) => item.orderId);
+    const notificationConcurrency = 5;
+    for (
+      let index = 0;
+      index < changedOrderIds.length;
+      index += notificationConcurrency
+    ) {
+      const orderIds = changedOrderIds.slice(
+        index,
+        index + notificationConcurrency,
+      );
+      const notificationResults = await Promise.allSettled(
+        orderIds.map((orderId) =>
+          this.notificationsService.notifyOrderStatusChanged(orderId),
+        ),
+      );
+      notificationResults.forEach((notificationResult, resultIndex) => {
+        if (notificationResult.status === 'rejected') {
+          this.logger.error(
+            `Order ${orderIds[resultIndex]} acceptance notification failed`,
+            notificationResult.reason instanceof Error
+              ? notificationResult.reason.stack
+              : String(notificationResult.reason),
+          );
+        }
+      });
+    }
+
+    return {
+      data: {
+        atomic: true,
+        committed: true,
+        results: result.results,
+      },
+      message: 'Orders accepted successfully',
+    };
   }
 
   async updateStatus(
@@ -4483,6 +4549,73 @@ export class OrdersService {
     return `/api/v1/public-content/privacy-policy?restaurantId=${encodeURIComponent(
       restaurantId,
     )}`;
+  }
+
+  private resolveBatchOrderAccessScope(
+    user: AuthUserContext,
+  ): BatchOrderAccessScope {
+    if (
+      user.role === UserRoleEnum.SUPER_ADMIN ||
+      this.isSuperAdminPanelStaff(user)
+    ) {
+      return {};
+    }
+
+    if (!user.tid) {
+      throw new ForbiddenException('Tenant context is required');
+    }
+
+    if (user.role === UserRoleEnum.BUSINESS_ADMIN) {
+      return { tenantId: user.tid };
+    }
+
+    if (user.role === UserRoleEnum.BRANCH_ADMIN) {
+      if (!user.rid || !user.bid) {
+        throw new ForbiddenException(
+          'Restaurant and branch context are required',
+        );
+      }
+      return {
+        tenantId: user.tid,
+        restaurantIds: [user.rid],
+        branchIds: [user.bid],
+      };
+    }
+
+    if (this.isStaffActor(user)) {
+      const allRestaurants =
+        user.restaurantAccess?.allRestaurants === true ||
+        user.restaurantAccess?.hasAllRestaurantsAccess === true;
+      const restaurantIds = Array.from(
+        new Set([
+          ...(user.restaurantAccess?.restaurantIds ?? []),
+          ...(user.rid ? [user.rid] : []),
+        ]),
+      );
+      const branchIds = Array.from(
+        new Set([
+          ...(user.restaurantAccess?.branchIds ?? []),
+          ...(user.bid ? [user.bid] : []),
+        ]),
+      );
+
+      if (
+        (!allRestaurants && restaurantIds.length === 0) ||
+        branchIds.length === 0
+      ) {
+        throw new ForbiddenException(
+          'Assigned restaurant and branch context are required',
+        );
+      }
+
+      return {
+        tenantId: user.tid,
+        restaurantIds: allRestaurants ? undefined : restaurantIds,
+        branchIds,
+      };
+    }
+
+    throw new ForbiddenException('Order acceptance access is required');
   }
 
   private async ensureBranchAccess(
