@@ -1793,6 +1793,8 @@ export class PackagePlansService {
         previousPayoutAmount: 0,
         monthlyFeeAmount: 0,
         monthlyFeeVatAmount: 0,
+        serviceFeeDeductedNetAmount: 0,
+        serviceFeeDeductedAmount: 0,
         totalDeductionsAmount: 0,
         reconciliationDifferenceAmount: 0,
         restaurantPayoutAmount: Number(payoutAmount),
@@ -1885,6 +1887,8 @@ export class PackagePlansService {
         ),
         serviceFeeNetAmount: 0,
         serviceFeeAmount: 0,
+        serviceFeeDeductedNetAmount: 0,
+        serviceFeeDeductedAmount: 0,
         serviceFeeTaxIncluded: true,
         totalDeductionsAmount: 0,
         restaurantPayoutAmount: lineItems.reduce(
@@ -2847,6 +2851,12 @@ export class PackagePlansService {
           previousPayoutAmount: Number(item.previousPayoutAmount),
           monthlyFeeAmount: Number(item.monthlyFeeAmount),
           monthlyFeeVatAmount: Number(item.monthlyFeeVatAmount),
+          serviceFeeDeductedNetAmount: Number(item.monthlyFeeAmount),
+          serviceFeeDeductedAmount: Number(
+            item.monthlyFeeAmount
+              .plus(item.monthlyFeeVatAmount)
+              .toDecimalPlaces(2),
+          ),
           totalDeductionsAmount: Number(itemTotalDeductionsAmount),
           reconciliationDifferenceAmount: Number(
             item.grossAmount
@@ -2891,6 +2901,8 @@ export class PackagePlansService {
         previousPayoutAmount: Number(previousPayoutAmount.toDecimalPlaces(2)),
         serviceFeeNetAmount: Number(monthlyFeeDeductedAmount),
         serviceFeeAmount: Number(serviceFeeAmount),
+        serviceFeeDeductedNetAmount: Number(monthlyFeeDeductedAmount),
+        serviceFeeDeductedAmount: Number(serviceFeeAmount),
         serviceFeeTaxIncluded: true,
         totalDeductionsAmount: Number(totalDeductionsAmount),
         restaurantPayoutAmount: Number(restaurantPayoutAmount),
@@ -5798,6 +5810,8 @@ export class PackagePlansService {
       platformCommissionDeductedAmount?: number;
       platformCommissionTreatment?: string;
       totalDeductionsAmount?: number;
+      serviceFeeDeductedNetAmount?: number;
+      serviceFeeDeductedAmount?: number;
     };
     const monthlyFeeDeductedAmount = legacyTotals.monthlyFeeDeductedAmount ?? 0;
     const usesTaxInclusiveTotals =
@@ -5806,6 +5820,18 @@ export class PackagePlansService {
       legacyTotals.platformCommissionTreatment ===
         'BILLED_SEPARATELY_NOT_DEDUCTED' &&
       typeof legacyTotals.totalDeductionsAmount === 'number';
+    const serviceFeeDeductedNetAmount =
+      legacyTotals.serviceFeeDeductedNetAmount ??
+      (usesExplicitReconciliation &&
+      typeof invoice.totals.serviceFeeNetAmount === 'number'
+        ? invoice.totals.serviceFeeNetAmount
+        : 0);
+    const serviceFeeDeductedAmount =
+      legacyTotals.serviceFeeDeductedAmount ??
+      (usesExplicitReconciliation &&
+      typeof invoice.totals.serviceFeeAmount === 'number'
+        ? invoice.totals.serviceFeeAmount
+        : 0);
     const calculatedRestaurantPayoutAmount = Number(
       Prisma.Decimal.max(
         new Prisma.Decimal(invoice.totals.grossAmount).minus(
@@ -5839,6 +5865,8 @@ export class PackagePlansService {
         monthlyFeeDeductedAmount,
         monthlyFeeOutstandingAmount:
           legacyTotals.monthlyFeeOutstandingAmount ?? 0,
+        serviceFeeDeductedNetAmount,
+        serviceFeeDeductedAmount,
         restaurantPayoutAmount,
       },
       issuedAt: this.parseStoredInvoiceDate(invoice.issuedAt),

@@ -21,6 +21,13 @@ The API therefore reports `serviceFeeNetAmount: 99`,
 `reconciliationDifferenceAmount: 0`. Compatibility VAT fields remain zero so
 clients cannot subtract VAT twice.
 
+For payout invoices, `serviceFeeDeductedNetAmount` and
+`serviceFeeDeductedAmount` are the canonical display and reconciliation fields.
+`serviceFeeAmount` remains a compatibility alias for the tax-inclusive amount
+actually allocated to that payout. Stored snapshots that already carry the
+explicit reconciliation contract are hydrated with the canonical aliases.
+Ambiguous legacy snapshots are not reinterpreted or backfilled at read time.
+
 `payoutPeriod` and `payoutPeriodSummary` are canonical. `billingPeriod` and
 `billingPeriodSummary` remain deprecated compatibility aliases with equivalent
 values. Existing wallet aliases remain available, but new integrations should

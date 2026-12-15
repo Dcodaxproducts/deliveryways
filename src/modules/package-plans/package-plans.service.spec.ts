@@ -2280,6 +2280,8 @@ describe('PackagePlansService', () => {
       platformCommissionTreatment: 'BILLED_SEPARATELY_NOT_DEDUCTED',
       restaurantTransactionFeeAmount: 0.95,
       serviceFeeAmount: 0,
+      serviceFeeDeductedNetAmount: 0,
+      serviceFeeDeductedAmount: 0,
       previousPayoutAmount: 0,
       totalDeductionsAmount: 0.95,
       restaurantPayoutAmount: 22.75,
@@ -2294,6 +2296,8 @@ describe('PackagePlansService', () => {
       platformCommissionTreatment: 'BILLED_SEPARATELY_NOT_DEDUCTED',
       restaurantTransactionFeeAmount: 1.99,
       serviceFeeAmount: 0,
+      serviceFeeDeductedNetAmount: 0,
+      serviceFeeDeductedAmount: 0,
       previousPayoutAmount: 0,
       totalDeductionsAmount: 1.99,
       restaurantPayoutAmount: 47.71,
@@ -2326,6 +2330,8 @@ describe('PackagePlansService', () => {
 
     expect(stored.data.totals).toMatchObject({
       grossAmount: 23.7,
+      serviceFeeDeductedNetAmount: 0,
+      serviceFeeDeductedAmount: 0,
       totalDeductionsAmount: 0.95,
       restaurantPayoutAmount: 22.75,
       reconciliationDifferenceAmount: 0,
@@ -2590,6 +2596,12 @@ describe('PackagePlansService', () => {
     });
 
     expect(result.data.totals.serviceFeeNetAmount).toBe(100);
+    expect(result.data.totals.serviceFeeDeductedNetAmount).toBe(100);
+    expect(result.data.totals.serviceFeeDeductedAmount).toBe(100);
+    expect(result.data.lineItems[0]).toMatchObject({
+      serviceFeeDeductedNetAmount: 100,
+      serviceFeeDeductedAmount: 100,
+    });
     expect(result.data.totals.restaurantPayoutAmount).toBe(0);
     expect(result.data.monthlyBilling.months).toEqual([
       expect.objectContaining({
