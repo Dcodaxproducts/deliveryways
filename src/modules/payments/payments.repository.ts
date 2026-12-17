@@ -1,6 +1,7 @@
 import { Injectable } from '@nestjs/common';
 import {
   PaymentStatus,
+  PaymentMethod,
   Prisma,
   PrismaClient,
   PaymentTransactionType,
@@ -73,6 +74,8 @@ export class PaymentsRepository {
             paymentStatus: true,
             paymentMethod: true,
             status: true,
+            statusBeforeCancellation: true,
+            cancelledByUserId: true,
           },
         },
       },
@@ -93,6 +96,8 @@ export class PaymentsRepository {
             paymentStatus: true,
             paymentMethod: true,
             status: true,
+            statusBeforeCancellation: true,
+            cancelledByUserId: true,
           },
         },
       },
@@ -143,6 +148,130 @@ export class PaymentsRepository {
             paymentStatus: true,
             paymentMethod: true,
             status: true,
+            statusBeforeCancellation: true,
+            cancelledByUserId: true,
+          },
+        },
+      },
+    });
+  }
+
+  async lockOrderForPaymentAttempt(orderId: string, tx: PrismaTx) {
+    await tx.$queryRaw(Prisma.sql`
+      SELECT id
+      FROM orders
+      WHERE id = ${orderId}
+      FOR UPDATE
+    `);
+
+    return tx.order.findUnique({
+      where: { id: orderId },
+      select: {
+        id: true,
+        tenantId: true,
+        restaurantId: true,
+        branchId: true,
+        customerId: true,
+        totalAmount: true,
+        paymentMethod: true,
+        paymentStatus: true,
+        status: true,
+        statusBeforeCancellation: true,
+        cancelledByUserId: true,
+      },
+    });
+  }
+
+  async findReplaceableOnlineCharges(orderId: string, tx: PrismaTx) {
+    return tx.paymentTransaction.findMany({
+      where: {
+        orderId,
+        type: PaymentTransactionType.CHARGE,
+        paymentMethod: { in: [PaymentMethod.STRIPE, PaymentMethod.PAYPAL] },
+        status: PaymentStatus.PENDING,
+      },
+      select: {
+        id: true,
+        paymentMethod: true,
+        providerRef: true,
+      },
+      orderBy: { createdAt: 'asc' },
+    });
+  }
+
+  async findPendingOnlineChargeByOrderId(orderId: string, tx: PrismaTx) {
+    return tx.paymentTransaction.findFirst({
+      where: {
+        orderId,
+        type: PaymentTransactionType.CHARGE,
+        paymentMethod: { in: [PaymentMethod.STRIPE, PaymentMethod.PAYPAL] },
+        status: PaymentStatus.PENDING,
+      },
+      select: { id: true },
+      orderBy: { createdAt: 'desc' },
+    });
+  }
+
+  async findPaidChargeByOrderIdExcluding(
+    orderId: string,
+    paymentId: string,
+    tx: PrismaTx,
+  ) {
+    return tx.paymentTransaction.findFirst({
+      where: {
+        orderId,
+        id: { not: paymentId },
+        type: PaymentTransactionType.CHARGE,
+        status: PaymentStatus.PAID,
+      },
+      select: { id: true },
+    });
+  }
+
+  async supersedeOnlineCharges(
+    ids: string[],
+    replacementPaymentId: string,
+    tx: PrismaTx,
+  ) {
+    if (ids.length === 0) return { count: 0 };
+
+    return tx.paymentTransaction.updateMany({
+      where: { id: { in: ids } },
+      data: {
+        status: PaymentStatus.CANCELLED,
+        note: `Superseded by online payment attempt ${replacementPaymentId}`,
+        processedAt: new Date(),
+      },
+    });
+  }
+
+  async lockOrderPaymentForUpdate(
+    orderId: string,
+    paymentId: string,
+    tx: PrismaTx,
+  ) {
+    await tx.$queryRaw(Prisma.sql`
+      SELECT id
+      FROM orders
+      WHERE id = ${orderId}
+      FOR UPDATE
+    `);
+
+    return tx.paymentTransaction.findUnique({
+      where: { id: paymentId },
+      include: {
+        order: {
+          select: {
+            id: true,
+            customerId: true,
+            restaurantId: true,
+            branchId: true,
+            totalAmount: true,
+            paymentStatus: true,
+            paymentMethod: true,
+            status: true,
+            statusBeforeCancellation: true,
+            cancelledByUserId: true,
           },
         },
       },

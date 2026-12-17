@@ -4,6 +4,7 @@ import { StripePaymentsService } from './stripe-payments.service';
 describe('StripePaymentsService', () => {
   const createService = (customDomain: string | null = null) => {
     const createPaymentIntent = jest.fn().mockResolvedValue({ id: 'pi_test' });
+    const createRefund = jest.fn().mockResolvedValue({ id: 're_test' });
     const paymentMethodDomains = {
       list: jest.fn().mockResolvedValue({ data: [] }),
       create: jest.fn().mockResolvedValue({
@@ -41,11 +42,33 @@ describe('StripePaymentsService', () => {
           create: createPaymentIntent,
         },
         paymentMethodDomains,
+        refunds: { create: createRefund },
       },
     });
 
-    return { service, createPaymentIntent, paymentMethodDomains };
+    return {
+      service,
+      createPaymentIntent,
+      createRefund,
+      paymentMethodDomains,
+    };
   };
+
+  it('passes a stable idempotency key to Stripe refunds', async () => {
+    const { service, createRefund } = createService();
+
+    await service.refundPaymentIntent(
+      'pi_late',
+      12.5,
+      undefined,
+      'late-refund-payment-1',
+    );
+
+    expect(createRefund).toHaveBeenCalledWith(
+      { payment_intent: 'pi_late', amount: 1250 },
+      { idempotencyKey: 'late-refund-payment-1' },
+    );
+  });
 
   it('creates card intents that retain Apple Pay and Google Pay eligibility', async () => {
     const { service, createPaymentIntent } = createService();

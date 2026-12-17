@@ -123,6 +123,24 @@ export class PaypalOrdersService {
     return this.readCaptureResult(payload);
   }
 
+  async retrieveOrder(input: {
+    paypalOrderId: string;
+    credentials?: PaypalOrderCredentials;
+  }) {
+    const credentials = this.requireCredentials(input.credentials);
+    const payload = await this.request(
+      credentials,
+      `/v2/checkout/orders/${encodeURIComponent(input.paypalOrderId)}`,
+      { method: 'GET' },
+    );
+
+    const capture = this.readCaptureResult(payload);
+    return {
+      ...capture,
+      status: this.readString(payload, ['status']) ?? capture.status,
+    };
+  }
+
   async refundCapture(input: {
     captureId: string;
     amount: number;

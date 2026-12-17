@@ -944,13 +944,42 @@ export class OrdersRepository {
     previousStatus: OrderStatus,
     tx?: PrismaTx,
   ) {
-    return this.client(tx).order.update({
-      where: { id },
+    const client = this.client(tx);
+    const result = await client.order.updateMany({
+      where: { id, status: previousStatus },
       data: {
         status: OrderStatus.CANCELLED,
         statusBeforeCancellation: previousStatus,
         cancelledAt: new Date(),
         cancelledByUserId,
+      },
+    });
+
+    if (result.count === 0) {
+      return null;
+    }
+
+    return client.order.findUnique({ where: { id } });
+  }
+
+  async lockForCancellation(id: string, tx: PrismaTx) {
+    await tx.$queryRaw(Prisma.sql`
+      SELECT id
+      FROM orders
+      WHERE id = ${id}
+      FOR UPDATE
+    `);
+
+    return tx.order.findUnique({
+      where: { id },
+      select: {
+        id: true,
+        restaurantId: true,
+        branchId: true,
+        customerId: true,
+        orderType: true,
+        status: true,
+        paymentStatus: true,
       },
     });
   }

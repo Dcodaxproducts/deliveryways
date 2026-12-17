@@ -1,5 +1,5 @@
 import { BadRequestException, ForbiddenException } from '@nestjs/common';
-import { Prisma } from '@prisma/client';
+import { PaymentStatus, Prisma } from '@prisma/client';
 import { UserRoleEnum } from '../../common/enums';
 import { LoyaltyWalletService } from './loyalty-wallet.service';
 
@@ -24,6 +24,17 @@ describe('LoyaltyWalletService', () => {
       createWalletTransaction: jest.fn(),
       listPurchasedGiftCardTransactions: jest.fn(),
       findGiftCardsByIds: jest.fn(),
+      findOrderWithBenefits: jest.fn(),
+      summarizeOrderWalletBenefitLedger: jest
+        .fn()
+        .mockResolvedValue({ _sum: { amount: new Prisma.Decimal(0) } }),
+      countOrderWalletPaymentReversals: jest.fn().mockResolvedValue(0),
+      summarizeOrderLoyaltyBenefitLedger: jest
+        .fn()
+        .mockResolvedValue({ _sum: { points: 0 } }),
+      countOrderLoyaltyPaymentReversals: jest.fn().mockResolvedValue(0),
+      debitWalletAccountIfSufficient: jest.fn(),
+      redeemLoyaltyPointsIfSufficient: jest.fn(),
     };
 
     const prisma = {
@@ -42,6 +53,206 @@ describe('LoyaltyWalletService', () => {
 
     return { service, repository, prisma };
   };
+
+  it('uses a supplied transaction for atomic order benefit restoration', async () => {
+    const { service, repository, prisma } = makeService();
+    const tx = { id: 'payment-transaction' };
+    repository.findOrderWithBenefits.mockResolvedValue({
+      id: 'order-1',
+      customerId: 'customer-1',
+      tenantId: 'tenant-1',
+      restaurantId: 'restaurant-1',
+      branchId: 'branch-1',
+      paymentStatus: PaymentStatus.FAILED,
+      walletAppliedAmount: new Prisma.Decimal(0),
+      loyaltyPointsRedeemed: 0,
+      loyaltyDiscountAmount: new Prisma.Decimal(0),
+    });
+
+    await service.restoreOrderBenefits(
+      'order-1',
+      'PAYMENT_REVERSAL',
+      'stripe:webhook',
+      tx as never,
+    );
+
+    expect(prisma.$transaction).not.toHaveBeenCalled();
+    expect(repository.findOrderWithBenefits).toHaveBeenCalledWith(
+      'order-1',
+      tx,
+    );
+  });
+
+  it('preserves a standalone transaction for other restoration callers', async () => {
+    const { service, repository, prisma } = makeService();
+    repository.findOrderWithBenefits.mockResolvedValue({
+      id: 'order-1',
+      customerId: 'customer-1',
+      tenantId: 'tenant-1',
+      restaurantId: 'restaurant-1',
+      branchId: 'branch-1',
+      paymentStatus: PaymentStatus.REFUNDED,
+      walletAppliedAmount: new Prisma.Decimal(0),
+      loyaltyPointsRedeemed: 0,
+      loyaltyDiscountAmount: new Prisma.Decimal(0),
+    });
+
+    await service.restoreOrderBenefits('order-1', 'REFUND', 'admin-1');
+
+    expect(prisma.$transaction).toHaveBeenCalledTimes(1);
+    expect(repository.findOrderWithBenefits).toHaveBeenCalledWith(
+      'order-1',
+      {},
+    );
+  });
+
+  it('does not restore benefits when the locked order is already paid', async () => {
+    const { service, repository } = makeService();
+    const tx = { id: 'success-transaction' };
+    repository.findOrderWithBenefits.mockResolvedValue({
+      id: 'order-1',
+      paymentStatus: PaymentStatus.PAID,
+      walletAppliedAmount: new Prisma.Decimal(25),
+      loyaltyPointsRedeemed: 50,
+    });
+
+    await service.restoreOrderBenefits(
+      'order-1',
+      'PAYMENT_REVERSAL',
+      'stripe:webhook',
+      tx as never,
+    );
+
+    expect(repository.summarizeOrderWalletBenefitLedger).not.toHaveBeenCalled();
+    expect(
+      repository.summarizeOrderLoyaltyBenefitLedger,
+    ).not.toHaveBeenCalled();
+    expect(repository.updateWalletAccount).not.toHaveBeenCalled();
+    expect(repository.updateLoyaltyAccount).not.toHaveBeenCalled();
+  });
+
+  it('re-reserves restored wallet and loyalty benefits exactly once', async () => {
+    const { service, repository } = makeService();
+    const order = {
+      id: 'order-1',
+      customerId: 'customer-1',
+      tenantId: 'tenant-1',
+      restaurantId: 'restaurant-1',
+      branchId: 'branch-1',
+      walletAppliedAmount: new Prisma.Decimal(25),
+      loyaltyPointsRedeemed: 50,
+      loyaltyDiscountAmount: new Prisma.Decimal(5),
+    };
+    repository.findOrderWithBenefits.mockResolvedValue(order);
+    repository.summarizeOrderWalletBenefitLedger
+      .mockResolvedValueOnce({ _sum: { amount: new Prisma.Decimal(0) } })
+      .mockResolvedValueOnce({ _sum: { amount: new Prisma.Decimal(-25) } });
+    repository.summarizeOrderLoyaltyBenefitLedger
+      .mockResolvedValueOnce({ _sum: { points: 0 } })
+      .mockResolvedValueOnce({ _sum: { points: -50 } });
+    repository.countOrderWalletPaymentReversals.mockResolvedValue(1);
+    repository.countOrderLoyaltyPaymentReversals.mockResolvedValue(1);
+    repository.findWalletAccount
+      .mockResolvedValueOnce({
+        id: 'wallet-1',
+        balance: new Prisma.Decimal(100),
+        currency: 'EUR',
+      })
+      .mockResolvedValueOnce({
+        id: 'wallet-1',
+        balance: new Prisma.Decimal(75),
+        currency: 'EUR',
+      });
+    repository.findLoyaltyAccount
+      .mockResolvedValueOnce({ id: 'loyalty-1', availablePoints: 200 })
+      .mockResolvedValueOnce({ id: 'loyalty-1', availablePoints: 150 });
+    repository.findLoyaltyProgram.mockResolvedValue({ id: 'program-1' });
+    repository.debitWalletAccountIfSufficient.mockResolvedValue({ count: 1 });
+    repository.redeemLoyaltyPointsIfSufficient.mockResolvedValue({ count: 1 });
+
+    await service.reserveOrderBenefitsForRetry(
+      order.id,
+      'customer-1',
+      {} as never,
+    );
+    await service.reserveOrderBenefitsForRetry(
+      order.id,
+      'customer-1',
+      {} as never,
+    );
+
+    expect(repository.debitWalletAccountIfSufficient).toHaveBeenCalledTimes(1);
+    expect(repository.redeemLoyaltyPointsIfSufficient).toHaveBeenCalledTimes(1);
+    expect(repository.createWalletTransaction).toHaveBeenCalledTimes(1);
+    expect(repository.createLoyaltyTransaction).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ['wallet', new Prisma.Decimal(25), 0, 'Insufficient wallet balance'],
+    ['loyalty', new Prisma.Decimal(0), 50, 'Insufficient loyalty points'],
+  ])(
+    'blocks retry when restored %s benefits are insufficient',
+    async (_kind, walletAmount, loyaltyPoints, message) => {
+      const { service, repository } = makeService();
+      repository.findOrderWithBenefits.mockResolvedValue({
+        id: 'order-1',
+        customerId: 'customer-1',
+        tenantId: 'tenant-1',
+        restaurantId: 'restaurant-1',
+        branchId: 'branch-1',
+        walletAppliedAmount: walletAmount,
+        loyaltyPointsRedeemed: loyaltyPoints,
+        loyaltyDiscountAmount: new Prisma.Decimal(5),
+      });
+      repository.countOrderWalletPaymentReversals.mockResolvedValue(1);
+      repository.countOrderLoyaltyPaymentReversals.mockResolvedValue(1);
+      repository.findWalletAccount.mockResolvedValue({
+        id: 'wallet-1',
+        balance: new Prisma.Decimal(10),
+        currency: 'EUR',
+      });
+      repository.findLoyaltyAccount.mockResolvedValue({
+        id: 'loyalty-1',
+        availablePoints: 10,
+      });
+      repository.debitWalletAccountIfSufficient.mockResolvedValue({ count: 0 });
+      repository.redeemLoyaltyPointsIfSufficient.mockResolvedValue({
+        count: 0,
+      });
+
+      await expect(
+        service.reserveOrderBenefitsForRetry(
+          'order-1',
+          'customer-1',
+          {} as never,
+        ),
+      ).rejects.toThrow(message);
+      expect(repository.createWalletTransaction).not.toHaveBeenCalled();
+      expect(repository.createLoyaltyTransaction).not.toHaveBeenCalled();
+    },
+  );
+
+  it('leaves no-benefit retries unchanged', async () => {
+    const { service, repository } = makeService();
+    repository.findOrderWithBenefits.mockResolvedValue({
+      id: 'order-1',
+      customerId: 'customer-1',
+      tenantId: 'tenant-1',
+      restaurantId: 'restaurant-1',
+      branchId: 'branch-1',
+      walletAppliedAmount: new Prisma.Decimal(0),
+      loyaltyPointsRedeemed: 0,
+    });
+
+    await service.reserveOrderBenefitsForRetry(
+      'order-1',
+      'customer-1',
+      {} as never,
+    );
+
+    expect(repository.debitWalletAccountIfSufficient).not.toHaveBeenCalled();
+    expect(repository.redeemLoyaltyPointsIfSufficient).not.toHaveBeenCalled();
+  });
 
   it('returns admin customer loyalty summary for business admin in same tenant', async () => {
     const { service, repository } = makeService();

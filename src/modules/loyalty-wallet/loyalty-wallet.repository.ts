@@ -114,6 +114,27 @@ export class LoyaltyWalletRepository {
     });
   }
 
+  debitWalletAccountIfSufficient(
+    id: string,
+    amount: Prisma.Decimal,
+    tx: PrismaTx,
+  ) {
+    return tx.walletAccount.updateMany({
+      where: { id, balance: { gte: amount } },
+      data: { balance: { decrement: amount } },
+    });
+  }
+
+  redeemLoyaltyPointsIfSufficient(id: string, points: number, tx: PrismaTx) {
+    return tx.loyaltyAccount.updateMany({
+      where: { id, availablePoints: { gte: points } },
+      data: {
+        availablePoints: { decrement: points },
+        lifetimeRedeemedPoints: { increment: points },
+      },
+    });
+  }
+
   updateLoyaltyProgram(
     restaurantId: string,
     data: Prisma.LoyaltyProgramUpdateInput,
@@ -282,20 +303,43 @@ export class LoyaltyWalletRepository {
     });
   }
 
-  countWalletRestoreTransactions(orderId: string, tx?: PrismaTx) {
-    return this.client(tx).walletTransaction.count({
+  summarizeOrderWalletBenefitLedger(orderId: string, tx: PrismaTx) {
+    return tx.walletTransaction.aggregate({
       where: {
         orderId,
-        type: { in: ['REFUND', 'PAYMENT_REVERSAL'] },
+        type: { in: ['DEBIT', 'REFUND', 'PAYMENT_REVERSAL'] },
       },
+      _sum: { amount: true },
     });
   }
 
-  countLoyaltyRestoreTransactions(orderId: string, tx?: PrismaTx) {
-    return this.client(tx).loyaltyTransaction.count({
+  countOrderWalletPaymentReversals(orderId: string, tx: PrismaTx) {
+    return tx.walletTransaction.count({
+      where: { orderId, type: 'PAYMENT_REVERSAL' },
+    });
+  }
+
+  summarizeOrderLoyaltyBenefitLedger(orderId: string, tx: PrismaTx) {
+    return tx.loyaltyTransaction.aggregate({
+      where: {
+        orderId,
+        type: { in: ['REDEEM', 'RESTORE'] },
+        redemptionTarget: 'ORDER_DISCOUNT',
+      },
+      _sum: { points: true },
+    });
+  }
+
+  countOrderLoyaltyPaymentReversals(orderId: string, tx: PrismaTx) {
+    return tx.loyaltyTransaction.count({
       where: {
         orderId,
         type: 'RESTORE',
+        redemptionTarget: 'ORDER_DISCOUNT',
+        metadata: {
+          path: ['restorationReason'],
+          equals: 'PAYMENT_REVERSAL',
+        },
       },
     });
   }

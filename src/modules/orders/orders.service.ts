@@ -986,6 +986,53 @@ export class OrdersService {
       order.branchId,
     );
 
+    const data = await this.prisma.$transaction(async (tx) => {
+      const current = await this.ordersRepository.lockForCancellation(id, tx);
+      if (!current) {
+        throw new NotFoundException('Order not found');
+      }
+
+      this.assertOrderCanBeCancelled(user, current);
+
+      const cancelled = await this.ordersRepository.cancel(
+        id,
+        user.uid,
+        current.status,
+        tx,
+      );
+      if (!cancelled) {
+        throw new ConflictException(
+          'Order status changed while cancellation was being processed',
+        );
+      }
+
+      await this.loyaltyWalletService!.restoreOrderBenefits(
+        id,
+        'PAYMENT_REVERSAL',
+        user.uid,
+        tx,
+      );
+
+      return cancelled;
+    });
+
+    await this.notificationsService.notifyOrderStatusChanged(data.id);
+    await this.chatService.syncDeliveryThreadForOrderLifecycle(
+      data.id,
+      OrderStatus.CANCELLED,
+    );
+    await this.emitTrackingUpdate(data.id);
+
+    return {
+      data: this.toOrderMutationResponse(data),
+      message: 'Order cancelled successfully',
+    };
+  }
+
+  private assertOrderCanBeCancelled(
+    user: AuthUserContext,
+    order: { orderType: OrderType; status: OrderStatus },
+  ) {
     const terminalStatuses: OrderStatus[] = [
       OrderStatus.DELIVERED,
       OrderStatus.PICKED_UP,
@@ -1004,20 +1051,6 @@ export class OrdersService {
         'Order cannot be cancelled in current state',
       );
     }
-
-    const data = await this.ordersRepository.cancel(id, user.uid, order.status);
-
-    await this.notificationsService.notifyOrderStatusChanged(data.id);
-    await this.chatService.syncDeliveryThreadForOrderLifecycle(
-      data.id,
-      OrderStatus.CANCELLED,
-    );
-    await this.emitTrackingUpdate(data.id);
-
-    return {
-      data: this.toOrderMutationResponse(data),
-      message: 'Order cancelled successfully',
-    };
   }
 
   async uncancel(user: AuthUserContext, id: string) {

@@ -65,6 +65,13 @@ interface PurchasedGiftCardMetadata {
   qrPayload?: string;
 }
 
+interface OrderBenefitReservationState {
+  wallet: 'NONE' | 'RESERVED' | 'RESTORED' | 'INVALID';
+  loyalty: 'NONE' | 'RESERVED' | 'RESTORED' | 'INVALID';
+  walletRestoredByPaymentReversal: boolean;
+  loyaltyRestoredByPaymentReversal: boolean;
+}
+
 @Injectable()
 export class LoyaltyWalletService {
   constructor(
@@ -1132,6 +1139,135 @@ export class LoyaltyWalletService {
     }
   }
 
+  async reserveOrderBenefitsForRetry(
+    orderId: string,
+    actorId: string,
+    tx: PrismaTx,
+  ) {
+    const order = await this.repository.findOrderWithBenefits(orderId, tx);
+    if (!order) {
+      throw new NotFoundException('Order not found');
+    }
+
+    const state = await this.resolveOrderBenefitReservationState(order, tx);
+    const walletNeedsReservation = state.wallet === 'RESTORED';
+    const loyaltyNeedsReservation = state.loyalty === 'RESTORED';
+    if (
+      state.wallet === 'INVALID' ||
+      state.loyalty === 'INVALID' ||
+      (walletNeedsReservation && !state.walletRestoredByPaymentReversal) ||
+      (loyaltyNeedsReservation && !state.loyaltyRestoredByPaymentReversal)
+    ) {
+      throw new BadRequestException(
+        'Order benefits are not available for payment retry',
+      );
+    }
+
+    const context = {
+      customerId: order.customerId,
+      tenantId: order.tenantId,
+      restaurantId: order.restaurantId,
+      branchId: order.branchId,
+    };
+
+    if (walletNeedsReservation) {
+      const walletAccount = await this.ensureWalletAccount(context, tx);
+      const debit = await this.repository.debitWalletAccountIfSufficient(
+        walletAccount.id,
+        order.walletAppliedAmount,
+        tx,
+      );
+      if (debit.count !== 1) {
+        throw new BadRequestException('Insufficient wallet balance');
+      }
+      const updatedWallet = await this.repository.findWalletAccount(
+        order.restaurantId,
+        order.customerId,
+        tx,
+      );
+      if (!updatedWallet) {
+        throw new NotFoundException(
+          'Wallet account not found after reservation',
+        );
+      }
+      await this.repository.createWalletTransaction(
+        {
+          walletAccount: { connect: { id: walletAccount.id } },
+          tenant: { connect: { id: order.tenantId } },
+          restaurant: { connect: { id: order.restaurantId } },
+          branch: { connect: { id: order.branchId } },
+          customer: { connect: { id: order.customerId } },
+          order: { connect: { id: order.id } },
+          type: WalletTransactionType.DEBIT,
+          amount: order.walletAppliedAmount.negated(),
+          balanceAfter: updatedWallet.balance,
+          currency: updatedWallet.currency,
+          note: 'Wallet re-reserved for online payment retry',
+          metadata: { reservationReason: 'PAYMENT_RETRY' },
+          createdBy: actorId,
+          updatedBy: actorId,
+        },
+        tx,
+      );
+    }
+
+    if (loyaltyNeedsReservation) {
+      const loyaltyAccount = await this.ensureLoyaltyAccount(context, tx);
+      const debit = await this.repository.redeemLoyaltyPointsIfSufficient(
+        loyaltyAccount.id,
+        order.loyaltyPointsRedeemed,
+        tx,
+      );
+      if (debit.count !== 1) {
+        throw new BadRequestException('Insufficient loyalty points');
+      }
+      const [updatedLoyalty, program] = await Promise.all([
+        this.repository.findLoyaltyAccount(
+          order.restaurantId,
+          order.customerId,
+          tx,
+        ),
+        this.ensureLoyaltyProgram(context, tx),
+      ]);
+      if (!updatedLoyalty) {
+        throw new NotFoundException(
+          'Loyalty account not found after reservation',
+        );
+      }
+      await this.repository.createLoyaltyTransaction(
+        {
+          loyaltyAccount: { connect: { id: loyaltyAccount.id } },
+          loyaltyProgram: { connect: { id: program.id } },
+          tenant: { connect: { id: order.tenantId } },
+          restaurant: { connect: { id: order.restaurantId } },
+          branch: { connect: { id: order.branchId } },
+          customer: { connect: { id: order.customerId } },
+          order: { connect: { id: order.id } },
+          type: LoyaltyTransactionType.REDEEM,
+          points: -order.loyaltyPointsRedeemed,
+          balanceAfter: updatedLoyalty.availablePoints,
+          monetaryValue: order.loyaltyDiscountAmount,
+          redemptionTarget: LoyaltyRedemptionTarget.ORDER_DISCOUNT,
+          note: 'Loyalty points re-reserved for online payment retry',
+          metadata: { reservationReason: 'PAYMENT_RETRY' },
+          createdBy: actorId,
+          updatedBy: actorId,
+        },
+        tx,
+      );
+    }
+  }
+
+  async areOrderBenefitsReserved(orderId: string, tx: PrismaTx) {
+    const order = await this.repository.findOrderWithBenefits(orderId, tx);
+    if (!order) return false;
+    const state = await this.resolveOrderBenefitReservationState(order, tx);
+    return (
+      (state.wallet === 'NONE' || state.wallet === 'RESERVED') &&
+      (state.loyalty === 'NONE' || state.loyalty === 'RESERVED')
+    );
+  }
+
   async awardPointsForPaidOrder(
     orderId: string,
     paymentTransactionId?: string,
@@ -1236,11 +1372,18 @@ export class LoyaltyWalletService {
     orderId: string,
     reason: 'REFUND' | 'PAYMENT_REVERSAL',
     actorId?: string,
+    tx?: PrismaTx,
   ) {
-    return this.prisma.$transaction(async (tx) => {
-      const order = await this.repository.findOrderWithBenefits(orderId, tx);
+    const restore = async (transaction: PrismaTx) => {
+      const order = await this.repository.findOrderWithBenefits(
+        orderId,
+        transaction,
+      );
       if (!order) {
         throw new NotFoundException('Order not found');
+      }
+      if (order.paymentStatus === PaymentStatus.PAID) {
+        return;
       }
 
       const context = {
@@ -1250,84 +1393,146 @@ export class LoyaltyWalletService {
         branchId: order.branchId,
       };
 
-      if (order.walletAppliedAmount.greaterThan(0)) {
-        const walletRestoreCount =
-          await this.repository.countWalletRestoreTransactions(order.id, tx);
-        if (!walletRestoreCount) {
-          const walletAccount = await this.ensureWalletAccount(context, tx);
-          const nextBalance = walletAccount.balance.plus(
-            order.walletAppliedAmount,
-          );
-          await this.repository.updateWalletAccount(
-            walletAccount.id,
-            { balance: nextBalance },
-            tx,
-          );
-          await this.repository.createWalletTransaction(
-            {
-              walletAccount: { connect: { id: walletAccount.id } },
-              tenant: { connect: { id: context.tenantId } },
-              restaurant: { connect: { id: context.restaurantId } },
-              branch: { connect: { id: context.branchId } },
-              customer: { connect: { id: context.customerId } },
-              order: { connect: { id: order.id } },
-              type:
-                reason === 'REFUND'
-                  ? WalletTransactionType.REFUND
-                  : WalletTransactionType.PAYMENT_REVERSAL,
-              amount: order.walletAppliedAmount,
-              balanceAfter: nextBalance,
-              currency: walletAccount.currency,
-              note: 'Wallet amount restored from order reversal',
-              createdBy: actorId,
-              updatedBy: actorId,
-            },
-            tx,
-          );
-        }
+      const reservationState = await this.resolveOrderBenefitReservationState(
+        order,
+        transaction,
+      );
+
+      if (reservationState.wallet === 'RESERVED') {
+        const walletAccount = await this.ensureWalletAccount(
+          context,
+          transaction,
+        );
+        const updatedWallet = await this.repository.updateWalletAccount(
+          walletAccount.id,
+          { balance: { increment: order.walletAppliedAmount } },
+          transaction,
+        );
+        await this.repository.createWalletTransaction(
+          {
+            walletAccount: { connect: { id: walletAccount.id } },
+            tenant: { connect: { id: context.tenantId } },
+            restaurant: { connect: { id: context.restaurantId } },
+            branch: { connect: { id: context.branchId } },
+            customer: { connect: { id: context.customerId } },
+            order: { connect: { id: order.id } },
+            type:
+              reason === 'REFUND'
+                ? WalletTransactionType.REFUND
+                : WalletTransactionType.PAYMENT_REVERSAL,
+            amount: order.walletAppliedAmount,
+            balanceAfter: updatedWallet.balance,
+            currency: walletAccount.currency,
+            note: 'Wallet amount restored from order reversal',
+            metadata: { restorationReason: reason },
+            createdBy: actorId,
+            updatedBy: actorId,
+          },
+          transaction,
+        );
       }
 
-      if (order.loyaltyPointsRedeemed > 0) {
-        const loyaltyRestoreCount =
-          await this.repository.countLoyaltyRestoreTransactions(order.id, tx);
-        if (!loyaltyRestoreCount) {
-          const loyaltyAccount = await this.ensureLoyaltyAccount(context, tx);
-          const program = await this.ensureLoyaltyProgram(context, tx);
-          const nextPoints =
-            loyaltyAccount.availablePoints + order.loyaltyPointsRedeemed;
-          await this.repository.updateLoyaltyAccount(
-            loyaltyAccount.id,
-            {
-              availablePoints: nextPoints,
-              lifetimeRedeemedPoints: {
-                decrement: order.loyaltyPointsRedeemed,
-              },
+      if (reservationState.loyalty === 'RESERVED') {
+        const loyaltyAccount = await this.ensureLoyaltyAccount(
+          context,
+          transaction,
+        );
+        const program = await this.ensureLoyaltyProgram(context, transaction);
+        const updatedLoyalty = await this.repository.updateLoyaltyAccount(
+          loyaltyAccount.id,
+          {
+            availablePoints: { increment: order.loyaltyPointsRedeemed },
+            lifetimeRedeemedPoints: {
+              decrement: order.loyaltyPointsRedeemed,
             },
-            tx,
-          );
-          await this.repository.createLoyaltyTransaction(
-            {
-              loyaltyAccount: { connect: { id: loyaltyAccount.id } },
-              loyaltyProgram: { connect: { id: program.id } },
-              tenant: { connect: { id: context.tenantId } },
-              restaurant: { connect: { id: context.restaurantId } },
-              branch: { connect: { id: context.branchId } },
-              customer: { connect: { id: context.customerId } },
-              order: { connect: { id: order.id } },
-              type: LoyaltyTransactionType.RESTORE,
-              points: order.loyaltyPointsRedeemed,
-              balanceAfter: nextPoints,
-              monetaryValue: order.loyaltyDiscountAmount,
-              redemptionTarget: LoyaltyRedemptionTarget.ORDER_DISCOUNT,
-              note: 'Loyalty points restored from order reversal',
-              createdBy: actorId,
-              updatedBy: actorId,
-            },
-            tx,
-          );
-        }
+          },
+          transaction,
+        );
+        await this.repository.createLoyaltyTransaction(
+          {
+            loyaltyAccount: { connect: { id: loyaltyAccount.id } },
+            loyaltyProgram: { connect: { id: program.id } },
+            tenant: { connect: { id: context.tenantId } },
+            restaurant: { connect: { id: context.restaurantId } },
+            branch: { connect: { id: context.branchId } },
+            customer: { connect: { id: context.customerId } },
+            order: { connect: { id: order.id } },
+            type: LoyaltyTransactionType.RESTORE,
+            points: order.loyaltyPointsRedeemed,
+            balanceAfter: updatedLoyalty.availablePoints,
+            monetaryValue: order.loyaltyDiscountAmount,
+            redemptionTarget: LoyaltyRedemptionTarget.ORDER_DISCOUNT,
+            note: 'Loyalty points restored from order reversal',
+            metadata: { restorationReason: reason },
+            createdBy: actorId,
+            updatedBy: actorId,
+          },
+          transaction,
+        );
       }
-    });
+    };
+
+    return tx ? restore(tx) : this.prisma.$transaction(restore);
+  }
+
+  private async resolveOrderBenefitReservationState(
+    order: {
+      id: string;
+      walletAppliedAmount: Prisma.Decimal;
+      loyaltyPointsRedeemed: number;
+    },
+    tx: PrismaTx,
+  ): Promise<OrderBenefitReservationState> {
+    const hasWalletBenefit = order.walletAppliedAmount.greaterThan(0);
+    const hasLoyaltyBenefit = order.loyaltyPointsRedeemed > 0;
+    if (!hasWalletBenefit && !hasLoyaltyBenefit) {
+      return {
+        wallet: 'NONE',
+        loyalty: 'NONE',
+        walletRestoredByPaymentReversal: false,
+        loyaltyRestoredByPaymentReversal: false,
+      };
+    }
+
+    const [walletLedger, walletReversals, loyaltyLedger, loyaltyReversals] =
+      await Promise.all([
+        hasWalletBenefit
+          ? this.repository.summarizeOrderWalletBenefitLedger(order.id, tx)
+          : Promise.resolve({ _sum: { amount: null } }),
+        hasWalletBenefit
+          ? this.repository.countOrderWalletPaymentReversals(order.id, tx)
+          : Promise.resolve(0),
+        hasLoyaltyBenefit
+          ? this.repository.summarizeOrderLoyaltyBenefitLedger(order.id, tx)
+          : Promise.resolve({ _sum: { points: null } }),
+        hasLoyaltyBenefit
+          ? this.repository.countOrderLoyaltyPaymentReversals(order.id, tx)
+          : Promise.resolve(0),
+      ]);
+    const walletNet = walletLedger._sum.amount ?? new Prisma.Decimal(0);
+    const loyaltyNet = loyaltyLedger._sum.points ?? 0;
+    const wallet = order.walletAppliedAmount.equals(0)
+      ? 'NONE'
+      : walletNet.equals(order.walletAppliedAmount.negated())
+        ? 'RESERVED'
+        : walletNet.equals(0)
+          ? 'RESTORED'
+          : 'INVALID';
+    const loyalty =
+      order.loyaltyPointsRedeemed === 0
+        ? 'NONE'
+        : loyaltyNet === -order.loyaltyPointsRedeemed
+          ? 'RESERVED'
+          : loyaltyNet === 0
+            ? 'RESTORED'
+            : 'INVALID';
+
+    return {
+      wallet,
+      loyalty,
+      walletRestoredByPaymentReversal: walletReversals > 0,
+      loyaltyRestoredByPaymentReversal: loyaltyReversals > 0,
+    };
   }
 
   async ensureWalletAccount(

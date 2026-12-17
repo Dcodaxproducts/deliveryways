@@ -9,6 +9,7 @@ import {
   RestaurantPayoutRequestStatus,
   RestaurantWalletTransactionType,
 } from '@prisma/client';
+import { BadRequestException } from '@nestjs/common';
 import { UserRoleEnum } from '../../common/enums';
 import { PaypalPayoutEnvironment, RestaurantPayoutProvider } from './dto';
 import { PaymentsService } from './payments.service';
@@ -115,6 +116,12 @@ describe('PaymentsService', () => {
       updateOrderPaymentStatus: jest.fn(),
       updateOrderState: jest.fn(),
       findByProviderRef: jest.fn(),
+      lockOrderPaymentForUpdate: jest.fn(),
+      lockOrderForPaymentAttempt: jest.fn(),
+      findReplaceableOnlineCharges: jest.fn().mockResolvedValue([]),
+      findPendingOnlineChargeByOrderId: jest.fn().mockResolvedValue(null),
+      findPaidChargeByOrderIdExcluding: jest.fn().mockResolvedValue(null),
+      supersedeOnlineCharges: jest.fn().mockResolvedValue({ count: 0 }),
       findLatestPendingChargeByOrderId: jest.fn(),
       findById: jest.fn(),
       list: jest.fn(),
@@ -138,6 +145,7 @@ describe('PaymentsService', () => {
     const transactionTx = {
       order: {
         update: jest.fn(),
+        findUnique: jest.fn(),
       },
       tenantSubscription: {
         update: jest.fn(),
@@ -214,6 +222,63 @@ describe('PaymentsService', () => {
         );
       }),
     };
+    paymentsRepository.lockOrderForPaymentAttempt.mockImplementation(
+      () =>
+        prisma.order.findUnique() as Promise<Record<string, unknown> | null>,
+    );
+    paymentsRepository.lockOrderPaymentForUpdate.mockImplementation(
+      async (orderId: string) => {
+        type LockedPaymentFixture = {
+          order?: Record<string, unknown> | null;
+          paymentMethod?: PaymentMethod;
+          [key: string]: unknown;
+        };
+        const results = paymentsRepository.findByProviderRef.mock.results;
+        const findPromise = results[results.length - 1]?.value as
+          | Promise<LockedPaymentFixture | undefined>
+          | undefined;
+        const createResults = paymentsRepository.create.mock.results;
+        const createPromise = createResults[createResults.length - 1]?.value as
+          | Promise<LockedPaymentFixture | undefined>
+          | undefined;
+        const findByIdResults = paymentsRepository.findById.mock.results;
+        const findByIdPromise = findByIdResults[findByIdResults.length - 1]
+          ?.value as Promise<LockedPaymentFixture | undefined> | undefined;
+        const current = await (findPromise ?? createPromise ?? findByIdPromise);
+        if (!current) return current;
+        const transactionOrder = (await transactionTx.order.findUnique()) as
+          | Record<string, unknown>
+          | undefined;
+        const persistedOrder = (await prisma.order.findUnique()) as
+          | Record<string, unknown>
+          | undefined;
+        const lockedOrder = current.order ??
+          transactionOrder ??
+          persistedOrder ?? {
+            id: orderId,
+            status: OrderStatus.PAYMENT_PENDING,
+            statusBeforeCancellation: null,
+            cancelledByUserId: null,
+            paymentStatus: PaymentStatus.PENDING,
+            paymentMethod: current.paymentMethod ?? PaymentMethod.STRIPE,
+          };
+        const providerRef =
+          typeof current.providerRef === 'string'
+            ? current.providerRef
+            : (
+                paymentsRepository.findByProviderRef.mock.calls as Array<
+                  [string]
+                >
+              ).at(-1)?.[0];
+        return {
+          status: PaymentStatus.PENDING,
+          paymentMethod: PaymentMethod.STRIPE,
+          ...current,
+          providerRef,
+          order: { id: orderId, ...lockedOrder },
+        };
+      },
+    );
 
     const notificationsService = {
       notifyPaymentAttemptCreated: jest.fn(),
@@ -243,6 +308,7 @@ describe('PaymentsService', () => {
     const paypalOrdersService = {
       createOrder: jest.fn(),
       captureOrder: jest.fn(),
+      retrieveOrder: jest.fn(),
       refundCapture: jest.fn(),
       getReturnUrl: jest
         .fn()
@@ -274,6 +340,8 @@ describe('PaymentsService', () => {
       restoreOrderBenefits: jest.fn(),
       applyWalletTopUp: jest.fn(),
       applyOrderBenefits: jest.fn(),
+      reserveOrderBenefitsForRetry: jest.fn(),
+      areOrderBenefitsReserved: jest.fn().mockResolvedValue(true),
     };
     const globalSettingsService = {
       getDefaultCurrencyCode: jest.fn().mockResolvedValue('PKR'),
@@ -610,20 +678,24 @@ describe('PaymentsService', () => {
     prisma.restaurant.findUnique.mockResolvedValue({
       settings: { currency: 'USD' },
     });
-    paymentsRepository.findLatestPendingChargeByOrderId.mockResolvedValue({
-      id: 'payment-1',
+    paymentsRepository.findReplaceableOnlineCharges.mockResolvedValue([
+      {
+        id: 'payment-1',
+        paymentMethod: PaymentMethod.STRIPE,
+        providerRef: null,
+      },
+    ]);
+    paymentsRepository.create.mockResolvedValue({
+      id: 'payment-2',
       orderId: 'order-1',
-    });
-    paymentsRepository.updateChargePaymentMethod.mockResolvedValue({
-      id: 'payment-1',
-      orderId: 'order-1',
+      status: PaymentStatus.PENDING,
     });
     stripePaymentsService.createPaymentIntent.mockResolvedValue({
       id: 'pi_123',
       client_secret: 'pi_123_secret_abc',
     });
     paymentsRepository.updateStatus.mockResolvedValue({
-      id: 'payment-1',
+      id: 'payment-2',
       orderId: 'order-1',
       providerRef: 'pi_123',
       providerData: {},
@@ -641,10 +713,11 @@ describe('PaymentsService', () => {
 
     expect(stripePaymentsService.createPaymentIntent).toHaveBeenCalled();
     expect(paymentsRepository.updateStatus).toHaveBeenCalledWith(
-      'payment-1',
+      'payment-2',
       expect.objectContaining({
         providerRef: 'pi_123',
       }),
+      expect.anything(),
     );
     expect(stripePaymentsService.createPaymentIntent).toHaveBeenCalledWith(
       expect.objectContaining({ currency: 'PKR' }),
@@ -659,7 +732,51 @@ describe('PaymentsService', () => {
     expect(
       notificationsService.notifyPaymentAttemptCreated,
     ).not.toHaveBeenCalled();
+    expect(paymentsRepository.create).toHaveBeenCalledTimes(1);
+    expect(paymentsRepository.updateChargePaymentMethod).not.toHaveBeenCalled();
+  });
+
+  it('does not create a provider attempt when benefits cannot be re-reserved', async () => {
+    const {
+      service,
+      prisma,
+      paymentsRepository,
+      stripePaymentsService,
+      loyaltyWalletService,
+    } = makeService();
+    prisma.order.findUnique.mockResolvedValue({
+      id: 'order-1',
+      tenantId: 'tenant-1',
+      restaurantId: 'restaurant-1',
+      branchId: 'branch-1',
+      customerId: 'customer-1',
+      totalAmount: new Prisma.Decimal(20),
+      paymentMethod: PaymentMethod.STRIPE,
+      paymentStatus: PaymentStatus.FAILED,
+      status: OrderStatus.CANCELLED,
+      statusBeforeCancellation: OrderStatus.PAYMENT_PENDING,
+      cancelledByUserId: 'stripe:webhook',
+      branch: { settings: { allowedPaymentMethods: [PaymentMethod.STRIPE] } },
+      restaurant: { settings: {} },
+    });
+    loyaltyWalletService.reserveOrderBenefitsForRetry.mockRejectedValue(
+      new BadRequestException('Insufficient wallet balance'),
+    );
+
+    await expect(
+      service.createAttempt(
+        {
+          uid: 'customer-1',
+          rid: 'restaurant-1',
+          role: UserRoleEnum.CUSTOMER,
+        } as never,
+        'order-1',
+        { paymentMethod: PaymentMethod.STRIPE },
+      ),
+    ).rejects.toThrow('Insufficient wallet balance');
+
     expect(paymentsRepository.create).not.toHaveBeenCalled();
+    expect(stripePaymentsService.createPaymentIntent).not.toHaveBeenCalled();
   });
 
   it('creates a PayPal approval session without placing the pending order', async () => {
@@ -752,6 +869,119 @@ describe('PaymentsService', () => {
     ).not.toHaveBeenCalled();
   });
 
+  it('fences two concurrent PayPal attempts with distinct transactions', async () => {
+    const {
+      service,
+      prisma,
+      paymentsRepository,
+      paypalOrdersService,
+      globalSettingsService,
+    } = makeService();
+    const order = {
+      id: 'order-1',
+      tenantId: 'tenant-1',
+      restaurantId: 'restaurant-1',
+      branchId: 'branch-1',
+      customerId: 'customer-1',
+      totalAmount: new Prisma.Decimal(25),
+      paymentMethod: PaymentMethod.PAYPAL,
+      orderType: OrderType.TAKEAWAY,
+      paymentStatus: PaymentStatus.PENDING,
+      status: OrderStatus.PAYMENT_PENDING,
+      statusBeforeCancellation: null,
+      cancelledByUserId: null,
+      branch: { settings: { allowedPaymentMethods: [PaymentMethod.PAYPAL] } },
+      restaurant: { settings: {} },
+    };
+    prisma.order.findUnique.mockResolvedValue(order);
+    globalSettingsService.getPaymentMethods.mockResolvedValue({
+      data: [{ code: PaymentMethod.PAYPAL, label: 'PayPal', isActive: true }],
+    });
+    paymentsRepository.create
+      .mockResolvedValueOnce({ id: 'payment-a', orderId: order.id })
+      .mockResolvedValueOnce({ id: 'payment-b', orderId: order.id });
+    paymentsRepository.findReplaceableOnlineCharges
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce([
+        {
+          id: 'payment-a',
+          paymentMethod: PaymentMethod.PAYPAL,
+          providerRef: null,
+        },
+      ]);
+
+    let releaseAttemptA: (() => void) | undefined;
+    let markAttemptAStarted: (() => void) | undefined;
+    const attemptAStarted = new Promise<void>((resolve) => {
+      markAttemptAStarted = resolve;
+    });
+    paypalOrdersService.createOrder.mockImplementation(
+      (input: { paymentTransactionId: string }) => {
+        if (input.paymentTransactionId === 'payment-a') {
+          markAttemptAStarted?.();
+          return new Promise((resolve) => {
+            releaseAttemptA = () =>
+              resolve({
+                id: 'paypal-a',
+                approvalUrl: 'https://paypal.test/a',
+              });
+          });
+        }
+        return Promise.resolve({
+          id: 'paypal-b',
+          approvalUrl: 'https://paypal.test/b',
+        });
+      },
+    );
+    paymentsRepository.lockOrderPaymentForUpdate.mockImplementation(
+      (_orderId: string, paymentId: string) => ({
+        id: paymentId,
+        orderId: order.id,
+        paymentMethod: PaymentMethod.PAYPAL,
+        status:
+          paymentId === 'payment-a'
+            ? PaymentStatus.CANCELLED
+            : PaymentStatus.PENDING,
+        providerRef: null,
+        processedAt: null,
+        order,
+      }),
+    );
+    paymentsRepository.updateStatus.mockImplementation(
+      (id: string, payload: Record<string, unknown>) => ({
+        id,
+        ...payload,
+      }),
+    );
+
+    const user = {
+      uid: 'customer-1',
+      rid: 'restaurant-1',
+      role: UserRoleEnum.CUSTOMER,
+    } as never;
+    const attemptA = service.createAttempt(user, order.id, {
+      paymentMethod: PaymentMethod.PAYPAL,
+    });
+    await attemptAStarted;
+    const attemptB = service.createAttempt(user, order.id, {
+      paymentMethod: PaymentMethod.PAYPAL,
+    });
+    const attemptBResult = (await attemptB) as { data: { id: string } };
+    expect(attemptBResult.data.id).toBe('payment-b');
+    releaseAttemptA?.();
+    await expect(attemptA).rejects.toThrow(
+      'PayPal payment attempt was superseded before it became active',
+    );
+
+    expect(paymentsRepository.create).toHaveBeenCalledTimes(2);
+    expect(paymentsRepository.supersedeOnlineCharges).toHaveBeenLastCalledWith(
+      ['payment-a'],
+      'payment-b',
+      expect.anything(),
+    );
+    expect(paymentsRepository.updateChargePaymentMethod).not.toHaveBeenCalled();
+  });
+
   it('reconciles a succeeded Stripe intent immediately after client confirmation', async () => {
     const {
       service,
@@ -784,7 +1014,6 @@ describe('PaymentsService', () => {
       id: 'pi_succeeded',
       status: 'succeeded',
     });
-    prisma.order.findFirst.mockResolvedValue({ id: 'order-1' });
     prisma.order.findUnique.mockResolvedValue({
       status: OrderStatus.PLACED,
       paymentStatus: PaymentStatus.PAID,
@@ -883,7 +1112,19 @@ describe('PaymentsService', () => {
       paypalOrdersService,
       loyaltyWalletService,
       notificationsService,
+      prisma,
+      transactionTx,
     } = makeService();
+    let transactionActive = false;
+    prisma.$transaction.mockImplementation(async (input: unknown) => {
+      const callback = input as (tx: unknown) => Promise<unknown>;
+      transactionActive = true;
+      try {
+        return await callback(transactionTx);
+      } finally {
+        transactionActive = false;
+      }
+    });
     const payment = {
       id: 'payment-1',
       tenantId: 'tenant-1',
@@ -908,13 +1149,16 @@ describe('PaymentsService', () => {
       },
     };
     paymentsRepository.findByProviderRef.mockResolvedValue(payment);
-    paypalOrdersService.captureOrder.mockResolvedValue({
-      status: 'COMPLETED',
-      customId: 'payment-1',
-      captureId: 'capture-1',
-      amount: '25.00',
-      currency: 'EUR',
-      payload: { status: 'COMPLETED' },
+    paypalOrdersService.captureOrder.mockImplementation(() => {
+      expect(transactionActive).toBe(false);
+      return {
+        status: 'COMPLETED',
+        customId: 'payment-1',
+        captureId: 'capture-1',
+        amount: '25.00',
+        currency: 'EUR',
+        payload: { status: 'COMPLETED' },
+      };
     });
     paymentsRepository.updateStatus.mockResolvedValue({
       ...payment,
@@ -933,7 +1177,12 @@ describe('PaymentsService', () => {
 
     expect(paymentsRepository.updateOrderState).toHaveBeenCalledWith(
       'order-1',
-      { status: OrderStatus.PLACED },
+      {
+        status: OrderStatus.PLACED,
+        statusBeforeCancellation: null,
+        cancelledAt: null,
+        cancelledByUserId: null,
+      },
       expect.anything(),
     );
     expect(loyaltyWalletService.awardPointsForPaidOrder).toHaveBeenCalledWith(
@@ -953,6 +1202,74 @@ describe('PaymentsService', () => {
         },
       }),
     );
+  });
+
+  it('does not settle PayPal twice when another callback wins after capture', async () => {
+    const {
+      service,
+      paymentsRepository,
+      paypalOrdersService,
+      loyaltyWalletService,
+      notificationsService,
+    } = makeService();
+    const payment = {
+      id: 'payment-concurrent',
+      tenantId: 'tenant-1',
+      restaurantId: 'restaurant-1',
+      branchId: 'branch-1',
+      orderId: 'order-1',
+      paymentMethod: PaymentMethod.PAYPAL,
+      type: PaymentTransactionType.CHARGE,
+      status: PaymentStatus.PENDING,
+      amount: new Prisma.Decimal(25),
+      currency: 'EUR',
+      providerRef: 'paypal-order-concurrent',
+      providerData: {},
+      order: {
+        id: 'order-1',
+        customerId: 'customer-1',
+        restaurantId: 'restaurant-1',
+        branchId: 'branch-1',
+        totalAmount: new Prisma.Decimal(25),
+        paymentStatus: PaymentStatus.PENDING,
+        paymentMethod: PaymentMethod.PAYPAL,
+        status: OrderStatus.PAYMENT_PENDING,
+        statusBeforeCancellation: null,
+        cancelledByUserId: null,
+      },
+    };
+    paymentsRepository.findByProviderRef.mockResolvedValue(payment);
+    paymentsRepository.lockOrderPaymentForUpdate
+      .mockResolvedValueOnce(payment)
+      .mockResolvedValueOnce({
+        ...payment,
+        status: PaymentStatus.PAID,
+        order: { ...payment.order, paymentStatus: PaymentStatus.PAID },
+      });
+    paypalOrdersService.captureOrder.mockResolvedValue({
+      status: 'COMPLETED',
+      customId: payment.id,
+      captureId: 'capture-concurrent',
+      amount: '25.00',
+      currency: 'EUR',
+      payload: { status: 'COMPLETED' },
+    });
+
+    await service.capturePaypalOrder(
+      {
+        uid: 'customer-1',
+        rid: 'restaurant-1',
+        role: UserRoleEnum.CUSTOMER,
+      } as never,
+      payment.orderId,
+      { paypalOrderId: payment.providerRef },
+    );
+
+    expect(paypalOrdersService.captureOrder).toHaveBeenCalledTimes(1);
+    expect(paymentsRepository.updateStatus).not.toHaveBeenCalled();
+    expect(paymentsRepository.updateOrderPaymentStatus).not.toHaveBeenCalled();
+    expect(loyaltyWalletService.awardPointsForPaidOrder).not.toHaveBeenCalled();
+    expect(notificationsService.notifyOrderPlaced).not.toHaveBeenCalled();
   });
 
   it('captures a shared PayPal callback and returns to the restaurant subdomain', async () => {
@@ -2413,22 +2730,852 @@ describe('PaymentsService', () => {
       orderId: 'order-1',
       status: PaymentStatus.PENDING,
     });
-    prisma.order.findFirst.mockResolvedValue({ id: 'order-1' });
+    prisma.order.findUnique.mockResolvedValue({
+      status: OrderStatus.PAYMENT_PENDING,
+      statusBeforeCancellation: null,
+      cancelledByUserId: null,
+      paymentStatus: PaymentStatus.PENDING,
+      paymentMethod: PaymentMethod.STRIPE,
+    });
 
     await service.handleStripeWebhook(Buffer.from('{}'), 'sig_123');
 
-    expect(prisma.order.findFirst).toHaveBeenCalledWith({
-      where: { id: 'order-1', status: OrderStatus.PAYMENT_PENDING },
-      select: { id: true },
-    });
+    expect(paymentsRepository.lockOrderPaymentForUpdate).toHaveBeenCalledWith(
+      'order-1',
+      'payment-1',
+      expect.anything(),
+    );
     expect(paymentsRepository.updateOrderState).toHaveBeenCalledWith(
       'order-1',
-      { status: OrderStatus.PLACED },
+      {
+        status: OrderStatus.PLACED,
+        statusBeforeCancellation: null,
+        cancelledAt: null,
+        cancelledByUserId: null,
+      },
       expect.anything(),
     );
     expect(notificationsService.notifyOrderPlaced).toHaveBeenCalledWith(
       'order-1',
     );
+  });
+
+  it.each([PaymentStatus.FAILED])(
+    'places a provider-cancelled order after a %s Stripe attempt succeeds',
+    async (priorPaymentStatus) => {
+      const {
+        service,
+        prisma,
+        stripePaymentsService,
+        paymentsRepository,
+        notificationsService,
+      } = makeService();
+
+      stripePaymentsService.constructWebhookEvent.mockReturnValue({
+        type: 'payment_intent.succeeded',
+        data: { object: { id: 'pi_retry_success' } },
+      });
+      paymentsRepository.findByProviderRef.mockResolvedValue({
+        id: 'payment-retry',
+        orderId: 'order-1',
+        status: priorPaymentStatus,
+      });
+      prisma.order.findUnique.mockResolvedValue({
+        status: OrderStatus.CANCELLED,
+        statusBeforeCancellation: OrderStatus.PAYMENT_PENDING,
+        cancelledByUserId: 'stripe:webhook',
+        paymentStatus: priorPaymentStatus,
+        paymentMethod: PaymentMethod.STRIPE,
+      });
+
+      await service.handleStripeWebhook(Buffer.from('{}'), 'sig_retry');
+
+      expect(paymentsRepository.updateOrderPaymentStatus).toHaveBeenCalledWith(
+        'order-1',
+        PaymentStatus.PAID,
+        expect.anything(),
+      );
+      expect(paymentsRepository.updateOrderState).toHaveBeenCalledWith(
+        'order-1',
+        {
+          status: OrderStatus.PLACED,
+          statusBeforeCancellation: null,
+          cancelledAt: null,
+          cancelledByUserId: null,
+        },
+        expect.anything(),
+      );
+      expect(notificationsService.notifyOrderPlaced).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it('refunds a failed Stripe success when order benefits are no longer reserved', async () => {
+    const {
+      service,
+      stripePaymentsService,
+      paymentsRepository,
+      loyaltyWalletService,
+    } = makeService();
+    const payment = {
+      id: 'payment-unreserved',
+      orderId: 'order-1',
+      status: PaymentStatus.FAILED,
+      paymentMethod: PaymentMethod.STRIPE,
+      amount: new Prisma.Decimal(20),
+      currency: 'EUR',
+      providerRef: 'pi_unreserved',
+      providerData: {},
+      order: {
+        id: 'order-1',
+        status: OrderStatus.CANCELLED,
+        statusBeforeCancellation: OrderStatus.PAYMENT_PENDING,
+        cancelledByUserId: 'stripe:webhook',
+        paymentStatus: PaymentStatus.FAILED,
+        paymentMethod: PaymentMethod.STRIPE,
+      },
+    };
+    stripePaymentsService.constructWebhookEvent.mockReturnValue({
+      type: 'payment_intent.succeeded',
+      data: { object: { id: payment.providerRef } },
+    });
+    paymentsRepository.findByProviderRef.mockResolvedValue(payment);
+    paymentsRepository.lockOrderPaymentForUpdate.mockResolvedValue(payment);
+    loyaltyWalletService.areOrderBenefitsReserved.mockResolvedValue(false);
+    stripePaymentsService.refundPaymentIntent.mockResolvedValue({
+      id: 're_unreserved',
+    });
+    paymentsRepository.updateStatus.mockResolvedValue({
+      ...payment,
+      status: PaymentStatus.REFUNDED,
+    });
+
+    await service.handleStripeWebhook(Buffer.from('{}'), 'sig_unreserved');
+
+    const [, refundUpdate] = paymentsRepository.updateStatus.mock.calls.at(
+      -1,
+    ) as unknown as [
+      string,
+      { status: PaymentStatus; providerData: Record<string, unknown> },
+    ];
+    expect(refundUpdate.status).toBe(PaymentStatus.REFUNDED);
+    expect(refundUpdate.providerData.automaticRefundReason).toBe(
+      'BENEFITS_NOT_RESERVED',
+    );
+    expect(paymentsRepository.updateOrderPaymentStatus).toHaveBeenCalledWith(
+      'order-1',
+      PaymentStatus.REFUNDED,
+      expect.anything(),
+    );
+  });
+
+  it('refunds a failed Stripe attempt that succeeds after a newer retry', async () => {
+    const {
+      service,
+      stripePaymentsService,
+      paymentsRepository,
+      notificationsService,
+    } = makeService();
+    const payment = {
+      id: 'payment-superseded',
+      orderId: 'order-1',
+      status: PaymentStatus.FAILED,
+      paymentMethod: PaymentMethod.STRIPE,
+      amount: new Prisma.Decimal(25),
+      currency: 'EUR',
+      providerRef: 'pi_superseded',
+      providerData: {},
+      order: {
+        id: 'order-1',
+        status: OrderStatus.PAYMENT_PENDING,
+        statusBeforeCancellation: null,
+        cancelledByUserId: null,
+        paymentStatus: PaymentStatus.PENDING,
+        paymentMethod: PaymentMethod.STRIPE,
+      },
+    };
+    stripePaymentsService.constructWebhookEvent.mockReturnValue({
+      type: 'payment_intent.succeeded',
+      data: { object: { id: payment.providerRef } },
+    });
+    paymentsRepository.findByProviderRef.mockResolvedValue(payment);
+    paymentsRepository.lockOrderPaymentForUpdate.mockResolvedValue(payment);
+    paymentsRepository.findPendingOnlineChargeByOrderId.mockResolvedValue({
+      id: 'payment-new-retry',
+    });
+    stripePaymentsService.refundPaymentIntent.mockResolvedValue({
+      id: 're_superseded',
+      status: 'succeeded',
+    });
+    paymentsRepository.updateStatus.mockResolvedValue({
+      ...payment,
+      status: PaymentStatus.REFUNDED,
+    });
+
+    await service.handleStripeWebhook(Buffer.from('{}'), 'sig_superseded');
+
+    expect(stripePaymentsService.refundPaymentIntent).toHaveBeenCalledWith(
+      payment.providerRef,
+      undefined,
+      expect.anything(),
+      expect.any(String),
+    );
+    const [, stripeRefundPayload] =
+      paymentsRepository.updateStatus.mock.calls.at(-1) as unknown as [
+        string,
+        { status: PaymentStatus; providerData: Record<string, unknown> },
+      ];
+    expect(stripeRefundPayload.status).toBe(PaymentStatus.REFUNDED);
+    expect(stripeRefundPayload.providerData.automaticRefundReason).toBe(
+      'SUPERSEDED_ATTEMPT',
+    );
+    expect(paymentsRepository.updateOrderPaymentStatus).not.toHaveBeenCalled();
+    expect(notificationsService.notifyOrderPlaced).not.toHaveBeenCalled();
+  });
+
+  it('marks a manually cancelled order refunded after a late Stripe capture so uncancel stays blocked', async () => {
+    const {
+      service,
+      prisma,
+      stripePaymentsService,
+      paymentsRepository,
+      notificationsService,
+      loyaltyWalletService,
+      transactionTx,
+    } = makeService();
+    let transactionActive = false;
+    prisma.$transaction.mockImplementation(async (input: unknown) => {
+      const callback = input as (tx: unknown) => Promise<unknown>;
+      transactionActive = true;
+      try {
+        return await callback(transactionTx);
+      } finally {
+        transactionActive = false;
+      }
+    });
+
+    stripePaymentsService.constructWebhookEvent.mockReturnValue({
+      type: 'payment_intent.succeeded',
+      data: { object: { id: 'pi_manual_cancel' } },
+    });
+    paymentsRepository.findByProviderRef.mockResolvedValue({
+      id: 'payment-manual-cancel',
+      orderId: 'order-1',
+      status: PaymentStatus.PENDING,
+      paymentMethod: PaymentMethod.STRIPE,
+      amount: new Prisma.Decimal(25),
+      currency: 'EUR',
+      providerRef: 'pi_manual_cancel',
+      providerData: {},
+    });
+    paymentsRepository.updateStatus.mockResolvedValue({
+      id: 'payment-manual-cancel',
+      status: PaymentStatus.REFUNDED,
+    });
+    stripePaymentsService.refundPaymentIntent.mockImplementation(() => {
+      expect(transactionActive).toBe(false);
+      return { id: 're_manual_cancel', status: 'succeeded' };
+    });
+    prisma.order.findUnique.mockResolvedValue({
+      status: OrderStatus.CANCELLED,
+      statusBeforeCancellation: OrderStatus.PLACED,
+      cancelledByUserId: 'customer-1',
+      paymentStatus: PaymentStatus.CANCELLED,
+      paymentMethod: PaymentMethod.STRIPE,
+    });
+
+    await service.handleStripeWebhook(Buffer.from('{}'), 'sig_manual');
+
+    expect(stripePaymentsService.refundPaymentIntent).toHaveBeenCalledWith(
+      'pi_manual_cancel',
+      undefined,
+      expect.anything(),
+      expect.any(String),
+    );
+    expect(paymentsRepository.updateStatus).toHaveBeenCalledWith(
+      'payment-manual-cancel',
+      expect.objectContaining({
+        status: PaymentStatus.REFUNDED,
+        note: 'Captured Stripe payment automatically refunded',
+      }),
+      expect.anything(),
+    );
+    expect(
+      paymentsRepository.findPaidChargeByOrderIdExcluding,
+    ).toHaveBeenCalledWith('order-1', 'payment-manual-cancel', transactionTx);
+    expect(paymentsRepository.updateOrderPaymentStatus).toHaveBeenCalledWith(
+      'order-1',
+      PaymentStatus.REFUNDED,
+      transactionTx,
+    );
+    expect(paymentsRepository.updateOrderState).not.toHaveBeenCalled();
+    expect(loyaltyWalletService.restoreOrderBenefits).not.toHaveBeenCalled();
+    expect(notificationsService.notifyOrderPlaced).not.toHaveBeenCalled();
+  });
+
+  it('keeps a late Stripe payment retryable when provider refund fails', async () => {
+    const {
+      service,
+      prisma,
+      stripePaymentsService,
+      paymentsRepository,
+      notificationsService,
+    } = makeService();
+    stripePaymentsService.constructWebhookEvent.mockReturnValue({
+      type: 'payment_intent.succeeded',
+      data: { object: { id: 'pi_refund_retry' } },
+    });
+    paymentsRepository.findByProviderRef.mockResolvedValue({
+      id: 'payment-refund-retry',
+      orderId: 'order-1',
+      status: PaymentStatus.PENDING,
+      paymentMethod: PaymentMethod.STRIPE,
+      amount: new Prisma.Decimal(25),
+      currency: 'EUR',
+      providerData: {},
+    });
+    prisma.order.findUnique.mockResolvedValue({
+      id: 'order-1',
+      status: OrderStatus.CANCELLED,
+      statusBeforeCancellation: OrderStatus.PLACED,
+      cancelledByUserId: 'customer-1',
+      paymentStatus: PaymentStatus.CANCELLED,
+      paymentMethod: PaymentMethod.STRIPE,
+    });
+    stripePaymentsService.refundPaymentIntent.mockRejectedValue(
+      new Error('temporary Stripe outage'),
+    );
+
+    await expect(
+      service.handleStripeWebhook(Buffer.from('{}'), 'sig_refund_retry'),
+    ).rejects.toThrow('temporary Stripe outage');
+
+    expect(paymentsRepository.updateStatus).not.toHaveBeenCalled();
+    expect(paymentsRepository.updateOrderPaymentStatus).not.toHaveBeenCalled();
+    expect(
+      notificationsService.notifyPaymentStatusChanged,
+    ).not.toHaveBeenCalled();
+  });
+
+  it.each(['payment_intent.payment_failed', 'payment_intent.canceled'])(
+    'ignores stale %s callbacks after a retry has paid the order',
+    async (eventType) => {
+      const {
+        service,
+        stripePaymentsService,
+        paymentsRepository,
+        notificationsService,
+        loyaltyWalletService,
+        transactionTx,
+      } = makeService();
+
+      stripePaymentsService.constructWebhookEvent.mockReturnValue({
+        type: eventType,
+        data: { object: { id: 'pi_old_attempt' } },
+      });
+      paymentsRepository.findByProviderRef.mockResolvedValue({
+        id: 'payment-old-attempt',
+        orderId: 'order-1',
+        status: PaymentStatus.FAILED,
+      });
+      transactionTx.order.findUnique.mockResolvedValue({
+        status: OrderStatus.PLACED,
+        paymentStatus: PaymentStatus.PAID,
+        cancelledByUserId: null,
+      });
+
+      await service.handleStripeWebhook(Buffer.from('{}'), 'sig_stale');
+
+      expect(paymentsRepository.updateStatus).not.toHaveBeenCalled();
+      expect(
+        paymentsRepository.updateOrderPaymentStatus,
+      ).not.toHaveBeenCalled();
+      expect(paymentsRepository.updateOrderState).not.toHaveBeenCalled();
+      expect(loyaltyWalletService.restoreOrderBenefits).not.toHaveBeenCalled();
+      expect(
+        notificationsService.notifyPaymentStatusChanged,
+      ).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([
+    ['payment_intent.payment_failed', PaymentStatus.FAILED],
+    ['payment_intent.canceled', PaymentStatus.CANCELLED],
+  ])(
+    'ignores delayed duplicate %s callbacks from superseded terminal attempts',
+    async (eventType, previousStatus) => {
+      const {
+        service,
+        stripePaymentsService,
+        paymentsRepository,
+        notificationsService,
+        loyaltyWalletService,
+      } = makeService();
+
+      stripePaymentsService.constructWebhookEvent.mockReturnValue({
+        type: eventType,
+        data: { object: { id: 'pi_superseded_terminal' } },
+      });
+      paymentsRepository.findByProviderRef.mockResolvedValue({
+        id: 'payment-superseded-terminal',
+        orderId: 'order-1',
+        status: previousStatus,
+        order: {
+          id: 'order-1',
+          status: OrderStatus.PAYMENT_PENDING,
+          paymentStatus: PaymentStatus.PENDING,
+          paymentMethod: PaymentMethod.STRIPE,
+          cancelledByUserId: null,
+        },
+      });
+
+      await service.handleStripeWebhook(Buffer.from('{}'), 'sig_delayed');
+
+      expect(paymentsRepository.updateStatus).not.toHaveBeenCalled();
+      expect(
+        paymentsRepository.updateOrderPaymentStatus,
+      ).not.toHaveBeenCalled();
+      expect(paymentsRepository.updateOrderState).not.toHaveBeenCalled();
+      expect(loyaltyWalletService.restoreOrderBenefits).not.toHaveBeenCalled();
+      expect(
+        notificationsService.notifyPaymentStatusChanged,
+      ).not.toHaveBeenCalled();
+    },
+  );
+
+  it('lets success win before a locked pending-attempt failure callback', async () => {
+    const {
+      service,
+      stripePaymentsService,
+      paymentsRepository,
+      notificationsService,
+      loyaltyWalletService,
+    } = makeService();
+
+    stripePaymentsService.constructWebhookEvent.mockReturnValue({
+      type: 'payment_intent.payment_failed',
+      data: { object: { id: 'pi_failure_after_success' } },
+    });
+    paymentsRepository.findByProviderRef.mockResolvedValue({
+      id: 'payment-failure-after-success',
+      orderId: 'order-1',
+      status: PaymentStatus.PENDING,
+    });
+    paymentsRepository.lockOrderPaymentForUpdate.mockResolvedValue({
+      id: 'payment-failure-after-success',
+      status: PaymentStatus.PENDING,
+      order: {
+        id: 'order-1',
+        status: OrderStatus.PLACED,
+        paymentStatus: PaymentStatus.PAID,
+        paymentMethod: PaymentMethod.STRIPE,
+        cancelledByUserId: null,
+      },
+    });
+
+    await service.handleStripeWebhook(Buffer.from('{}'), 'sig_after_success');
+
+    expect(paymentsRepository.updateStatus).not.toHaveBeenCalled();
+    expect(paymentsRepository.updateOrderPaymentStatus).not.toHaveBeenCalled();
+    expect(loyaltyWalletService.restoreOrderBenefits).not.toHaveBeenCalled();
+    expect(
+      notificationsService.notifyPaymentStatusChanged,
+    ).not.toHaveBeenCalled();
+  });
+
+  it('restores benefits inside the locked failure transaction', async () => {
+    const {
+      service,
+      prisma,
+      stripePaymentsService,
+      paymentsRepository,
+      loyaltyWalletService,
+      transactionTx,
+    } = makeService();
+    let transactionActive = false;
+    prisma.$transaction.mockImplementation(async (input: unknown) => {
+      transactionActive = true;
+      try {
+        return await (input as (tx: unknown) => Promise<unknown>)(
+          transactionTx,
+        );
+      } finally {
+        transactionActive = false;
+      }
+    });
+    stripePaymentsService.constructWebhookEvent.mockReturnValue({
+      type: 'payment_intent.payment_failed',
+      data: { object: { id: 'pi_atomic_failure' } },
+    });
+    paymentsRepository.findByProviderRef.mockResolvedValue({
+      id: 'payment-atomic-failure',
+      orderId: 'order-1',
+      status: PaymentStatus.PENDING,
+    });
+    paymentsRepository.updateStatus.mockResolvedValue({
+      id: 'payment-atomic-failure',
+      status: PaymentStatus.FAILED,
+    });
+    loyaltyWalletService.restoreOrderBenefits.mockImplementation(() => {
+      expect(transactionActive).toBe(true);
+    });
+
+    await service.handleStripeWebhook(Buffer.from('{}'), 'sig_atomic');
+
+    expect(loyaltyWalletService.restoreOrderBenefits).toHaveBeenCalledWith(
+      'order-1',
+      'PAYMENT_REVERSAL',
+      'stripe:webhook',
+      transactionTx,
+    );
+  });
+
+  it('settles and notifies only once for a duplicate Stripe success callback', async () => {
+    const {
+      service,
+      prisma,
+      stripePaymentsService,
+      paymentsRepository,
+      notificationsService,
+      loyaltyWalletService,
+    } = makeService();
+
+    stripePaymentsService.constructWebhookEvent.mockReturnValue({
+      type: 'payment_intent.succeeded',
+      data: { object: { id: 'pi_duplicate_success' } },
+    });
+    paymentsRepository.findByProviderRef
+      .mockResolvedValueOnce({
+        id: 'payment-duplicate',
+        orderId: 'order-1',
+        status: PaymentStatus.PENDING,
+      })
+      .mockResolvedValueOnce({
+        id: 'payment-duplicate',
+        orderId: 'order-1',
+        status: PaymentStatus.PAID,
+      });
+    prisma.order.findUnique.mockResolvedValue({
+      status: OrderStatus.PAYMENT_PENDING,
+      statusBeforeCancellation: null,
+      cancelledByUserId: null,
+      paymentStatus: PaymentStatus.PENDING,
+      paymentMethod: PaymentMethod.STRIPE,
+    });
+
+    await service.handleStripeWebhook(Buffer.from('{}'), 'sig_duplicate');
+    await service.handleStripeWebhook(Buffer.from('{}'), 'sig_duplicate');
+
+    expect(paymentsRepository.updateStatus).toHaveBeenCalledTimes(1);
+    expect(paymentsRepository.updateOrderPaymentStatus).toHaveBeenCalledTimes(
+      1,
+    );
+    expect(notificationsService.notifyOrderPlaced).toHaveBeenCalledTimes(1);
+    expect(
+      notificationsService.notifyPaymentStatusChanged,
+    ).toHaveBeenCalledTimes(1);
+    expect(loyaltyWalletService.awardPointsForPaidOrder).toHaveBeenCalledTimes(
+      1,
+    );
+  });
+
+  it('keeps an order paid when a different Stripe loser attempt is refunded', async () => {
+    const {
+      service,
+      prisma,
+      stripePaymentsService,
+      paymentsRepository,
+      loyaltyWalletService,
+    } = makeService();
+    stripePaymentsService.constructWebhookEvent.mockReturnValue({
+      type: 'payment_intent.succeeded',
+      data: { object: { id: 'pi_late_attempt' } },
+    });
+    paymentsRepository.findByProviderRef.mockResolvedValue({
+      id: 'payment-late',
+      orderId: 'order-1',
+      status: PaymentStatus.PENDING,
+      paymentMethod: PaymentMethod.STRIPE,
+      amount: new Prisma.Decimal(20),
+      currency: 'EUR',
+      providerData: {},
+    });
+    prisma.order.findUnique.mockResolvedValue({
+      id: 'order-1',
+      status: OrderStatus.PLACED,
+      paymentStatus: PaymentStatus.PAID,
+      paymentMethod: PaymentMethod.STRIPE,
+      cancelledByUserId: null,
+    });
+    stripePaymentsService.refundPaymentIntent.mockResolvedValue({
+      id: 're_late',
+    });
+    paymentsRepository.updateStatus.mockResolvedValue({
+      id: 'payment-late',
+      status: PaymentStatus.REFUNDED,
+    });
+
+    await service.handleStripeWebhook(Buffer.from('{}'), 'sig_late');
+
+    expect(stripePaymentsService.refundPaymentIntent).toHaveBeenCalledWith(
+      'pi_late_attempt',
+      undefined,
+      expect.anything(),
+      expect.any(String),
+    );
+    expect(
+      paymentsRepository.findPaidChargeByOrderIdExcluding,
+    ).not.toHaveBeenCalled();
+    expect(paymentsRepository.updateOrderPaymentStatus).not.toHaveBeenCalled();
+    expect(loyaltyWalletService.awardPointsForPaidOrder).not.toHaveBeenCalled();
+  });
+
+  it('refunds a PayPal attempt superseded while capture is in flight', async () => {
+    const { service, paymentsRepository, paypalOrdersService } = makeService();
+    const payment = {
+      id: 'payment-old',
+      tenantId: 'tenant-1',
+      restaurantId: 'restaurant-1',
+      branchId: 'branch-1',
+      orderId: 'order-1',
+      paymentMethod: PaymentMethod.PAYPAL,
+      type: PaymentTransactionType.CHARGE,
+      status: PaymentStatus.PENDING,
+      amount: new Prisma.Decimal(25),
+      currency: 'EUR',
+      providerRef: 'paypal-old',
+      providerData: {},
+      order: {
+        id: 'order-1',
+        customerId: 'customer-1',
+        restaurantId: 'restaurant-1',
+        branchId: 'branch-1',
+        totalAmount: new Prisma.Decimal(25),
+        paymentStatus: PaymentStatus.PENDING,
+        paymentMethod: PaymentMethod.PAYPAL,
+        status: OrderStatus.PAYMENT_PENDING,
+        statusBeforeCancellation: null,
+        cancelledByUserId: null,
+      },
+    };
+    paymentsRepository.findByProviderRef.mockResolvedValue(payment);
+    paymentsRepository.lockOrderPaymentForUpdate
+      .mockResolvedValueOnce(payment)
+      .mockResolvedValueOnce({ ...payment, status: PaymentStatus.CANCELLED })
+      .mockResolvedValueOnce({ ...payment, status: PaymentStatus.CANCELLED });
+    paypalOrdersService.captureOrder.mockResolvedValue({
+      status: 'COMPLETED',
+      customId: payment.id,
+      captureId: 'capture-old',
+      amount: '25.00',
+      currency: 'EUR',
+      payload: { status: 'COMPLETED' },
+    });
+    paypalOrdersService.refundCapture.mockResolvedValue({
+      payload: { id: 'refund-old', status: 'COMPLETED' },
+    });
+    paymentsRepository.updateStatus.mockResolvedValue({
+      ...payment,
+      status: PaymentStatus.REFUNDED,
+    });
+
+    await expect(
+      service.capturePaypalOrder(
+        {
+          uid: 'customer-1',
+          rid: 'restaurant-1',
+          role: UserRoleEnum.CUSTOMER,
+        } as never,
+        payment.orderId,
+        { paypalOrderId: payment.providerRef },
+      ),
+    ).rejects.toThrow(
+      'Captured PayPal payment was refunded because the order cannot be settled',
+    );
+
+    expect(paypalOrdersService.refundCapture).toHaveBeenCalledTimes(1);
+    const [, paypalRefundPayload] =
+      paymentsRepository.updateStatus.mock.calls.at(-1) as unknown as [
+        string,
+        { status: PaymentStatus; providerData: Record<string, unknown> },
+      ];
+    expect(paypalRefundPayload.status).toBe(PaymentStatus.REFUNDED);
+    expect(paypalRefundPayload.providerData.automaticRefundReason).toBe(
+      'SUPERSEDED_ATTEMPT',
+    );
+    expect(paymentsRepository.updateOrderPaymentStatus).not.toHaveBeenCalled();
+  });
+
+  it('rejects and refunds a captured PayPal provider identity mismatch', async () => {
+    const { service, paymentsRepository, paypalOrdersService } = makeService();
+    const payment = {
+      id: 'payment-mismatch',
+      tenantId: 'tenant-1',
+      restaurantId: 'restaurant-1',
+      branchId: 'branch-1',
+      orderId: 'order-1',
+      paymentMethod: PaymentMethod.PAYPAL,
+      type: PaymentTransactionType.CHARGE,
+      status: PaymentStatus.PENDING,
+      amount: new Prisma.Decimal(25),
+      currency: 'EUR',
+      providerRef: 'paypal-callback',
+      providerData: {},
+      order: {
+        id: 'order-1',
+        customerId: 'customer-1',
+        restaurantId: 'restaurant-1',
+        branchId: 'branch-1',
+        totalAmount: new Prisma.Decimal(25),
+        paymentStatus: PaymentStatus.PENDING,
+        paymentMethod: PaymentMethod.PAYPAL,
+        status: OrderStatus.PAYMENT_PENDING,
+        statusBeforeCancellation: null,
+        cancelledByUserId: null,
+      },
+    };
+    paymentsRepository.findByProviderRef.mockResolvedValue(payment);
+    paymentsRepository.lockOrderPaymentForUpdate
+      .mockResolvedValueOnce({ ...payment, providerRef: 'paypal-other' })
+      .mockResolvedValueOnce({ ...payment, providerRef: 'paypal-other' });
+    paypalOrdersService.retrieveOrder.mockResolvedValue({
+      status: 'COMPLETED',
+      captureId: 'capture-mismatch',
+      amount: '25.00',
+      currency: 'EUR',
+      payload: { status: 'COMPLETED' },
+    });
+    paypalOrdersService.refundCapture.mockResolvedValue({
+      payload: { id: 'refund-mismatch', status: 'COMPLETED' },
+    });
+    paymentsRepository.updateStatus.mockResolvedValue({
+      ...payment,
+      status: PaymentStatus.REFUNDED,
+    });
+
+    await expect(
+      service.capturePaypalOrder(
+        {
+          uid: 'customer-1',
+          rid: 'restaurant-1',
+          role: UserRoleEnum.CUSTOMER,
+        } as never,
+        payment.orderId,
+        { paypalOrderId: payment.providerRef },
+      ),
+    ).rejects.toThrow(
+      'Captured PayPal payment was refunded because the order cannot be settled',
+    );
+
+    expect(paypalOrdersService.captureOrder).not.toHaveBeenCalled();
+    expect(paypalOrdersService.refundCapture).toHaveBeenCalledTimes(1);
+    const [, mismatchRefundPayload] =
+      paymentsRepository.updateStatus.mock.calls.at(-1) as unknown as [
+        string,
+        { providerData: Record<string, unknown> },
+      ];
+    expect(mismatchRefundPayload.providerData.automaticRefundReason).toBe(
+      'SUPERSEDED_ATTEMPT',
+    );
+  });
+
+  it('does not capture and refunds an already captured PayPal order after manual cancellation', async () => {
+    const {
+      service,
+      paymentsRepository,
+      paypalOrdersService,
+      prisma,
+      transactionTx,
+    } = makeService();
+    let transactionActive = false;
+    prisma.$transaction.mockImplementation(async (input: unknown) => {
+      const callback = input as (tx: unknown) => Promise<unknown>;
+      transactionActive = true;
+      try {
+        return await callback(transactionTx);
+      } finally {
+        transactionActive = false;
+      }
+    });
+    const payment = {
+      id: 'payment-paypal-late',
+      tenantId: 'tenant-1',
+      restaurantId: 'restaurant-1',
+      branchId: 'branch-1',
+      orderId: 'order-1',
+      paymentMethod: PaymentMethod.PAYPAL,
+      type: PaymentTransactionType.CHARGE,
+      status: PaymentStatus.PENDING,
+      amount: new Prisma.Decimal(25),
+      currency: 'EUR',
+      providerRef: 'paypal-order-late',
+      providerData: {},
+      order: {
+        id: 'order-1',
+        customerId: 'customer-1',
+        restaurantId: 'restaurant-1',
+        branchId: 'branch-1',
+        totalAmount: new Prisma.Decimal(25),
+        paymentStatus: PaymentStatus.CANCELLED,
+        paymentMethod: PaymentMethod.PAYPAL,
+        status: OrderStatus.CANCELLED,
+        statusBeforeCancellation: OrderStatus.PAYMENT_PENDING,
+        cancelledByUserId: 'customer-1',
+      },
+    };
+    paymentsRepository.findByProviderRef.mockResolvedValue(payment);
+    prisma.order.findUnique.mockResolvedValue(payment.order);
+    paypalOrdersService.retrieveOrder.mockImplementation(() => {
+      expect(transactionActive).toBe(false);
+      return {
+        status: 'COMPLETED',
+        captureId: 'capture-late',
+        amount: '25.00',
+        currency: 'EUR',
+      };
+    });
+    paypalOrdersService.refundCapture.mockImplementation(() => {
+      expect(transactionActive).toBe(false);
+      return {
+        id: 'refund-late',
+        status: 'COMPLETED',
+        payload: { id: 'refund-late', status: 'COMPLETED' },
+      };
+    });
+    paymentsRepository.updateStatus.mockResolvedValue({
+      id: payment.id,
+      status: PaymentStatus.REFUNDED,
+    });
+
+    await expect(
+      service.capturePaypalOrder(
+        {
+          uid: 'customer-1',
+          rid: 'restaurant-1',
+          role: UserRoleEnum.CUSTOMER,
+        } as never,
+        'order-1',
+        { paypalOrderId: 'paypal-order-late' },
+      ),
+    ).rejects.toThrow('Captured PayPal payment was refunded');
+
+    expect(paypalOrdersService.captureOrder).not.toHaveBeenCalled();
+    expect(paypalOrdersService.refundCapture).toHaveBeenCalledWith(
+      expect.objectContaining({
+        captureId: 'capture-late',
+        amount: 25,
+        currency: 'EUR',
+        idempotencyKey: expect.any(String) as string,
+      }),
+    );
+    expect(
+      paymentsRepository.findPaidChargeByOrderIdExcluding,
+    ).toHaveBeenCalledWith('order-1', 'payment-paypal-late', transactionTx);
+    expect(paymentsRepository.updateOrderPaymentStatus).toHaveBeenCalledWith(
+      'order-1',
+      PaymentStatus.REFUNDED,
+      transactionTx,
+    );
+    expect(paymentsRepository.updateOrderState).not.toHaveBeenCalled();
   });
 
   it('marks subscription paid from stripe webhook success', async () => {
@@ -2861,6 +4008,196 @@ describe('PaymentsService', () => {
 
     expect(result.message).toBe('Payment fetched successfully');
     expect(result.data.id).toBe('payment-wallet-1');
+  });
+
+  it('rejects admin failure after provider settlement has paid the order', async () => {
+    const {
+      service,
+      paymentsRepository,
+      loyaltyWalletService,
+      notificationsService,
+    } = makeService();
+    const payment = {
+      id: 'payment-paid',
+      orderId: 'order-1',
+      restaurantId: 'restaurant-1',
+      paymentMethod: PaymentMethod.COD,
+      status: PaymentStatus.PENDING,
+      type: PaymentTransactionType.CHARGE,
+      order: {
+        id: 'order-1',
+        restaurantId: 'restaurant-1',
+        customerId: 'customer-1',
+        paymentStatus: PaymentStatus.PENDING,
+      },
+    };
+    paymentsRepository.findById.mockResolvedValue(payment);
+    paymentsRepository.lockOrderPaymentForUpdate.mockResolvedValue({
+      ...payment,
+      status: PaymentStatus.PAID,
+      order: { ...payment.order, paymentStatus: PaymentStatus.PAID },
+    });
+
+    await expect(
+      service.fail(
+        { uid: 'super-1', role: UserRoleEnum.SUPER_ADMIN } as never,
+        payment.id,
+        {} as never,
+      ),
+    ).rejects.toThrow('Paid or refunded payments cannot be changed manually');
+    expect(paymentsRepository.updateStatus).not.toHaveBeenCalled();
+    expect(loyaltyWalletService.restoreOrderBenefits).not.toHaveBeenCalled();
+    expect(
+      notificationsService.notifyPaymentStatusChanged,
+    ).not.toHaveBeenCalled();
+  });
+
+  it.each([PaymentMethod.STRIPE, PaymentMethod.PAYPAL])(
+    'rejects manual admin transitions for online %s attempts',
+    async (paymentMethod) => {
+      const { service, paymentsRepository, stripePaymentsService } =
+        makeService();
+      const payment = {
+        id: 'payment-online',
+        orderId: 'order-1',
+        restaurantId: 'restaurant-1',
+        paymentMethod,
+        providerRef: 'provider-1',
+        status: PaymentStatus.PENDING,
+        type: PaymentTransactionType.CHARGE,
+        order: {
+          id: 'order-1',
+          restaurantId: 'restaurant-1',
+          customerId: 'customer-1',
+          paymentStatus: PaymentStatus.PENDING,
+        },
+      };
+      paymentsRepository.findById.mockResolvedValue(payment);
+
+      await expect(
+        service.cancel(
+          { uid: 'super-1', role: UserRoleEnum.SUPER_ADMIN } as never,
+          payment.id,
+          {} as never,
+        ),
+      ).rejects.toThrow(
+        'Online payment status is controlled by the payment provider',
+      );
+      expect(stripePaymentsService.cancelPaymentIntent).not.toHaveBeenCalled();
+      expect(paymentsRepository.updateStatus).not.toHaveBeenCalled();
+    },
+  );
+
+  it('marks an offline payment paid once and makes a repeat idempotent', async () => {
+    const {
+      service,
+      paymentsRepository,
+      loyaltyWalletService,
+      notificationsService,
+    } = makeService();
+    const payment = {
+      id: 'payment-offline',
+      orderId: 'order-1',
+      tenantId: 'tenant-1',
+      restaurantId: 'restaurant-1',
+      branchId: 'branch-1',
+      paymentMethod: PaymentMethod.COD,
+      status: PaymentStatus.PENDING,
+      type: PaymentTransactionType.CHARGE,
+      amount: new Prisma.Decimal(20),
+      currency: 'EUR',
+      order: {
+        id: 'order-1',
+        restaurantId: 'restaurant-1',
+        customerId: 'customer-1',
+        paymentStatus: PaymentStatus.PENDING,
+      },
+    };
+    const paid = {
+      ...payment,
+      status: PaymentStatus.PAID,
+      order: { ...payment.order, paymentStatus: PaymentStatus.PAID },
+    };
+    paymentsRepository.findById.mockResolvedValue(payment);
+    paymentsRepository.lockOrderPaymentForUpdate
+      .mockResolvedValueOnce(payment)
+      .mockResolvedValueOnce(paid);
+    paymentsRepository.updateStatus.mockResolvedValue(paid);
+
+    const admin = {
+      uid: 'super-1',
+      role: UserRoleEnum.SUPER_ADMIN,
+    } as never;
+    await service.markPaid(admin, payment.id, {} as never);
+    await service.markPaid(admin, payment.id, {} as never);
+
+    expect(paymentsRepository.updateStatus).toHaveBeenCalledTimes(1);
+    expect(paymentsRepository.updateOrderPaymentStatus).toHaveBeenCalledTimes(
+      1,
+    );
+    expect(loyaltyWalletService.awardPointsForPaidOrder).toHaveBeenCalledTimes(
+      1,
+    );
+    expect(
+      notificationsService.notifyPaymentStatusChanged,
+    ).toHaveBeenCalledTimes(1);
+  });
+
+  it('restores offline failed-payment benefits inside the locked transaction', async () => {
+    const {
+      service,
+      prisma,
+      paymentsRepository,
+      loyaltyWalletService,
+      transactionTx,
+    } = makeService();
+    let transactionActive = false;
+    prisma.$transaction.mockImplementation(async (input: unknown) => {
+      transactionActive = true;
+      try {
+        return await (input as (tx: unknown) => Promise<unknown>)(
+          transactionTx,
+        );
+      } finally {
+        transactionActive = false;
+      }
+    });
+    const payment = {
+      id: 'payment-offline-fail',
+      orderId: 'order-1',
+      restaurantId: 'restaurant-1',
+      paymentMethod: PaymentMethod.BANK_TRANSFER,
+      status: PaymentStatus.PENDING,
+      type: PaymentTransactionType.CHARGE,
+      order: {
+        id: 'order-1',
+        restaurantId: 'restaurant-1',
+        customerId: 'customer-1',
+        paymentStatus: PaymentStatus.PENDING,
+      },
+    };
+    paymentsRepository.findById.mockResolvedValue(payment);
+    paymentsRepository.lockOrderPaymentForUpdate.mockResolvedValue(payment);
+    paymentsRepository.updateStatus.mockResolvedValue({
+      ...payment,
+      status: PaymentStatus.FAILED,
+    });
+    loyaltyWalletService.restoreOrderBenefits.mockImplementation(() => {
+      expect(transactionActive).toBe(true);
+    });
+
+    await service.fail(
+      { uid: 'super-1', role: UserRoleEnum.SUPER_ADMIN } as never,
+      payment.id,
+      {} as never,
+    );
+
+    expect(loyaltyWalletService.restoreOrderBenefits).toHaveBeenCalledWith(
+      'order-1',
+      'PAYMENT_REVERSAL',
+      'super-1',
+      transactionTx,
+    );
   });
 
   it('lets admin mark wallet top-up paid and credit wallet once', async () => {

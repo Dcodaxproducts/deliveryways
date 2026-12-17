@@ -2294,6 +2294,7 @@ describe('OrdersService - deliveryman order access', () => {
     findById: jest.Mock;
     updateStatus: jest.Mock;
     completeStatusAndSettlePendingPayment: jest.Mock;
+    lockForCancellation: jest.Mock;
     cancel: jest.Mock;
     uncancel: jest.Mock;
     assignDeliveryman: jest.Mock;
@@ -2304,6 +2305,9 @@ describe('OrdersService - deliveryman order access', () => {
     ensureDeliveryThreadForOrder: jest.Mock;
   };
   let orderTrackingRealtimeService: { emitTrackingUpdate: jest.Mock };
+  let prisma: { $transaction: jest.Mock };
+  let transactionTx: Record<string, unknown>;
+  let loyaltyWalletService: { restoreOrderBenefits: jest.Mock };
 
   const deliverymanUser = {
     uid: 'dm-1',
@@ -2312,6 +2316,12 @@ describe('OrdersService - deliveryman order access', () => {
   };
 
   beforeEach(() => {
+    transactionTx = {};
+    prisma = {
+      $transaction: jest.fn((callback: (tx: unknown) => unknown) =>
+        callback(transactionTx),
+      ),
+    };
     ordersRepository = {
       list: jest
         .fn()
@@ -2319,6 +2329,7 @@ describe('OrdersService - deliveryman order access', () => {
       findById: jest.fn(),
       updateStatus: jest.fn(),
       completeStatusAndSettlePendingPayment: jest.fn(),
+      lockForCancellation: jest.fn(),
       cancel: jest.fn(),
       uncancel: jest.fn(),
       assignDeliveryman: jest.fn(),
@@ -2338,14 +2349,19 @@ describe('OrdersService - deliveryman order access', () => {
     orderTrackingRealtimeService = {
       emitTrackingUpdate: jest.fn(),
     };
+    loyaltyWalletService = {
+      restoreOrderBenefits: jest.fn().mockResolvedValue(undefined),
+    };
 
     service = new OrdersService(
-      {} as never,
+      prisma as never,
       ordersRepository as never,
       {} as never,
       notificationsService as never,
       chatService as never,
       orderTrackingRealtimeService as never,
+      undefined,
+      loyaltyWalletService as never,
     );
 
     Object.assign(service as object, {
@@ -2769,6 +2785,15 @@ describe('OrdersService - deliveryman order access', () => {
       id: 'order-1',
       status: OrderStatus.CANCELLED,
     });
+    ordersRepository.lockForCancellation.mockResolvedValue({
+      id: 'order-1',
+      restaurantId: 'restaurant-1',
+      branchId: 'branch-1',
+      customerId: 'customer-1',
+      orderType: OrderType.DELIVERY,
+      status: OrderStatus.DELIVERED,
+      paymentStatus: PaymentStatus.PAID,
+    });
     Object.assign(service as object, {
       toOrderMutationResponse: jest.fn().mockReturnValue({ id: 'order-1' }),
     });
@@ -2800,7 +2825,110 @@ describe('OrdersService - deliveryman order access', () => {
       'order-1',
       'super-1',
       OrderStatus.DELIVERED,
+      transactionTx,
     );
+  });
+
+  it('serializes cancellation and restores reserved benefits exactly once', async () => {
+    const pendingOrder = {
+      id: 'order-1',
+      restaurantId: 'restaurant-1',
+      branchId: 'branch-1',
+      customerId: 'customer-1',
+      orderType: OrderType.DELIVERY,
+      status: OrderStatus.PAYMENT_PENDING,
+      paymentStatus: PaymentStatus.PENDING,
+    };
+    ordersRepository.findById.mockResolvedValue(pendingOrder);
+    ordersRepository.lockForCancellation.mockResolvedValue(pendingOrder);
+    ordersRepository.cancel.mockResolvedValue({
+      id: 'order-1',
+      status: OrderStatus.CANCELLED,
+    });
+    Object.assign(service as object, {
+      toOrderMutationResponse: jest.fn().mockReturnValue({ id: 'order-1' }),
+    });
+
+    await service.cancel(
+      { uid: 'customer-1', role: UserRoleEnum.CUSTOMER } as never,
+      'order-1',
+      {} as never,
+    );
+
+    expect(ordersRepository.lockForCancellation).toHaveBeenCalledWith(
+      'order-1',
+      transactionTx,
+    );
+    expect(loyaltyWalletService.restoreOrderBenefits).toHaveBeenCalledTimes(1);
+    expect(loyaltyWalletService.restoreOrderBenefits).toHaveBeenCalledWith(
+      'order-1',
+      'PAYMENT_REVERSAL',
+      'customer-1',
+      transactionTx,
+    );
+  });
+
+  it('re-evaluates the locked order when provider success wins first', async () => {
+    ordersRepository.findById.mockResolvedValue({
+      id: 'order-1',
+      restaurantId: 'restaurant-1',
+      branchId: 'branch-1',
+      customerId: 'customer-1',
+      orderType: OrderType.DELIVERY,
+      status: OrderStatus.PAYMENT_PENDING,
+      paymentStatus: PaymentStatus.PENDING,
+    });
+    ordersRepository.lockForCancellation.mockResolvedValue({
+      id: 'order-1',
+      restaurantId: 'restaurant-1',
+      branchId: 'branch-1',
+      customerId: 'customer-1',
+      orderType: OrderType.DELIVERY,
+      status: OrderStatus.DELIVERED,
+      paymentStatus: PaymentStatus.PAID,
+    });
+
+    await expect(
+      service.cancel(
+        { uid: 'customer-1', role: UserRoleEnum.CUSTOMER } as never,
+        'order-1',
+        {} as never,
+      ),
+    ).rejects.toThrow('Order cannot be cancelled in current state');
+    expect(ordersRepository.cancel).not.toHaveBeenCalled();
+    expect(loyaltyWalletService.restoreOrderBenefits).not.toHaveBeenCalled();
+  });
+
+  it('does not publish cancellation effects when restoration fails', async () => {
+    const pendingOrder = {
+      id: 'order-1',
+      restaurantId: 'restaurant-1',
+      branchId: 'branch-1',
+      customerId: 'customer-1',
+      orderType: OrderType.DELIVERY,
+      status: OrderStatus.PAYMENT_PENDING,
+      paymentStatus: PaymentStatus.PENDING,
+    };
+    ordersRepository.findById.mockResolvedValue(pendingOrder);
+    ordersRepository.lockForCancellation.mockResolvedValue(pendingOrder);
+    ordersRepository.cancel.mockResolvedValue({ id: 'order-1' });
+    loyaltyWalletService.restoreOrderBenefits.mockRejectedValue(
+      new Error('restore failed'),
+    );
+
+    await expect(
+      service.cancel(
+        { uid: 'customer-1', role: UserRoleEnum.CUSTOMER } as never,
+        'order-1',
+        {} as never,
+      ),
+    ).rejects.toThrow('restore failed');
+    expect(
+      notificationsService.notifyOrderStatusChanged,
+    ).not.toHaveBeenCalled();
+    expect(
+      chatService.syncDeliveryThreadForOrderLifecycle,
+    ).not.toHaveBeenCalled();
   });
 
   it('lets super admin uncancel an order to its pre-cancellation status', async () => {

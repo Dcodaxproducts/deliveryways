@@ -158,6 +158,11 @@ interface GlobalPayoutProvidersSettings {
 type PaypalPaymentRecord = NonNullable<
   Awaited<ReturnType<PaymentsRepository['findByProviderRef']>>
 >;
+type AutomaticRefundReason =
+  | 'ORDER_ALREADY_PAID'
+  | 'ORDER_MANUALLY_CANCELLED'
+  | 'SUPERSEDED_ATTEMPT'
+  | 'BENEFITS_NOT_RESERVED';
 
 @Injectable()
 export class PaymentsService {
@@ -729,15 +734,17 @@ export class PaymentsService {
       dto.currency,
     );
 
-    const existingPendingCharge =
-      await this.paymentsRepository.findLatestPendingChargeByOrderId(order.id);
-
-    await this.closePendingStripeIntentBeforeReplacement(existingPendingCharge);
-
     if (
       paymentMethod !== PaymentMethod.STRIPE &&
       paymentMethod !== PaymentMethod.PAYPAL
     ) {
+      const existingPendingCharge =
+        await this.paymentsRepository.findLatestPendingChargeByOrderId(
+          order.id,
+        );
+      await this.closePendingStripeIntentBeforeReplacement(
+        existingPendingCharge,
+      );
       const data = await this.switchPendingOrderPaymentMethod(
         user,
         order,
@@ -764,30 +771,54 @@ export class PaymentsService {
         ? await this.resolveGlobalPaypalCheckoutCredentials()
         : undefined;
 
-    const data = existingPendingCharge
-      ? await this.paymentsRepository.updateChargePaymentMethod(
-          existingPendingCharge.id,
-          {
-            paymentMethod,
-            status: PaymentStatus.PENDING,
-            amount: order.totalAmount,
-            currency,
-            note: dto.note,
-            processedAt: null,
-          },
-        )
-      : await this.paymentsRepository.create({
-          order: { connect: { id: order.id } },
-          tenant: { connect: { id: order.tenantId } },
-          restaurant: { connect: { id: order.restaurantId } },
-          branch: { connect: { id: order.branchId } },
+    const attempt = await this.prisma.$transaction(async (tx) => {
+      const lockedOrder =
+        await this.paymentsRepository.lockOrderForPaymentAttempt(order.id, tx);
+      if (!lockedOrder) {
+        throw new NotFoundException('Order not found');
+      }
+      if (lockedOrder.paymentStatus === PaymentStatus.PAID) {
+        throw new BadRequestException('Order is already paid');
+      }
+      if (this.isManualCancellation(lockedOrder)) {
+        throw new ConflictException('Cancelled order cannot be paid');
+      }
+      await this.loyaltyWalletService!.reserveOrderBenefitsForRetry(
+        lockedOrder.id,
+        user.uid,
+        tx,
+      );
+
+      const previous =
+        await this.paymentsRepository.findReplaceableOnlineCharges(
+          order.id,
+          tx,
+        );
+      const created = await this.paymentsRepository.create(
+        {
+          order: { connect: { id: lockedOrder.id } },
+          tenant: { connect: { id: lockedOrder.tenantId } },
+          restaurant: { connect: { id: lockedOrder.restaurantId } },
+          branch: { connect: { id: lockedOrder.branchId } },
           paymentMethod,
           type: PaymentTransactionType.CHARGE,
           status: PaymentStatus.PENDING,
-          amount: order.totalAmount,
+          amount: lockedOrder.totalAmount,
           currency,
           note: dto.note,
-        });
+        },
+        tx,
+      );
+      await this.paymentsRepository.supersedeOnlineCharges(
+        previous.map((payment) => payment.id),
+        created.id,
+        tx,
+      );
+      return { data: created, previous };
+    });
+    const data = attempt.data;
+
+    await this.closeSupersededStripeIntents(attempt.previous);
 
     let providerPayload: Record<string, unknown> | undefined;
 
@@ -807,8 +838,9 @@ export class PaymentsService {
         stripeCredentials,
       );
 
-      const updated = await this.paymentsRepository.updateStatus(data.id, {
-        status: PaymentStatus.PENDING,
+      const bound = await this.bindOnlineProviderIdentity({
+        orderId: order.id,
+        paymentId: data.id,
         providerRef: intent.id,
         providerData: {
           provider: 'stripe',
@@ -819,6 +851,13 @@ export class PaymentsService {
         } as Prisma.InputJsonValue,
         note: dto.note,
       });
+      if (bound.superseded) {
+        await this.cancelStripeIntentBestEffort(intent.id, stripeCredentials);
+        throw new ConflictException(
+          'Stripe payment attempt was superseded before it became active',
+        );
+      }
+      const updated = bound.payment;
 
       providerPayload = {
         provider: 'stripe',
@@ -849,8 +888,9 @@ export class PaymentsService {
         cancelUrl: this.paypalOrdersService.getCancelUrl(data.id),
         credentials: paypalCredentials,
       });
-      const updated = await this.paymentsRepository.updateStatus(data.id, {
-        status: PaymentStatus.PENDING,
+      const bound = await this.bindOnlineProviderIdentity({
+        orderId: order.id,
+        paymentId: data.id,
         providerRef: paypalOrder.id,
         providerData: {
           provider: 'paypal',
@@ -859,6 +899,12 @@ export class PaymentsService {
         } as Prisma.InputJsonValue,
         note: dto.note,
       });
+      if (bound.superseded) {
+        throw new ConflictException(
+          'PayPal payment attempt was superseded before it became active',
+        );
+      }
+      const updated = bound.payment;
 
       return {
         data: updated,
@@ -1006,6 +1052,88 @@ export class PaymentsService {
     }
   }
 
+  private async bindOnlineProviderIdentity(input: {
+    orderId: string;
+    paymentId: string;
+    providerRef: string;
+    providerData: Prisma.InputJsonValue;
+    note?: string;
+  }) {
+    return this.prisma.$transaction(async (tx) => {
+      const current = await this.paymentsRepository.lockOrderPaymentForUpdate(
+        input.orderId,
+        input.paymentId,
+        tx,
+      );
+      if (!current?.order) {
+        throw new NotFoundException('Online payment attempt not found');
+      }
+      if (current.providerRef && current.providerRef !== input.providerRef) {
+        throw new ConflictException('Online payment provider identity changed');
+      }
+
+      const payment = await this.paymentsRepository.updateStatus(
+        current.id,
+        {
+          status: current.status,
+          providerRef: input.providerRef,
+          providerData: input.providerData,
+          note: input.note,
+          processedAt: current.processedAt,
+        },
+        tx,
+      );
+      return {
+        payment,
+        superseded:
+          current.status !== PaymentStatus.PENDING ||
+          current.order.paymentStatus === PaymentStatus.PAID ||
+          this.isManualCancellation(current.order),
+      };
+    });
+  }
+
+  private async closeSupersededStripeIntents(
+    payments: Awaited<
+      ReturnType<PaymentsRepository['findReplaceableOnlineCharges']>
+    >,
+  ) {
+    const stripePayments = payments.filter(
+      (payment) =>
+        payment.paymentMethod === PaymentMethod.STRIPE && payment.providerRef,
+    );
+    if (stripePayments.length === 0) return;
+
+    try {
+      const credentials = await this.resolveGlobalStripeCheckoutCredentials();
+      await Promise.all(
+        stripePayments.map((payment) =>
+          this.cancelStripeIntentBestEffort(payment.providerRef!, credentials),
+        ),
+      );
+    } catch (error: unknown) {
+      this.logger.warn(
+        `Could not load credentials to close superseded Stripe intents: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+  }
+
+  private async cancelStripeIntentBestEffort(
+    providerRef: string,
+    credentials?: StripeCheckoutCredentials,
+  ) {
+    try {
+      await this.stripePaymentsService.cancelPaymentIntent(
+        providerRef,
+        credentials,
+      );
+    } catch (error: unknown) {
+      this.logger.warn(
+        `Could not cancel superseded Stripe intent ${providerRef}: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+  }
+
   async handlePaypalReturn(input: {
     paypalOrderId?: string;
     paymentId?: string;
@@ -1073,22 +1201,101 @@ export class PaymentsService {
     if (!payment.order) {
       throw new NotFoundException('PayPal payment order not found');
     }
-    if (payment.status === PaymentStatus.PAID) {
-      return payment;
-    }
-    if (
-      payment.paymentMethod !== PaymentMethod.PAYPAL ||
-      payment.status !== PaymentStatus.PENDING
-    ) {
-      throw new BadRequestException('PayPal payment is not pending');
+    const credentials = await this.resolveGlobalPaypalCheckoutCredentials();
+    const orderId = payment.order.id;
+    const decision = await this.prisma.$transaction(async (tx) => {
+      const current = await this.paymentsRepository.lockOrderPaymentForUpdate(
+        orderId,
+        payment.id,
+        tx,
+      );
+      if (!current?.order) {
+        throw new NotFoundException('PayPal payment order not found');
+      }
+      const providerIdentityMatches =
+        current.paymentMethod === PaymentMethod.PAYPAL &&
+        current.providerRef === paypalOrderId;
+      if (current.status === PaymentStatus.PAID && providerIdentityMatches) {
+        return { kind: 'duplicate' as const, payment: current };
+      }
+      const benefitsReserved =
+        await this.loyaltyWalletService!.areOrderBenefitsReserved(orderId, tx);
+      if (!benefitsReserved) {
+        return {
+          kind: 'inspect' as const,
+          reason: 'BENEFITS_NOT_RESERVED' as const,
+        };
+      }
+      if (
+        !providerIdentityMatches ||
+        current.status !== PaymentStatus.PENDING
+      ) {
+        return {
+          kind: 'inspect' as const,
+          reason: 'SUPERSEDED_ATTEMPT' as const,
+        };
+      }
+
+      const mustNotCapture =
+        current.order.paymentStatus === PaymentStatus.PAID ||
+        this.isManualCancellation(current.order);
+      if (mustNotCapture) {
+        const reason: AutomaticRefundReason =
+          current.order.paymentStatus === PaymentStatus.PAID
+            ? 'ORDER_ALREADY_PAID'
+            : 'ORDER_MANUALLY_CANCELLED';
+        return {
+          kind: 'inspect' as const,
+          reason,
+        };
+      }
+      return { kind: 'capture' as const };
+    });
+
+    if (decision.kind === 'duplicate') {
+      return decision.payment;
     }
 
-    const credentials = await this.resolveGlobalPaypalCheckoutCredentials();
-    const captured = await this.paypalOrdersService.captureOrder({
-      paypalOrderId,
-      paymentTransactionId: payment.id,
-      credentials,
-    });
+    const captured =
+      decision.kind === 'inspect'
+        ? await this.paypalOrdersService.retrieveOrder({
+            paypalOrderId,
+            credentials,
+          })
+        : await this.paypalOrdersService.captureOrder({
+            paypalOrderId,
+            paymentTransactionId: payment.id,
+            credentials,
+          });
+
+    if (decision.kind === 'inspect') {
+      if (
+        captured.status !== 'COMPLETED' ||
+        !captured.captureId ||
+        !captured.amount ||
+        !captured.currency
+      ) {
+        throw new ConflictException(
+          decision.reason === 'ORDER_ALREADY_PAID'
+            ? 'Order is already paid'
+            : decision.reason === 'SUPERSEDED_ATTEMPT'
+              ? 'PayPal payment attempt was superseded'
+              : 'Cancelled order cannot be captured',
+        );
+      }
+      return this.refundCapturedPaypalPayment({
+        payment,
+        paypalOrderId,
+        captured: {
+          captureId: captured.captureId,
+          amount: captured.amount,
+          currency: captured.currency,
+          payload: captured.payload,
+        },
+        reason: decision.reason,
+        credentials,
+      });
+    }
 
     if (
       captured.status !== 'COMPLETED' ||
@@ -1104,12 +1311,63 @@ export class PaymentsService {
       );
     }
 
-    const orderId = payment.order.id;
-    const shouldPlaceOrder =
-      payment.order.status === OrderStatus.PAYMENT_PENDING;
-    const updated = await this.prisma.$transaction(async (tx) => {
-      const paid = await this.paymentsRepository.updateStatus(
+    const outcome = await this.prisma.$transaction(async (tx) => {
+      const current = await this.paymentsRepository.lockOrderPaymentForUpdate(
+        orderId,
         payment.id,
+        tx,
+      );
+      if (!current?.order) {
+        throw new NotFoundException('PayPal payment order not found');
+      }
+      const providerIdentityMatches =
+        current.paymentMethod === PaymentMethod.PAYPAL &&
+        current.providerRef === paypalOrderId;
+      if (current.status === PaymentStatus.PAID && providerIdentityMatches) {
+        return { kind: 'duplicate' as const, payment: current };
+      }
+      if (current.status === PaymentStatus.REFUNDED) {
+        return { kind: 'refunded' as const, payment: current };
+      }
+      const benefitsReserved =
+        await this.loyaltyWalletService!.areOrderBenefitsReserved(orderId, tx);
+      if (!benefitsReserved) {
+        return {
+          kind: 'refund' as const,
+          payment: current,
+          reason: 'BENEFITS_NOT_RESERVED' as const,
+        };
+      }
+      if (
+        !providerIdentityMatches ||
+        current.status !== PaymentStatus.PENDING
+      ) {
+        return {
+          kind: 'refund' as const,
+          payment: current,
+          reason: 'SUPERSEDED_ATTEMPT' as const,
+        };
+      }
+      if (
+        current.order.paymentStatus === PaymentStatus.PAID ||
+        this.isManualCancellation(current.order)
+      ) {
+        const reason: AutomaticRefundReason =
+          current.order.paymentStatus === PaymentStatus.PAID
+            ? 'ORDER_ALREADY_PAID'
+            : 'ORDER_MANUALLY_CANCELLED';
+        return {
+          kind: 'refund' as const,
+          payment: current,
+          reason,
+        };
+      }
+
+      const shouldPlaceOrder = this.shouldPlaceOrderAfterOnlinePayment(
+        current.order,
+      );
+      const paid = await this.paymentsRepository.updateStatus(
+        current.id,
         {
           status: PaymentStatus.PAID,
           providerRef: paypalOrderId,
@@ -1126,12 +1384,49 @@ export class PaymentsService {
       if (shouldPlaceOrder) {
         await this.paymentsRepository.updateOrderState(
           orderId,
-          { status: OrderStatus.PLACED },
+          {
+            status: OrderStatus.PLACED,
+            statusBeforeCancellation: null,
+            cancelledAt: null,
+            cancelledByUserId: null,
+          },
           tx,
         );
       }
-      return paid;
+      return {
+        kind: 'settled' as const,
+        payment: paid,
+        source: current,
+        shouldPlaceOrder,
+      };
     });
+
+    if (outcome.kind === 'duplicate') {
+      return outcome.payment;
+    }
+    if (outcome.kind === 'refunded') {
+      throw new ConflictException(
+        'Captured PayPal payment was refunded because the order cannot be settled',
+      );
+    }
+    if (outcome.kind === 'refund') {
+      return this.refundCapturedPaypalPayment({
+        payment: outcome.payment,
+        paypalOrderId,
+        captured: {
+          captureId: captured.captureId,
+          amount: captured.amount,
+          currency: captured.currency,
+          payload: captured.payload,
+        },
+        reason: outcome.reason,
+        credentials,
+      });
+    }
+
+    const updated = outcome.payment;
+    const shouldPlaceOrder = outcome.shouldPlaceOrder;
+    const settledPayment = outcome.source;
 
     const completionEffects: Array<{
       name: string;
@@ -1141,7 +1436,7 @@ export class PaymentsService {
         name: 'restaurant wallet credit',
         run: () =>
           this.creditRestaurantWalletForPayment(
-            { ...payment, status: PaymentStatus.PAID },
+            { ...settledPayment, status: PaymentStatus.PAID },
             'paypal:capture',
           ),
       },
@@ -1150,7 +1445,7 @@ export class PaymentsService {
         run: () =>
           this.loyaltyWalletService!.awardPointsForPaidOrder(
             orderId,
-            payment.id,
+            settledPayment.id,
             'paypal:capture',
           ),
       },
@@ -1173,7 +1468,7 @@ export class PaymentsService {
     effectResults.forEach((result, index) => {
       if (result.status === 'rejected') {
         this.logger.error(
-          `PayPal payment ${payment.id} completed but ${completionEffects[index]?.name ?? 'post-processing'} failed`,
+          `PayPal payment ${settledPayment.id} completed but ${completionEffects[index]?.name ?? 'post-processing'} failed`,
           result.reason instanceof Error ? result.reason.stack : undefined,
         );
       }
@@ -1183,6 +1478,79 @@ export class PaymentsService {
     }
 
     return updated;
+  }
+
+  private async refundCapturedPaypalPayment(input: {
+    payment: PaypalPaymentRecord;
+    paypalOrderId: string;
+    captured: {
+      captureId: string;
+      amount: string;
+      currency: string;
+      payload: unknown;
+    };
+    reason: AutomaticRefundReason;
+    credentials: PaypalOrderCredentials;
+  }): Promise<never> {
+    const refund = await this.paypalOrdersService!.refundCapture({
+      captureId: input.captured.captureId,
+      amount: Number(input.captured.amount),
+      currency: input.captured.currency,
+      idempotencyKey: this.providerRefundIdempotencyKey(input.payment.id),
+      credentials: input.credentials,
+    });
+    const refunded = await this.prisma.$transaction(async (tx) => {
+      const current = await this.paymentsRepository.lockOrderPaymentForUpdate(
+        input.payment.orderId!,
+        input.payment.id,
+        tx,
+      );
+      if (!current?.order || current.status === PaymentStatus.REFUNDED) {
+        return null;
+      }
+      const capturedAttemptOwnsRefund =
+        current.paymentMethod === PaymentMethod.PAYPAL &&
+        current.providerRef === input.paypalOrderId &&
+        input.reason !== 'ORDER_ALREADY_PAID' &&
+        input.reason !== 'SUPERSEDED_ATTEMPT';
+      const otherPaidAttempt = capturedAttemptOwnsRefund
+        ? await this.paymentsRepository.findPaidChargeByOrderIdExcluding(
+            input.payment.orderId!,
+            current.id,
+            tx,
+          )
+        : null;
+      const updated = await this.paymentsRepository.updateStatus(
+        current.id,
+        {
+          status: PaymentStatus.REFUNDED,
+          providerRef: current.providerRef ?? input.paypalOrderId,
+          providerData: {
+            ...this.asJsonObject(current.providerData),
+            capture: input.captured.payload,
+            automaticRefund: refund.payload,
+            automaticRefundReason: input.reason,
+          } as Prisma.InputJsonValue,
+          note: 'Captured PayPal payment automatically refunded',
+          processedAt: new Date(),
+        },
+        tx,
+      );
+      if (capturedAttemptOwnsRefund && !otherPaidAttempt) {
+        await this.paymentsRepository.updateOrderPaymentStatus(
+          input.payment.orderId!,
+          PaymentStatus.REFUNDED,
+          tx,
+        );
+      }
+      return updated;
+    });
+    if (refunded) {
+      await this.notificationsService.notifyPaymentStatusChanged(refunded.id);
+    }
+    throw new ConflictException(
+      'Captured PayPal payment was refunded because the order cannot be settled',
+    );
   }
 
   private async buildRestaurantCustomerUrl(restaurantId: string, path: string) {
@@ -3079,19 +3447,33 @@ export class PaymentsService {
 
     await this.assertAdminPaymentAccess(user, payment.order.restaurantId, true);
 
-    if (payment.type !== PaymentTransactionType.CHARGE) {
-      throw new BadRequestException(
-        'Only charge transactions can be marked paid',
+    const outcome = await this.prisma.$transaction(async (tx) => {
+      const current = await this.paymentsRepository.lockOrderPaymentForUpdate(
+        orderId,
+        id,
+        tx,
       );
-    }
-
-    if (payment.status === PaymentStatus.REFUNDED) {
-      throw new BadRequestException(
-        'Refunded transactions cannot be marked paid',
+      if (!current?.order) {
+        throw new NotFoundException('Payment transaction not found');
+      }
+      this.assertManualAdminTransitionAllowed(user, current.paymentMethod);
+      if (current.type !== PaymentTransactionType.CHARGE) {
+        throw new BadRequestException(
+          'Only charge transactions can be marked paid',
+        );
+      }
+      if (
+        current.status === PaymentStatus.PAID &&
+        current.order.paymentStatus === PaymentStatus.PAID
+      ) {
+        return { data: current, changed: false };
+      }
+      this.assertPendingManualTransition(
+        current.status,
+        current.order.paymentStatus,
+        PaymentStatus.PAID,
       );
-    }
 
-    const data = await this.prisma.$transaction(async (tx) => {
       const updatedPayment = await this.paymentsRepository.updateStatus(
         id,
         {
@@ -3110,19 +3492,23 @@ export class PaymentsService {
         tx,
       );
 
-      return updatedPayment;
+      return { data: updatedPayment, changed: true };
     });
 
-    await this.creditRestaurantWalletForPayment(data, user.uid);
-    await this.loyaltyWalletService!.awardPointsForPaidOrder(
-      orderId,
-      data.id,
-      user.uid,
-    );
-    await this.notificationsService.notifyPaymentStatusChanged(data.id);
+    if (outcome.changed) {
+      await this.creditRestaurantWalletForPayment(outcome.data, user.uid);
+      await this.loyaltyWalletService!.awardPointsForPaidOrder(
+        orderId,
+        outcome.data.id,
+        user.uid,
+      );
+      await this.notificationsService.notifyPaymentStatusChanged(
+        outcome.data.id,
+      );
+    }
 
     return {
-      data,
+      data: outcome.data,
       message: 'Payment marked as paid successfully',
     };
   }
@@ -3144,11 +3530,28 @@ export class PaymentsService {
 
     await this.assertAdminPaymentAccess(user, payment.order.restaurantId, true);
 
-    if (payment.status === PaymentStatus.REFUNDED) {
-      throw new BadRequestException('Refunded transactions cannot be failed');
-    }
+    const outcome = await this.prisma.$transaction(async (tx) => {
+      const current = await this.paymentsRepository.lockOrderPaymentForUpdate(
+        orderId,
+        id,
+        tx,
+      );
+      if (!current?.order) {
+        throw new NotFoundException('Payment transaction not found');
+      }
+      this.assertManualAdminTransitionAllowed(user, current.paymentMethod);
+      if (
+        current.status === PaymentStatus.FAILED &&
+        current.order.paymentStatus === PaymentStatus.FAILED
+      ) {
+        return { data: current, changed: false };
+      }
+      this.assertPendingManualTransition(
+        current.status,
+        current.order.paymentStatus,
+        PaymentStatus.FAILED,
+      );
 
-    const data = await this.prisma.$transaction(async (tx) => {
       const updatedPayment = await this.paymentsRepository.updateStatus(
         id,
         {
@@ -3167,18 +3570,24 @@ export class PaymentsService {
         tx,
       );
 
-      return updatedPayment;
+      await this.loyaltyWalletService!.restoreOrderBenefits(
+        orderId,
+        'PAYMENT_REVERSAL',
+        user.uid,
+        tx,
+      );
+
+      return { data: updatedPayment, changed: true };
     });
 
-    await this.loyaltyWalletService!.restoreOrderBenefits(
-      orderId,
-      'PAYMENT_REVERSAL',
-      user.uid,
-    );
-    await this.notificationsService.notifyPaymentStatusChanged(data.id);
+    if (outcome.changed) {
+      await this.notificationsService.notifyPaymentStatusChanged(
+        outcome.data.id,
+      );
+    }
 
     return {
-      data,
+      data: outcome.data,
       message: 'Payment marked as failed successfully',
     };
   }
@@ -3213,9 +3622,7 @@ export class PaymentsService {
       );
     }
 
-    if (payment.status === PaymentStatus.PAID) {
-      throw new BadRequestException('Paid transactions cannot be cancelled');
-    }
+    this.assertManualAdminTransitionAllowed(user, payment.paymentMethod);
 
     if (payment.paymentMethod === PaymentMethod.STRIPE && payment.providerRef) {
       const stripeCredentials =
@@ -3226,23 +3633,118 @@ export class PaymentsService {
       );
     }
 
-    const data = await this.applyPaymentTerminalStatus(
-      payment.id,
-      orderId,
-      PaymentStatus.CANCELLED,
-      {
-        providerRef: dto.providerRef ?? payment.providerRef ?? undefined,
-        providerData: dto.providerData,
-        note: dto.note,
-      },
-      user.uid,
-      payment.paymentMethod === PaymentMethod.STRIPE,
-    );
+    const outcome = await this.prisma.$transaction(async (tx) => {
+      const current = await this.paymentsRepository.lockOrderPaymentForUpdate(
+        orderId,
+        id,
+        tx,
+      );
+      if (!current?.order) {
+        throw new NotFoundException('Payment transaction not found');
+      }
+      this.assertManualAdminTransitionAllowed(user, current.paymentMethod);
+      if (
+        current.status === PaymentStatus.CANCELLED &&
+        current.order.paymentStatus === PaymentStatus.CANCELLED
+      ) {
+        return { data: current, changed: false };
+      }
+      this.assertPendingManualTransition(
+        current.status,
+        current.order.paymentStatus,
+        PaymentStatus.CANCELLED,
+      );
+
+      const updatedPayment = await this.paymentsRepository.updateStatus(
+        id,
+        {
+          status: PaymentStatus.CANCELLED,
+          providerRef: dto.providerRef ?? current.providerRef ?? undefined,
+          providerData: dto.providerData as Prisma.InputJsonValue,
+          note: dto.note,
+          processedAt: new Date(),
+        },
+        tx,
+      );
+      await this.paymentsRepository.updateOrderPaymentStatus(
+        orderId,
+        PaymentStatus.CANCELLED,
+        tx,
+      );
+      const canCancelStripeOrder =
+        current.paymentMethod === PaymentMethod.STRIPE &&
+        (current.order.status === OrderStatus.PAYMENT_PENDING ||
+          (current.order.status === OrderStatus.CANCELLED &&
+            current.order.cancelledByUserId === 'stripe:webhook'));
+      if (canCancelStripeOrder) {
+        await this.paymentsRepository.updateOrderState(
+          orderId,
+          {
+            status: OrderStatus.CANCELLED,
+            statusBeforeCancellation: OrderStatus.PAYMENT_PENDING,
+            cancelledAt: new Date(),
+            cancelledByUserId: user.uid,
+          },
+          tx,
+        );
+      }
+      await this.loyaltyWalletService!.restoreOrderBenefits(
+        orderId,
+        'PAYMENT_REVERSAL',
+        user.uid,
+        tx,
+      );
+
+      return { data: updatedPayment, changed: true };
+    });
+
+    if (outcome.changed) {
+      await this.notificationsService.notifyPaymentStatusChanged(
+        outcome.data.id,
+      );
+    }
 
     return {
-      data,
+      data: outcome.data,
       message: 'Payment cancelled successfully',
     };
+  }
+
+  private assertManualAdminTransitionAllowed(
+    user: AuthUserContext,
+    paymentMethod: PaymentMethod,
+  ) {
+    if (
+      user.role !== UserRoleEnum.CUSTOMER &&
+      (paymentMethod === PaymentMethod.STRIPE ||
+        paymentMethod === PaymentMethod.PAYPAL)
+    ) {
+      throw new BadRequestException(
+        'Online payment status is controlled by the payment provider',
+      );
+    }
+  }
+
+  private assertPendingManualTransition(
+    paymentStatus: PaymentStatus,
+    orderPaymentStatus: PaymentStatus,
+    targetStatus: PaymentStatus,
+  ) {
+    if (
+      paymentStatus === PaymentStatus.PAID ||
+      paymentStatus === PaymentStatus.REFUNDED ||
+      orderPaymentStatus === PaymentStatus.PAID ||
+      orderPaymentStatus === PaymentStatus.REFUNDED
+    ) {
+      throw new BadRequestException(
+        'Paid or refunded payments cannot be changed manually',
+      );
+    }
+    if (paymentStatus !== PaymentStatus.PENDING) {
+      throw new BadRequestException(
+        `Only pending payments can be marked ${targetStatus.toLowerCase()}`,
+      );
+    }
   }
 
   async refund(user: AuthUserContext, id: string, dto: RefundPaymentDto) {
@@ -3653,14 +4155,68 @@ export class PaymentsService {
     }
 
     const orderId = payment.orderId;
-    const shouldPlaceOrder = await this.prisma.order.findFirst({
-      where: { id: orderId, status: OrderStatus.PAYMENT_PENDING },
-      select: { id: true },
-    });
-
-    await this.prisma.$transaction(async (tx) => {
-      await this.paymentsRepository.updateStatus(
+    const decision = await this.prisma.$transaction(async (tx) => {
+      const current = await this.paymentsRepository.lockOrderPaymentForUpdate(
+        orderId,
         payment.id,
+        tx,
+      );
+      if (!current?.order) {
+        return { kind: 'missing' as const };
+      }
+      const providerIdentityMatches =
+        current.paymentMethod === PaymentMethod.STRIPE &&
+        current.providerRef === providerRef;
+      if (current.status === PaymentStatus.PAID && providerIdentityMatches) {
+        return { kind: 'duplicate' as const };
+      }
+      if (current.status === PaymentStatus.REFUNDED) {
+        return { kind: 'duplicate' as const };
+      }
+      const benefitsReserved =
+        await this.loyaltyWalletService!.areOrderBenefitsReserved(orderId, tx);
+      if (!benefitsReserved) {
+        return {
+          kind: 'refund' as const,
+          reason: 'BENEFITS_NOT_RESERVED' as const,
+        };
+      }
+      const currentPendingAttempt =
+        current.status === PaymentStatus.FAILED
+          ? await this.paymentsRepository.findPendingOnlineChargeByOrderId(
+              orderId,
+              tx,
+            )
+          : null;
+      if (
+        !providerIdentityMatches ||
+        current.status === PaymentStatus.CANCELLED ||
+        (currentPendingAttempt !== null &&
+          currentPendingAttempt.id !== current.id)
+      ) {
+        return {
+          kind: 'refund' as const,
+          reason: 'SUPERSEDED_ATTEMPT' as const,
+        };
+      }
+      if (
+        current.order.paymentStatus === PaymentStatus.PAID ||
+        this.isManualCancellation(current.order)
+      ) {
+        return {
+          kind: 'refund' as const,
+          reason:
+            current.order.paymentStatus === PaymentStatus.PAID
+              ? ('ORDER_ALREADY_PAID' as const)
+              : ('ORDER_MANUALLY_CANCELLED' as const),
+        };
+      }
+
+      const shouldPlaceOrder = this.shouldPlaceOrderAfterOnlinePayment(
+        current.order,
+      );
+      await this.paymentsRepository.updateStatus(
+        current.id,
         {
           status: PaymentStatus.PAID,
           providerRef,
@@ -3678,11 +4234,86 @@ export class PaymentsService {
       if (shouldPlaceOrder) {
         await this.paymentsRepository.updateOrderState(
           orderId,
-          { status: OrderStatus.PLACED },
+          {
+            status: OrderStatus.PLACED,
+            statusBeforeCancellation: null,
+            cancelledAt: null,
+            cancelledByUserId: null,
+          },
           tx,
         );
       }
+      return {
+        kind: 'settled' as const,
+        payment: current,
+        shouldPlaceOrder,
+      };
     });
+
+    if (decision.kind === 'missing' || decision.kind === 'duplicate') {
+      return;
+    }
+
+    if (decision.kind === 'refund') {
+      const credentials = await this.resolveGlobalStripeCheckoutCredentials();
+      const refund = await this.stripePaymentsService.refundPaymentIntent(
+        providerRef,
+        undefined,
+        credentials,
+        this.providerRefundIdempotencyKey(payment.id),
+      );
+      const refunded = await this.prisma.$transaction(async (tx) => {
+        const current = await this.paymentsRepository.lockOrderPaymentForUpdate(
+          orderId,
+          payment.id,
+          tx,
+        );
+        if (!current?.order || current.status === PaymentStatus.REFUNDED) {
+          return null;
+        }
+        const capturedAttemptOwnsRefund =
+          current.paymentMethod === PaymentMethod.STRIPE &&
+          current.providerRef === providerRef &&
+          decision.reason !== 'ORDER_ALREADY_PAID' &&
+          decision.reason !== 'SUPERSEDED_ATTEMPT';
+        const otherPaidAttempt = capturedAttemptOwnsRefund
+          ? await this.paymentsRepository.findPaidChargeByOrderIdExcluding(
+              orderId,
+              current.id,
+              tx,
+            )
+          : null;
+        const updated = await this.paymentsRepository.updateStatus(
+          current.id,
+          {
+            status: PaymentStatus.REFUNDED,
+            providerRef,
+            providerData: {
+              ...this.asJsonObject(paymentIntent as Prisma.JsonValue),
+              automaticRefund: refund as unknown as Prisma.JsonValue,
+              automaticRefundReason: decision.reason,
+            } as Prisma.InputJsonValue,
+            note: 'Captured Stripe payment automatically refunded',
+            processedAt: new Date(),
+          },
+          tx,
+        );
+        if (capturedAttemptOwnsRefund && !otherPaidAttempt) {
+          await this.paymentsRepository.updateOrderPaymentStatus(
+            orderId,
+            PaymentStatus.REFUNDED,
+            tx,
+          );
+        }
+        return updated;
+      });
+      if (!refunded) return;
+      await this.notificationsService.notifyPaymentStatusChanged(refunded.id);
+      return;
+    }
+
+    const shouldPlaceOrder = decision.shouldPlaceOrder;
+    const settledPayment = decision.payment;
 
     const completionEffects: Array<{
       name: string;
@@ -3692,7 +4323,7 @@ export class PaymentsService {
         name: 'restaurant wallet credit',
         run: () =>
           this.creditRestaurantWalletForPayment(
-            { ...payment, status: PaymentStatus.PAID },
+            { ...settledPayment, status: PaymentStatus.PAID },
             'stripe:webhook',
           ),
       },
@@ -3701,14 +4332,16 @@ export class PaymentsService {
         run: () =>
           this.loyaltyWalletService!.awardPointsForPaidOrder(
             orderId,
-            payment.id,
+            settledPayment.id,
             'stripe:webhook',
           ),
       },
       {
         name: 'payment notification',
         run: () =>
-          this.notificationsService.notifyPaymentStatusChanged(payment.id),
+          this.notificationsService.notifyPaymentStatusChanged(
+            settledPayment.id,
+          ),
       },
     ];
     if (shouldPlaceOrder) {
@@ -3724,7 +4357,7 @@ export class PaymentsService {
     effectResults.forEach((result, index) => {
       if (result.status === 'rejected') {
         this.logger.error(
-          `Stripe payment ${payment.id} completed but ${completionEffects[index]?.name ?? 'post-processing'} failed`,
+          `Stripe payment ${settledPayment.id} completed but ${completionEffects[index]?.name ?? 'post-processing'} failed`,
           result.reason instanceof Error ? result.reason.stack : undefined,
         );
       }
@@ -3825,7 +4458,20 @@ export class PaymentsService {
     actorId: string,
     cancelOrder = false,
   ) {
-    const data = await this.prisma.$transaction(async (tx) => {
+    const outcome = await this.prisma.$transaction(async (tx) => {
+      const current = await this.paymentsRepository.lockOrderPaymentForUpdate(
+        orderId,
+        paymentId,
+        tx,
+      );
+      if (!current?.order || current.status !== PaymentStatus.PENDING) {
+        return null;
+      }
+
+      if (current.order.paymentStatus === PaymentStatus.PAID) {
+        return null;
+      }
+
       const updatedPayment = await this.paymentsRepository.updateStatus(
         paymentId,
         {
@@ -3844,11 +4490,17 @@ export class PaymentsService {
         tx,
       );
 
-      if (cancelOrder) {
+      const canApplyProviderCancellation =
+        current.order.status === OrderStatus.PAYMENT_PENDING ||
+        (current.order.status === OrderStatus.CANCELLED &&
+          current.order.cancelledByUserId === 'stripe:webhook');
+
+      if (cancelOrder && canApplyProviderCancellation) {
         await this.paymentsRepository.updateOrderState(
           orderId,
           {
             status: OrderStatus.CANCELLED,
+            statusBeforeCancellation: OrderStatus.PAYMENT_PENDING,
             cancelledAt: new Date(),
             cancelledByUserId: actorId,
           },
@@ -3856,17 +4508,72 @@ export class PaymentsService {
         );
       }
 
+      await this.loyaltyWalletService!.restoreOrderBenefits(
+        orderId,
+        'PAYMENT_REVERSAL',
+        actorId,
+        tx,
+      );
+
       return updatedPayment;
     });
 
-    await this.loyaltyWalletService!.restoreOrderBenefits(
-      orderId,
-      'PAYMENT_REVERSAL',
-      actorId,
-    );
-    await this.notificationsService.notifyPaymentStatusChanged(data.id);
+    if (!outcome) {
+      return null;
+    }
 
-    return data;
+    await this.notificationsService.notifyPaymentStatusChanged(outcome.id);
+
+    return outcome;
+  }
+
+  private shouldPlaceOrderAfterOnlinePayment(
+    order:
+      | {
+          status: OrderStatus;
+          statusBeforeCancellation?: OrderStatus | null;
+          cancelledByUserId?: string | null;
+          paymentStatus: PaymentStatus;
+          paymentMethod: PaymentMethod;
+        }
+      | null
+      | undefined,
+  ) {
+    if (!order) {
+      return false;
+    }
+
+    if (order.status === OrderStatus.PAYMENT_PENDING) {
+      return true;
+    }
+
+    return (
+      order.status === OrderStatus.CANCELLED &&
+      order.cancelledByUserId === 'stripe:webhook' &&
+      (order.statusBeforeCancellation === null ||
+        order.statusBeforeCancellation === undefined ||
+        order.statusBeforeCancellation === OrderStatus.PAYMENT_PENDING) &&
+      order.paymentStatus !== PaymentStatus.REFUNDED &&
+      (order.paymentMethod === PaymentMethod.STRIPE ||
+        order.paymentMethod === PaymentMethod.PAYPAL)
+    );
+  }
+
+  private isManualCancellation(order: {
+    status: OrderStatus;
+    cancelledByUserId?: string | null;
+  }) {
+    return (
+      order.status === OrderStatus.CANCELLED &&
+      order.cancelledByUserId !== 'stripe:webhook'
+    );
+  }
+
+  private providerRefundIdempotencyKey(paymentId: string) {
+    return createHash('sha256')
+      .update(`automatic-late-payment-refund:${paymentId}`)
+      .digest('hex')
+      .slice(0, 32);
   }
 
   private readStripeIntentId(paymentIntent: Record<string, unknown>) {

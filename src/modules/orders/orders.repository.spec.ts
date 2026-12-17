@@ -98,19 +98,22 @@ describe('OrdersRepository', () => {
     expect(query.where.createdAt.gte).toEqual(exportCutoff);
   });
 
-  it('stores the prior status when cancelling an order', async () => {
-    const update = jest.fn().mockResolvedValue({
+  it('stores the prior status when cancelling an unchanged order', async () => {
+    const updateMany = jest.fn().mockResolvedValue({ count: 1 });
+    const findUnique = jest.fn().mockResolvedValue({
       id: 'order-1',
       status: OrderStatus.CANCELLED,
     });
-    const repository = new OrdersRepository({ order: { update } } as never);
+    const repository = new OrdersRepository({
+      order: { updateMany, findUnique },
+    } as never);
 
     await repository.cancel('order-1', 'super-admin-1', OrderStatus.PREPARING);
 
-    const updateCalls = update.mock.calls as unknown as Array<
+    const updateCalls = updateMany.mock.calls as unknown as Array<
       [
         {
-          where: { id: string };
+          where: { id: string; status: OrderStatus };
           data: {
             status: OrderStatus;
             statusBeforeCancellation: OrderStatus;
@@ -121,9 +124,8 @@ describe('OrdersRepository', () => {
       ]
     >;
     const updateArgs = updateCalls[0][0];
-
     expect(updateArgs).toEqual({
-      where: { id: 'order-1' },
+      where: { id: 'order-1', status: OrderStatus.PREPARING },
       data: {
         status: OrderStatus.CANCELLED,
         statusBeforeCancellation: OrderStatus.PREPARING,
@@ -132,6 +134,20 @@ describe('OrdersRepository', () => {
       },
     });
     expect(updateArgs.data.cancelledAt).toBeInstanceOf(Date);
+    expect(findUnique).toHaveBeenCalledWith({ where: { id: 'order-1' } });
+  });
+
+  it('does not cancel when the order status changed concurrently', async () => {
+    const updateMany = jest.fn().mockResolvedValue({ count: 0 });
+    const findUnique = jest.fn();
+    const repository = new OrdersRepository({
+      order: { updateMany, findUnique },
+    } as never);
+
+    await expect(
+      repository.cancel('order-1', 'user-1', OrderStatus.PAYMENT_PENDING),
+    ).resolves.toBeNull();
+    expect(findUnique).not.toHaveBeenCalled();
   });
 
   it('clears cancellation metadata when restoring an order', async () => {
