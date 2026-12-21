@@ -155,6 +155,33 @@ describe('BranchOverrideService branch price contract', () => {
     );
   });
 
+  it('allows a tenant Business Admin without a restaurant claim', async () => {
+    const result = await service.getItemPrices(
+      businessUser({ rid: undefined }),
+      'item-1',
+      {
+        branchId: 'branch-1',
+        limit: 50,
+      },
+    );
+
+    expect(result.data.branchId).toBe('branch-1');
+    expect(repository.findItemScope).toHaveBeenCalledWith('item-1', 'branch-1');
+  });
+
+  it('rejects a Business Admin without a tenant claim', async () => {
+    await expect(
+      service.getItemPrices(
+        businessUser({ tid: undefined, rid: undefined }),
+        'item-1',
+        {
+          branchId: 'branch-1',
+          limit: 50,
+        },
+      ),
+    ).rejects.toBeInstanceOf(ForbiddenException);
+  });
+
   it('keeps overrides isolated between two branches', async () => {
     repository.findItemScope.mockImplementation(
       (_itemId: string, branchId: string) =>

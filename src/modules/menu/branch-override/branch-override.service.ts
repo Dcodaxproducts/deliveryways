@@ -291,9 +291,13 @@ export class BranchOverrideService {
         );
       }
     } else if (user.role === UserRoleEnum.BUSINESS_ADMIN) {
-      if (user.rid !== item.restaurantId) {
+      if (
+        !user.tid ||
+        user.tid !== branch.tenantId ||
+        user.tid !== item.restaurant.tenantId
+      ) {
         throw new ForbiddenException(
-          'You cannot access resources outside your restaurant',
+          'You cannot access resources outside your tenant',
         );
       }
     } else if (user.role !== UserRoleEnum.SUPER_ADMIN) {
@@ -389,10 +393,10 @@ export class BranchOverrideService {
 
       if (
         user.role === UserRoleEnum.BUSINESS_ADMIN &&
-        user.rid !== branch.restaurantId
+        (!user.tid || user.tid !== branch.tenantId)
       ) {
         throw new ForbiddenException(
-          'You cannot access resources outside your restaurant',
+          'You cannot access resources outside your tenant',
         );
       }
 
