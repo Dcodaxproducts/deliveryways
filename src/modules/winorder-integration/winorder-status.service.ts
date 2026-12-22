@@ -61,7 +61,11 @@ export class WinOrderStatusService {
 
     const normalizedStatus = callback.trackingstatus;
     try {
-      if (normalizedStatus === '0' || normalizedStatus === 'OK') {
+      if (
+        normalizedStatus === '0' ||
+        normalizedStatus === 'OK' ||
+        normalizedStatus === 'SAVED'
+      ) {
         if (
           existingEvent &&
           existingEvent.result !== WinOrderStatusEventResult.FAILED

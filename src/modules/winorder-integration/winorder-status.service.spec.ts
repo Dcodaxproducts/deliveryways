@@ -33,18 +33,61 @@ describe('WinOrderStatusService', () => {
     };
   };
 
-  it('acknowledges status zero without mutating order lifecycle', async () => {
+  it.each(['0', 'OK'])(
+    'acknowledges legacy export status %s without mutating order lifecycle',
+    async (trackingstatus) => {
+      const { service, orders, repository } = makeService();
+      await service.process(machine, 'wo_user', 'secret', {
+        ordersid: 'order-1',
+        trackingstatus,
+      });
+
+      expect(repository.acknowledge).toHaveBeenCalledWith(machine, 'export-1');
+      expect(orders.applyStatus).not.toHaveBeenCalled();
+      expect(repository.record).toHaveBeenCalledWith(
+        expect.objectContaining({
+          result: WinOrderStatusEventResult.PROCESSED,
+          trackingStatus: trackingstatus,
+        }),
+      );
+    },
+  );
+
+  it('acknowledges WinOrder 2026 SAVED without changing lifecycle state', async () => {
     const { service, orders, repository } = makeService();
-    await service.process(machine, 'wo_user', 'secret', {
-      ordersid: 'order-1',
-      trackingstatus: '0',
+
+    await service.process(machine, undefined, undefined, {
+      OrdersID: 'cmxydsyz3000t07p9cwi31rrx',
+      TrackingStatus: 'SAVED',
     });
 
     expect(repository.acknowledge).toHaveBeenCalledWith(machine, 'export-1');
     expect(orders.applyStatus).not.toHaveBeenCalled();
+    expect(repository.recordConnectionError).not.toHaveBeenCalled();
     expect(repository.record).toHaveBeenCalledWith(
-      expect.objectContaining({ result: WinOrderStatusEventResult.PROCESSED }),
+      expect.objectContaining({
+        orderId: 'cmxydsyz3000t07p9cwi31rrx',
+        trackingStatus: 'SAVED',
+        result: WinOrderStatusEventResult.PROCESSED,
+      }),
     );
+  });
+
+  it('handles a repeated SAVED callback idempotently', async () => {
+    const { service, orders, repository } = makeService();
+    repository.findEvent.mockResolvedValue({
+      id: 'event-1',
+      result: WinOrderStatusEventResult.PROCESSED,
+    });
+
+    await service.process(machine, undefined, undefined, {
+      ordersid: 'cmxydsyz3000t07p9cwi31rrx',
+      trackingstatus: ' saved ',
+    });
+
+    expect(repository.acknowledge).not.toHaveBeenCalled();
+    expect(repository.record).not.toHaveBeenCalled();
+    expect(orders.applyStatus).not.toHaveBeenCalled();
   });
 
   it.each([
@@ -212,7 +255,7 @@ describe('WinOrderStatusService', () => {
     await expect(
       service.process(machine, undefined, undefined, {
         ordersid: 'order-1',
-        trackingstatus: 'accepted',
+        trackingstatus: 'SAVED_LATER',
       }),
     ).rejects.toBeInstanceOf(BadRequestException);
 
