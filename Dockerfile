@@ -36,8 +36,9 @@ FROM dependencies AS migration
 
 ENV NODE_ENV=production
 
-COPY --chown=node:node prisma.config.ts ./
+COPY --chown=node:node tsconfig.json prisma.config.ts ./
 COPY --chown=node:node prisma ./prisma
+RUN DATABASE_URL=postgresql://build:build@localhost:5432/build npx prisma generate
 
 USER node
 
