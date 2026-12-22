@@ -31,10 +31,24 @@ export const PARTNER_FIXTURE_IDS = {
   menu: id('menu'),
   categories: ['starters', 'mains', 'drinks'].map(id),
   items: ['wings', 'burger', 'pizza', 'pasta', 'lemonade', 'coffee'].map(id),
-  variations: ['regular', 'large'].map(id),
+  variations: ['regular', 'large', 'drink_regular', 'drink_large'].map(id),
   modifierCategory: id('modifier_category'),
   modifierGroup: id('modifier_group'),
-  modifiers: ['cheese', 'jalapeno', 'fries', 'sauce'].map(id),
+  modifierGroups: [
+    'modifier_group',
+    'modifier_group_cooking',
+    'modifier_group_milk',
+  ].map(id),
+  modifiers: [
+    'cheese',
+    'jalapeno',
+    'fries',
+    'sauce',
+    'medium_well',
+    'well_done',
+    'whole_milk',
+    'oat_milk',
+  ].map(id),
   customers: ['customer_1', 'customer_2', 'customer_3', 'customer_4'].map(id),
   profiles: ['profile_1', 'profile_2', 'profile_3', 'profile_4'].map(id),
   addresses: ['address_1', 'address_2', 'address_3', 'address_4'].map(id),
@@ -68,10 +82,10 @@ export const PARTNER_FIXTURE_COUNTS = {
   menus: 1,
   categories: 3,
   items: 6,
-  variations: 2,
+  variations: 4,
   modifierCategories: 1,
-  modifierGroups: 1,
-  modifiers: 4,
+  modifierGroups: 3,
+  modifiers: 8,
   customers: 4,
   profiles: 4,
   addresses: 4,
@@ -276,7 +290,7 @@ async function rejectUniqueCollisions(
     }),
     prisma.modifierGroup.count({
       where: {
-        id: PARTNER_FIXTURE_IDS.modifierGroup,
+        id: { in: [...PARTNER_FIXTURE_IDS.modifierGroups] },
         NOT: { restaurantId: target.restaurantId },
       },
     }),
@@ -540,9 +554,9 @@ export async function applyPartnerFixture(
           sku: data.sku,
           sortOrder: (index + 1) * 10,
           pricingMode:
-            index === 2
-              ? MenuItemPricingMode.MULTIPLE
-              : MenuItemPricingMode.SINGLE,
+            index === 0
+              ? MenuItemPricingMode.SINGLE
+              : MenuItemPricingMode.MULTIPLE,
           basePrice: new Prisma.Decimal(data.price),
           prepTimeMinutes: 15,
           isActive: true,
@@ -569,11 +583,7 @@ export async function applyPartnerFixture(
           update: { sortOrder: (index + 1) * 10, isActive: true },
         });
       }
-      for (
-        let index = 0;
-        index < PARTNER_FIXTURE_IDS.variations.length;
-        index += 1
-      ) {
+      for (let index = 0; index < 2; index += 1) {
         const variationId = PARTNER_FIXTURE_IDS.variations[index];
         const name = index === 0 ? 'Regular' : 'Large';
         await tx.menuItemVariation.upsert({
@@ -633,6 +643,81 @@ export async function applyPartnerFixture(
           },
         });
       }
+      for (let index = 0; index < 2; index += 1) {
+        const variationId = PARTNER_FIXTURE_IDS.variations[index + 2];
+        const name = index === 0 ? 'Regular' : 'Large';
+        const price = index === 0 ? '390.00' : '590.00';
+        await tx.menuItemVariation.upsert({
+          where: { id: variationId },
+          create: {
+            id: variationId,
+            restaurantId: context.restaurantId,
+            categoryId: PARTNER_FIXTURE_IDS.categories[2],
+            name,
+            price: new Prisma.Decimal(price),
+            sortOrder: index * 10,
+            isDefault: index === 0,
+            isActive: true,
+          },
+          update: {
+            name,
+            price: new Prisma.Decimal(price),
+            isDefault: index === 0,
+            isActive: true,
+            deletedAt: null,
+          },
+        });
+        await tx.menuCategoryVariation.upsert({
+          where: {
+            categoryId_variationId: {
+              categoryId: PARTNER_FIXTURE_IDS.categories[2],
+              variationId,
+            },
+          },
+          create: {
+            id: id('drink_category_variation_' + (index + 1)),
+            categoryId: PARTNER_FIXTURE_IDS.categories[2],
+            variationId,
+            sortOrder: index * 10,
+            isDefault: index === 0,
+          },
+          update: {
+            sortOrder: index * 10,
+            isDefault: index === 0,
+            isActive: true,
+          },
+        });
+      }
+      const variationPrices = [
+        { itemIndex: 1, prices: ['1290.00', '1590.00'], offset: 0 },
+        { itemIndex: 2, prices: ['1590.00', '2090.00'], offset: 0 },
+        { itemIndex: 3, prices: ['1390.00', '1690.00'], offset: 0 },
+        { itemIndex: 4, prices: ['390.00', '590.00'], offset: 2 },
+        { itemIndex: 5, prices: ['450.00', '650.00'], offset: 2 },
+      ];
+      for (const itemPricing of variationPrices) {
+        for (let index = 0; index < 2; index += 1) {
+          const menuItemId = PARTNER_FIXTURE_IDS.items[itemPricing.itemIndex];
+          const variationId =
+            PARTNER_FIXTURE_IDS.variations[itemPricing.offset + index];
+          await tx.menuItemVariationPriceOverride.upsert({
+            where: {
+              menuItemId_variationId: { menuItemId, variationId },
+            },
+            create: {
+              id: id(
+                'item_variation_' + itemPricing.itemIndex + '_' + (index + 1),
+              ),
+              menuItemId,
+              variationId,
+              price: new Prisma.Decimal(itemPricing.prices[index]),
+            },
+            update: {
+              price: new Prisma.Decimal(itemPricing.prices[index]),
+            },
+          });
+        }
+      }
       await tx.modifierCategory.upsert({
         where: { id: PARTNER_FIXTURE_IDS.modifierCategory },
         create: {
@@ -669,6 +754,41 @@ export async function applyPartnerFixture(
           deletedAt: null,
         },
       });
+      const additionalGroups = [
+        {
+          id: PARTNER_FIXTURE_IDS.modifierGroups[1],
+          name: 'Cooking preference',
+          description: 'Choose one cooking preference',
+        },
+        {
+          id: PARTNER_FIXTURE_IDS.modifierGroups[2],
+          name: 'Milk choice',
+          description: 'Choose one milk option',
+        },
+      ];
+      for (let index = 0; index < additionalGroups.length; index += 1) {
+        const group = additionalGroups[index];
+        await tx.modifierGroup.upsert({
+          where: { id: group.id },
+          create: {
+            id: group.id,
+            restaurantId: context.restaurantId,
+            name: group.name,
+            description: group.description,
+            minSelect: 1,
+            maxSelect: 1,
+            sortOrder: 910 + index * 10,
+          },
+          update: {
+            name: group.name,
+            description: group.description,
+            minSelect: 1,
+            maxSelect: 1,
+            isActive: true,
+            deletedAt: null,
+          },
+        });
+      }
       const modifierNames = [
         'Extra cheese',
         'Jalapeño',
@@ -711,9 +831,55 @@ export async function applyPartnerFixture(
           update: { sortOrder: index * 10 },
         });
       }
+      const additionalModifierNames = [
+        'Medium well',
+        'Well done',
+        'Whole milk',
+        'Oat milk',
+      ];
+      const additionalModifierPrices = ['0.00', '0.00', '0.00', '80.00'];
+      for (let index = 0; index < additionalModifierNames.length; index += 1) {
+        const modifierId = PARTNER_FIXTURE_IDS.modifiers[index + 4];
+        const groupIndex = index < 2 ? 1 : 2;
+        const groupId = PARTNER_FIXTURE_IDS.modifierGroups[groupIndex];
+        await tx.modifier.upsert({
+          where: { id: modifierId },
+          create: {
+            id: modifierId,
+            restaurantId: context.restaurantId,
+            categoryId: PARTNER_FIXTURE_IDS.modifierCategory,
+            name: additionalModifierNames[index],
+            priceDelta: new Prisma.Decimal(additionalModifierPrices[index]),
+            sortOrder: (index + 4) * 10,
+          },
+          update: {
+            name: additionalModifierNames[index],
+            priceDelta: new Prisma.Decimal(additionalModifierPrices[index]),
+            isActive: true,
+            deletedAt: null,
+          },
+        });
+        await tx.modifierGroupModifier.upsert({
+          where: {
+            modifierGroupId_modifierId: {
+              modifierGroupId: groupId,
+              modifierId,
+            },
+          },
+          create: {
+            id: id('group_modifier_' + (index + 5)),
+            modifierGroupId: groupId,
+            modifierId,
+            sortOrder: (index % 2) * 10,
+          },
+          update: { sortOrder: (index % 2) * 10 },
+        });
+      }
       for (const menuItemId of [
+        PARTNER_FIXTURE_IDS.items[0],
         PARTNER_FIXTURE_IDS.items[1],
         PARTNER_FIXTURE_IDS.items[2],
+        PARTNER_FIXTURE_IDS.items[3],
       ]) {
         await tx.menuItemModifierGroup.upsert({
           where: {
@@ -736,6 +902,35 @@ export async function applyPartnerFixture(
             selectionType: ModifierSelectionType.MULTIPLE,
             minSelect: 0,
             maxSelect: 3,
+          },
+        });
+      }
+      const requiredItemGroups = [
+        { itemIndex: 1, groupIndex: 1 },
+        { itemIndex: 5, groupIndex: 2 },
+      ];
+      for (const link of requiredItemGroups) {
+        const menuItemId = PARTNER_FIXTURE_IDS.items[link.itemIndex];
+        const modifierGroupId =
+          PARTNER_FIXTURE_IDS.modifierGroups[link.groupIndex];
+        await tx.menuItemModifierGroup.upsert({
+          where: {
+            menuItemId_modifierGroupId: { menuItemId, modifierGroupId },
+          },
+          create: {
+            id: id('required_group_' + link.itemIndex),
+            menuItemId,
+            modifierGroupId,
+            sortOrder: 5,
+            selectionType: ModifierSelectionType.SINGLE,
+            minSelect: 1,
+            maxSelect: 1,
+          },
+          update: {
+            sortOrder: 5,
+            selectionType: ModifierSelectionType.SINGLE,
+            minSelect: 1,
+            maxSelect: 1,
           },
         });
       }
@@ -1186,7 +1381,7 @@ export async function verifyPartnerFixture(
     }),
     prisma.modifierGroup.count({
       where: {
-        id: PARTNER_FIXTURE_IDS.modifierGroup,
+        id: { in: [...PARTNER_FIXTURE_IDS.modifierGroups] },
         restaurantId: context.restaurantId,
       },
     }),
@@ -1283,10 +1478,10 @@ export async function verifyPartnerFixture(
     menus: 1,
     categories: 3,
     items: 6,
-    variations: 2,
+    variations: 4,
     modifierCategories: 1,
-    modifierGroups: 1,
-    modifiers: 4,
+    modifierGroups: 3,
+    modifiers: 8,
     customers: 4,
     profiles: 4,
     addresses: 4,
@@ -1353,12 +1548,12 @@ export async function cleanupPartnerFixture(
       await tx.menuItemModifierGroup.deleteMany({
         where: {
           menuItemId: { in: [...PARTNER_FIXTURE_IDS.items] },
-          modifierGroupId: PARTNER_FIXTURE_IDS.modifierGroup,
+          modifierGroupId: { in: [...PARTNER_FIXTURE_IDS.modifierGroups] },
         },
       });
       await tx.modifierGroupModifier.deleteMany({
         where: {
-          modifierGroupId: PARTNER_FIXTURE_IDS.modifierGroup,
+          modifierGroupId: { in: [...PARTNER_FIXTURE_IDS.modifierGroups] },
           modifierId: { in: [...PARTNER_FIXTURE_IDS.modifiers] },
         },
       });
@@ -1366,7 +1561,7 @@ export async function cleanupPartnerFixture(
         where: { id: { in: [...PARTNER_FIXTURE_IDS.modifiers] } },
       });
       await tx.modifierGroup.deleteMany({
-        where: { id: PARTNER_FIXTURE_IDS.modifierGroup },
+        where: { id: { in: [...PARTNER_FIXTURE_IDS.modifierGroups] } },
       });
       await tx.modifierCategory.deleteMany({
         where: { id: PARTNER_FIXTURE_IDS.modifierCategory },
