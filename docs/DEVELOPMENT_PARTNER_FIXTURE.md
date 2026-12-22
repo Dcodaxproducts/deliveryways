@@ -51,4 +51,4 @@ Dry-run connects read-only to validate the target relationships; it does not mut
 
 ## Dataset
 
-One menu; three categories; six items; two variations; one modifier category/group and four modifiers; four customers; eight orders spanning statuses, order types, payment methods, and dates; six payment transaction records; four reservations; two coupons (promotion and scoped meal deal); four loyalty accounts and transactions. Package plans/subscriptions are tenant-level billing configuration and are deliberately unsupported by this restaurant fixture.
+One menu; three categories; six items; four category variations with per-item prices; one modifier category, three modifier groups, and eight modifiers; four customers; eight orders spanning statuses, order types, payment methods, and dates; six payment transaction records; four reservations; two coupons (promotion and scoped meal deal); four loyalty accounts and transactions. Package plans/subscriptions are tenant-level billing configuration and are deliberately unsupported by this restaurant fixture.
