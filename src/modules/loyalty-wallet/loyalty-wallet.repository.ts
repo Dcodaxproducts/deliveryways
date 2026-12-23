@@ -12,6 +12,21 @@ export class LoyaltyWalletRepository {
     return tx ?? this.prisma;
   }
 
+  transaction<T>(work: (tx: PrismaTx) => Promise<T>): Promise<T> {
+    return this.prisma.$transaction(work);
+  }
+
+  $transaction<T>(work: (tx: PrismaTx) => Promise<T>): Promise<T> {
+    return this.prisma.$transaction(work);
+  }
+
+  findRestaurantContext(id: string, tenantId?: string) {
+    return this.prisma.restaurant.findFirst({
+      where: { id, ...(tenantId ? { tenantId } : {}), deletedAt: null },
+      select: { id: true, tenantId: true },
+    });
+  }
+
   findProfileMetadata(customerId: string) {
     return this.prisma.profile.findUnique({
       where: { userId: customerId },

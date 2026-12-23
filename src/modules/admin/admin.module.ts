@@ -27,6 +27,7 @@ import { AdminDashboardRepository } from './admin-dashboard.repository';
 import { AdminDashboardService } from './admin-dashboard.service';
 import { AdminUsersController } from './admin-users.controller';
 import { AdminUsersService } from './admin-users.service';
+import { AdminUsersRepository } from './admin-users.repository';
 import { AdminImportSamplesController } from './admin-import-samples.controller';
 import { AdminImportSamplesService } from './admin-import-samples.service';
 import { AdminImportsController } from './admin-imports.controller';
@@ -59,6 +60,7 @@ import { AdminImportsService } from './admin-imports.service';
   ],
   providers: [
     AdminUsersService,
+    AdminUsersRepository,
     AdminDashboardService,
     AdminDashboardRepository,
     AdminReportsService,

@@ -53,6 +53,14 @@ export class MenuIntegrationCatalogRepository {
           take: 1,
           select: { priceOverride: true },
         },
+        branchVariationOverrides: {
+          where: { branchId: scope.branchId },
+          select: { variationId: true, priceOverride: true },
+        },
+        branchVariationAvailabilityOverrides: {
+          where: { branchId: scope.branchId },
+          select: { variationId: true, isAvailable: true },
+        },
         variationPriceOverrides: {
           where: { variation: { isActive: true, deletedAt: null } },
           orderBy: [{ variation: { sortOrder: 'asc' } }],
@@ -60,6 +68,27 @@ export class MenuIntegrationCatalogRepository {
             price: true,
             variation: {
               select: { id: true, name: true, sku: true },
+            },
+          },
+        },
+        category: {
+          select: {
+            variations: {
+              where: { isActive: true, deletedAt: null },
+              orderBy: [{ sortOrder: 'asc' }, { id: 'asc' }],
+              select: { id: true, name: true, sku: true, price: true },
+            },
+            variationLinks: {
+              where: {
+                isActive: true,
+                variation: { isActive: true, deletedAt: null },
+              },
+              orderBy: [{ sortOrder: 'asc' }, { variationId: 'asc' }],
+              select: {
+                variation: {
+                  select: { id: true, name: true, sku: true, price: true },
+                },
+              },
             },
           },
         },

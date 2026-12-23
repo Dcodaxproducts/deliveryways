@@ -9,7 +9,6 @@ import * as bcrypt from 'bcrypt';
 import { AuthUserContext } from '../../common/decorators';
 import { UserRoleEnum } from '../../common/enums';
 import { buildPaginationMeta } from '../../common/utils';
-import { PrismaService } from '../../database';
 import { OrdersService } from '../orders/orders.service';
 import { AddressesService } from '../addresses/addresses.service';
 import { StorageService } from '../storage/storage.service';
@@ -39,7 +38,6 @@ export class DeliverymenService {
     private readonly deliverymenRepository: DeliverymenRepository,
     private readonly ordersService: OrdersService,
     private readonly addressesService: AddressesService,
-    private readonly prisma: PrismaService,
     private readonly storageService?: StorageService,
     private readonly globalSettingsService?: GlobalSettingsService,
   ) {}
@@ -95,25 +93,9 @@ export class DeliverymenService {
   }
 
   async signup(dto: DeliverymanSignupDto) {
-    const branch = await this.prisma.branch.findFirst({
-      where: {
-        id: dto.branchId,
-        deletedAt: null,
-        isActive: true,
-      },
-      select: {
-        id: true,
-        tenantId: true,
-        restaurantId: true,
-        restaurant: {
-          select: {
-            id: true,
-            isActive: true,
-            deletedAt: true,
-          },
-        },
-      },
-    });
+    const branch = await this.deliverymenRepository.findSignupBranch(
+      dto.branchId,
+    );
 
     if (!branch || !branch.restaurant.isActive || branch.restaurant.deletedAt) {
       throw new BadRequestException('Branch not found or inactive');
@@ -753,10 +735,8 @@ export class DeliverymenService {
   }
 
   private async resolveRestaurantCurrency(restaurantId: string) {
-    const restaurant = await this.prisma.restaurant.findUnique({
-      where: { id: restaurantId },
-      select: { settings: true },
-    });
+    const restaurant =
+      await this.deliverymenRepository.findRestaurantSettings(restaurantId);
 
     return (
       (await this.globalSettingsService?.getDefaultCurrencyCode()) ??
@@ -849,14 +829,11 @@ export class DeliverymenService {
         return requestedRestaurantId;
       }
 
-      const restaurant = await this.prisma.restaurant.findFirst({
-        where: {
-          id: requestedRestaurantId,
-          tenantId: user.tid,
-          deletedAt: null,
-        },
-        select: { id: true },
-      });
+      const restaurant =
+        await this.deliverymenRepository.findRestaurantInTenant(
+          requestedRestaurantId,
+          user.tid,
+        );
 
       if (!restaurant) {
         throw new ForbiddenException(
@@ -952,19 +929,10 @@ export class DeliverymenService {
       );
     }
 
-    const branch = await this.prisma.branch.findFirst({
-      where: {
-        id: branchId,
-        restaurantId,
-        deletedAt: null,
-        isActive: true,
-      },
-      select: {
-        id: true,
-        restaurantId: true,
-        tenantId: true,
-      },
-    });
+    const branch = await this.deliverymenRepository.findActiveBranch(
+      branchId,
+      restaurantId,
+    );
 
     if (!branch) {
       throw new BadRequestException('Branch not found or inactive');
@@ -987,15 +955,11 @@ export class DeliverymenService {
     excludeId?: string,
   ) {
     if (email) {
-      const existingEmail = await this.prisma.deliveryman.findFirst({
-        where: {
-          restaurantId,
-          email,
-          deletedAt: null,
-          ...(excludeId ? { id: { not: excludeId } } : {}),
-        },
-        select: { id: true },
-      });
+      const existingEmail = await this.deliverymenRepository.findActiveByEmail(
+        restaurantId,
+        email,
+        excludeId,
+      );
 
       if (existingEmail) {
         throw new BadRequestException(
@@ -1005,15 +969,11 @@ export class DeliverymenService {
     }
 
     if (phone) {
-      const existingPhone = await this.prisma.deliveryman.findFirst({
-        where: {
-          branchId,
-          phone,
-          deletedAt: null,
-          ...(excludeId ? { id: { not: excludeId } } : {}),
-        },
-        select: { id: true },
-      });
+      const existingPhone = await this.deliverymenRepository.findActiveByPhone(
+        branchId,
+        phone,
+        excludeId,
+      );
 
       if (existingPhone) {
         throw new BadRequestException(
@@ -1033,16 +993,11 @@ export class DeliverymenService {
     email: string,
     phone: string,
   ) {
-    return this.prisma.deliveryman.findFirst({
-      where: {
-        deletedAt: { not: null },
-        OR: [
-          { restaurantId, email },
-          { branchId, phone },
-        ],
-      },
-      select: { id: true },
-      orderBy: { updatedAt: 'desc' },
-    });
+    return this.deliverymenRepository.findDeletedForReuse(
+      restaurantId,
+      branchId,
+      email,
+      phone,
+    );
   }
 }

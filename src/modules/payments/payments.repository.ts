@@ -14,6 +14,92 @@ import { ListPaymentsDto } from './dto';
 export class PaymentsRepository {
   constructor(private readonly prisma: PrismaService) {}
 
+  transaction<T>(
+    work: (tx: PrismaTx) => Promise<T>,
+    options?: {
+      maxWait?: number;
+      timeout?: number;
+      isolationLevel?: Prisma.TransactionIsolationLevel;
+    },
+  ): Promise<T> {
+    return this.prisma.$transaction(work, options);
+  }
+
+  $transaction<T>(
+    work: (tx: PrismaTx) => Promise<T>,
+    options?: {
+      maxWait?: number;
+      timeout?: number;
+      isolationLevel?: Prisma.TransactionIsolationLevel;
+    },
+  ): Promise<T> {
+    return this.prisma.$transaction(work, options);
+  }
+
+  get tenantSubscription() {
+    return this.prisma.tenantSubscription;
+  }
+
+  get paymentTransaction() {
+    return this.prisma.paymentTransaction;
+  }
+
+  get order() {
+    return this.prisma.order;
+  }
+
+  get branch() {
+    return this.prisma.branch;
+  }
+
+  get user() {
+    return this.prisma.user;
+  }
+
+  get restaurant() {
+    return this.prisma.restaurant;
+  }
+
+  get restaurantWalletTransaction() {
+    return this.prisma.restaurantWalletTransaction;
+  }
+
+  get walletAccount() {
+    return this.prisma.walletAccount;
+  }
+
+  get automaticPayoutTransfer() {
+    return this.prisma.automaticPayoutTransfer;
+  }
+
+  get restaurantPayoutRequest() {
+    return this.prisma.restaurantPayoutRequest;
+  }
+
+  get coupon() {
+    return this.prisma.coupon;
+  }
+
+  get restaurantWalletAccount() {
+    return this.prisma.restaurantWalletAccount;
+  }
+
+  listRestaurantPayoutRequests(
+    where: Prisma.RestaurantPayoutRequestWhereInput,
+    page: number,
+    limit: number,
+  ) {
+    return this.prisma.$transaction([
+      this.prisma.restaurantPayoutRequest.findMany({
+        where,
+        skip: (page - 1) * limit,
+        take: limit,
+        orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+      }),
+      this.prisma.restaurantPayoutRequest.count({ where }),
+    ]);
+  }
+
   private client(tx?: PrismaTx): PrismaClient | PrismaTx {
     return tx ?? this.prisma;
   }

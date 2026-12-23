@@ -37,7 +37,6 @@ import {
 } from '../../common/utils';
 import { isRestaurantMenuAvailableAt } from '../../common/utils';
 import { ChatService } from '../chat/chat.service';
-import { PrismaService } from '../../database';
 import { CouponsService } from '../coupons/coupons.service';
 import { NotificationsService } from '../notifications/notifications.service';
 import type {
@@ -291,9 +290,10 @@ export type OrderRealtimeEventPayload =
 @Injectable()
 export class OrdersService {
   private readonly logger = new Logger(OrdersService.name);
+  private readonly ordersDataRepository: OrdersRepository;
 
   constructor(
-    private readonly prisma: PrismaService,
+    ordersDataRepository: OrdersRepository,
     private readonly ordersRepository: OrdersRepository,
     private readonly couponsService: CouponsService,
     private readonly notificationsService: NotificationsService,
@@ -302,7 +302,9 @@ export class OrdersService {
     private readonly storageService?: StorageService,
     private readonly loyaltyWalletService?: LoyaltyWalletService,
     private readonly globalSettingsService?: GlobalSettingsService,
-  ) {}
+  ) {
+    this.ordersDataRepository = OrdersRepository.adapt(ordersDataRepository);
+  }
 
   async quote(user: AuthUserContext, dto: QuoteOrderDto) {
     const quote = await this.buildQuote(user, dto, {
@@ -337,7 +339,7 @@ export class OrdersService {
       deliveryAddressId: string;
     },
   ) {
-    const branch = await this.prisma.branch.findFirst({
+    const branch = await this.ordersDataRepository.findBranch({
       where: { id: dto.branchId, deletedAt: null, isActive: true },
       select: {
         id: true,
@@ -408,7 +410,7 @@ export class OrdersService {
     );
     await this.assertCheckoutProviderConfigured(dto.paymentMethod);
 
-    const data = await this.prisma.$transaction(async (tx) => {
+    const data = await this.ordersDataRepository.transaction(async (tx) => {
       const processedAt =
         initialPaymentStatus === PaymentStatus.PAID ? new Date() : undefined;
       await this.assertDineInTableCapacity(
@@ -521,7 +523,7 @@ export class OrdersService {
         user.uid,
       );
 
-      await tx.paymentTransaction.create({
+      await this.ordersDataRepository.createPaymentTransaction(tx, {
         data: {
           orderId: order.id,
           tenantId: quote.branch.tenantId,
@@ -986,7 +988,7 @@ export class OrdersService {
       order.branchId,
     );
 
-    const data = await this.prisma.$transaction(async (tx) => {
+    const data = await this.ordersDataRepository.transaction(async (tx) => {
       const current = await this.ordersRepository.lockForCancellation(id, tx);
       if (!current) {
         throw new NotFoundException('Order not found');
@@ -1249,7 +1251,7 @@ export class OrdersService {
 
     const orderTime = this.resolveQuoteOrderTime(dto);
 
-    const branch = await this.prisma.branch.findFirst({
+    const branch = await this.ordersDataRepository.findBranch({
       where: { id: dto.branchId, deletedAt: null, isActive: true },
       select: {
         id: true,
@@ -1515,7 +1517,7 @@ export class OrdersService {
           );
         }
 
-        const splitItems = await this.prisma.menuItem.findMany({
+        const splitItems = await this.ordersDataRepository.findMenuItems({
           where: {
             id: {
               in: [
@@ -1554,6 +1556,14 @@ export class OrdersService {
               where: {
                 branchId: branch.id,
               },
+            },
+            branchVariationOverrides: {
+              where: { branchId: branch.id },
+              select: { variationId: true, priceOverride: true },
+            },
+            branchVariationAvailabilityOverrides: {
+              where: { branchId: branch.id },
+              select: { variationId: true, isAvailable: true },
             },
             categoryLinks: { select: { menuCategoryId: true } },
             category: {
@@ -1633,6 +1643,17 @@ export class OrdersService {
           }
 
           const sectionVariations = this.resolveItemVariations(sectionItem);
+          const sectionVariationAvailability = requestedItem.variationId
+            ? sectionItem.branchVariationAvailabilityOverrides?.find(
+                (override) =>
+                  override.variationId === requestedItem.variationId,
+              )
+            : undefined;
+          if (sectionVariationAvailability?.isAvailable === false) {
+            throw new BadRequestException(
+              `Split section variation unavailable at branch: ${sectionItem.name}`,
+            );
+          }
           const sectionVariation = requestedItem.variationId
             ? sectionVariations.find(
                 (item) => item.id === requestedItem.variationId,
@@ -2149,20 +2170,27 @@ export class OrdersService {
       branchOverrides: {
         where: { branchId },
       },
+      branchVariationOverrides: {
+        where: { branchId },
+        select: { variationId: true, priceOverride: true },
+      },
+      branchVariationAvailabilityOverrides: {
+        where: { branchId },
+        select: { variationId: true, isAvailable: true },
+      },
     } satisfies Prisma.MenuItemInclude;
 
-    const bulkItems =
-      typeof this.prisma.menuItem.findMany === 'function'
-        ? await this.prisma.menuItem.findMany({
-            where: {
-              id: { in: uniqueMenuItemIds },
-              restaurantId,
-              deletedAt: null,
-              isActive: true,
-            },
-            include,
-          })
-        : [];
+    const bulkItems = this.ordersDataRepository.supportsBulkMenuItemLookup()
+      ? await this.ordersDataRepository.findMenuItems({
+          where: {
+            id: { in: uniqueMenuItemIds },
+            restaurantId,
+            deletedAt: null,
+            isActive: true,
+          },
+          include,
+        })
+      : [];
     const menuItemsById = new Map(bulkItems.map((item) => [item.id, item]));
     const missingMenuItemIds = uniqueMenuItemIds.filter(
       (menuItemId) => !menuItemsById.has(menuItemId),
@@ -2170,7 +2198,7 @@ export class OrdersService {
 
     const fallbackItems = await Promise.all(
       missingMenuItemIds.map((menuItemId) =>
-        this.prisma.menuItem.findFirst({
+        this.ordersDataRepository.findMenuItem({
           where: {
             id: menuItemId,
             restaurantId,
@@ -2659,7 +2687,7 @@ export class OrdersService {
   }
 
   private async resolveRestaurantCurrency(restaurantId: string) {
-    const restaurant = await this.prisma.restaurant.findUnique({
+    const restaurant = await this.ordersDataRepository.findUniqueRestaurant({
       where: { id: restaurantId },
       select: { settings: true },
     });
@@ -3184,7 +3212,7 @@ export class OrdersService {
     restaurantMenuId: string,
     orderTime: string,
   ) {
-    const menu = await this.prisma.restaurantMenu.findFirst({
+    const menu = await this.ordersDataRepository.findRestaurantMenu({
       where: {
         id: restaurantMenuId,
         restaurantId,
@@ -3828,8 +3856,8 @@ export class OrdersService {
     ];
 
     const menuItems = menuItemIds.length
-      ? await this.prisma.menuItem
-          .findMany({
+      ? await this.ordersDataRepository
+          .findMenuItems({
             where: {
               id: { in: menuItemIds },
             },
@@ -4120,7 +4148,7 @@ export class OrdersService {
       locationUpdatedAt: Date | null;
     } | null;
   }) {
-    const branchAddress = await this.prisma.address.findFirst({
+    const branchAddress = await this.ordersDataRepository.findAddress({
       where: {
         refType: AddressRefType.BRANCH,
         referenceId: order.branchId,
@@ -4390,7 +4418,7 @@ export class OrdersService {
       );
     }
 
-    const customer = await this.prisma.user.findFirst({
+    const customer = await this.ordersDataRepository.findUser({
       where: {
         id: requestedCustomerId,
         tenantId: branch.tenantId,
@@ -4495,7 +4523,7 @@ export class OrdersService {
     customerId: string,
     dto: GuestOrderDeliveryAddressDto,
   ) {
-    return tx.address.create({
+    return this.ordersDataRepository.createAddress(tx, {
       data: {
         tenantId,
         referenceId: customerId,
@@ -4521,7 +4549,7 @@ export class OrdersService {
     dto: GuestOrderContactDto,
     restaurantId: string,
   ) {
-    const existingProfile = await tx.profile.findUnique({
+    const existingProfile = await this.ordersDataRepository.findProfile(tx, {
       where: { userId: customerId },
       select: { metadata: true },
     });
@@ -4531,7 +4559,7 @@ export class OrdersService {
       restaurantId,
     );
 
-    await tx.profile.upsert({
+    await this.ordersDataRepository.upsertProfile(tx, {
       where: { userId: customerId },
       update: {
         firstName: dto.firstName?.trim() || 'Guest',
@@ -4870,7 +4898,7 @@ export class OrdersService {
     tenantId: string,
     restaurantId: string,
   ) {
-    const restaurant = await this.prisma.restaurant.findFirst({
+    const restaurant = await this.ordersDataRepository.findRestaurant({
       where: { id: restaurantId, tenantId, deletedAt: null },
       select: { id: true },
     });
@@ -5042,6 +5070,15 @@ export class OrdersService {
   }
 
   private resolveItemVariations(item: {
+    id: string;
+    branchVariationOverrides?: Array<{
+      variationId: string;
+      priceOverride: Prisma.Decimal;
+    }>;
+    branchVariationAvailabilityOverrides?: Array<{
+      variationId: string;
+      isAvailable: boolean;
+    }>;
     variationPriceOverrides?: Array<{
       menuItemId: string;
       price: Prisma.Decimal;
@@ -5065,7 +5102,7 @@ export class OrdersService {
     }>;
     category: Parameters<OrdersService['resolveCategoryVariations']>[0];
   }) {
-    return item.variationPriceOverrides?.length
+    const variations = item.variationPriceOverrides?.length
       ? item.variationPriceOverrides.map((override) => ({
           ...override.variation,
           price: override.price,
@@ -5076,6 +5113,41 @@ export class OrdersService {
           ],
         }))
       : this.resolveCategoryVariations(item.category);
+    const branchPrices = new Map(
+      (item.branchVariationOverrides ?? []).map((override) => [
+        override.variationId,
+        override.priceOverride,
+      ]),
+    );
+    const branchAvailability = new Map(
+      (item.branchVariationAvailabilityOverrides ?? []).map((override) => [
+        override.variationId,
+        override.isAvailable,
+      ]),
+    );
+    return variations.flatMap((variation) => {
+      const availability = branchAvailability.get(variation.id);
+      const branchPrice = branchPrices.get(variation.id);
+      if (availability === false) {
+        return [];
+      }
+      return [
+        {
+          ...variation,
+          price: branchPrice ?? variation.price,
+          itemPriceOverrides: branchPrice
+            ? [
+                {
+                  menuItemId: item.id,
+                  price: branchPrice,
+                  pickupPrice: null,
+                  displayText: null,
+                },
+              ]
+            : variation.itemPriceOverrides,
+        },
+      ];
+    });
   }
 
   private resolveCategoryVariations(category: {
@@ -5897,7 +5969,7 @@ export class OrdersService {
       );
     }
 
-    const activeReservations = await tx.order.count({
+    const activeReservations = await this.ordersDataRepository.countOrders(tx, {
       where: {
         branchId,
         orderType: OrderType.DINE_IN,
@@ -5930,37 +6002,11 @@ export class OrdersService {
       return this.globalSettingsService.getServiceChargeConfig();
     }
 
-    const globalSettingDelegate = (
-      this.prisma as unknown as {
-        globalSetting?: {
-          findUnique: (args: {
-            where: { scopeKey: string };
-            select: {
-              serviceChargeEnabled: boolean;
-              serviceChargeType: boolean;
-              serviceChargeValue: boolean;
-            };
-          }) => Promise<{
-            serviceChargeEnabled: boolean;
-            serviceChargeType: ServiceChargeType;
-            serviceChargeValue: Prisma.Decimal;
-          } | null>;
-        };
-      }
-    ).globalSetting;
-
-    if (!globalSettingDelegate) {
+    const settings =
+      await this.ordersDataRepository.findServiceChargeSettings();
+    if (settings === undefined) {
       return fallback;
     }
-
-    const settings = await globalSettingDelegate.findUnique({
-      where: { scopeKey: 'GLOBAL' },
-      select: {
-        serviceChargeEnabled: true,
-        serviceChargeType: true,
-        serviceChargeValue: true,
-      },
-    });
 
     if (!settings) {
       return {
@@ -6173,25 +6219,7 @@ export class OrdersService {
   }
 
   private async resolveGlobalTaxTypes(fallbackTaxPercentage: number) {
-    const globalSettingDelegate = (
-      this.prisma as unknown as {
-        globalSetting?: {
-          findUnique: (args: {
-            where: { scopeKey: string };
-            select: { taxTypes: boolean; globalTaxPercentage: boolean };
-          }) => Promise<{
-            taxTypes: Prisma.JsonValue | null;
-            globalTaxPercentage: Prisma.Decimal;
-          } | null>;
-        };
-      }
-    ).globalSetting;
-    const settings = globalSettingDelegate
-      ? await globalSettingDelegate.findUnique({
-          where: { scopeKey: 'GLOBAL' },
-          select: { taxTypes: true, globalTaxPercentage: true },
-        })
-      : null;
+    const settings = await this.ordersDataRepository.findGlobalTaxSettings();
     const fallback = [
       {
         code: 'STANDARD',
@@ -6803,7 +6831,7 @@ export class OrdersService {
     deliveryAddressId: string,
     branchId: string,
   ) {
-    const address = await this.prisma.address.findFirst({
+    const address = await this.ordersDataRepository.findAddress({
       where: {
         id: deliveryAddressId,
         refType: 'USER',
@@ -6871,7 +6899,7 @@ export class OrdersService {
   }
 
   private async resolveBranchAddress(branchId: string) {
-    return this.prisma.address.findFirst({
+    return this.ordersDataRepository.findAddress({
       where: {
         refType: AddressRefType.BRANCH,
         referenceId: branchId,

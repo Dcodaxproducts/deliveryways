@@ -57,10 +57,16 @@ describe('ModifierService', () => {
     const staffMenuAccessService = {
       isStaff: jest.fn().mockReturnValue(false),
     };
+    Object.assign(modifierRepository, {
+      transaction: prisma.$transaction,
+      restaurantBelongsToTenant: prisma.restaurant.findFirst,
+      findMenuCategoryById: prisma.menuCategory.findUnique,
+      findActiveMenuCategories: prisma.menuCategory.findMany,
+      findMenuItemById: prisma.menuItem.findUnique,
+    });
 
     const service = new ModifierService(
       modifierRepository as never,
-      prisma as never,
       staffMenuAccessService as never,
     );
 

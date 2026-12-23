@@ -12,6 +12,337 @@ export class MenuItemRepository {
     return tx ?? this.prisma;
   }
 
+  transaction<T>(
+    operation: (tx: PrismaTx) => Promise<T>,
+    options?: { maxWait?: number; timeout?: number },
+  ): Promise<T> {
+    return this.prisma.$transaction(operation, options);
+  }
+
+  createManyWithLinks(
+    restaurantId: string,
+    payload: Prisma.MenuItemCreateManyInput[],
+    categoryLinks: Array<{ slug: string; categoryIds: string[] }>,
+    cuisineLinks: Array<{ slug: string; cuisineIds: string[] }>,
+  ) {
+    return this.prisma.$transaction(async (tx) => {
+      const created = await tx.menuItem.createMany({ data: payload });
+      const items = await tx.menuItem.findMany({
+        where: {
+          restaurantId,
+          slug: { in: categoryLinks.map((link) => link.slug) },
+        },
+        select: { id: true, slug: true },
+      });
+      const itemIdsBySlug = new Map(items.map((item) => [item.slug, item.id]));
+      await tx.menuItemCategory.createMany({
+        data: categoryLinks.flatMap((link) => {
+          const menuItemId = itemIdsBySlug.get(link.slug);
+          if (!menuItemId) return [];
+          return link.categoryIds.map((menuCategoryId, sortOrder) => ({
+            menuItemId,
+            menuCategoryId,
+            sortOrder,
+          }));
+        }),
+        skipDuplicates: true,
+      });
+      const cuisineRows = cuisineLinks.flatMap((link) => {
+        const menuItemId = itemIdsBySlug.get(link.slug);
+        if (!menuItemId) return [];
+        return link.cuisineIds.map((cuisineId, sortOrder) => ({
+          menuItemId,
+          cuisineId,
+          sortOrder,
+        }));
+      });
+      if (cuisineRows.length) {
+        await tx.menuItemCuisine.createMany({
+          data: cuisineRows,
+          skipDuplicates: true,
+        });
+      }
+      return created;
+    });
+  }
+
+  findForDuplicate(id: string) {
+    return this.prisma.menuItem.findUnique({
+      where: { id },
+      include: {
+        modifierLinks: {
+          orderBy: [{ sortOrder: 'asc' }],
+          include: {
+            modifierGroup: {
+              include: {
+                modifierLinks: {
+                  orderBy: [{ sortOrder: 'asc' }],
+                  select: { modifierId: true, sortOrder: true },
+                },
+              },
+            },
+          },
+        },
+        modifierPriceOverrides: true,
+        variationPriceOverrides: { include: { variation: true } },
+        variationModifierPriceOverrides: true,
+      },
+    });
+  }
+
+  findMenuForReorder(id: string) {
+    return this.prisma.restaurantMenu.findUnique({
+      where: { id },
+      select: { id: true, restaurantId: true, deletedAt: true },
+    });
+  }
+
+  reorderMenuItems(menuId: string, requestedOrder: string[]) {
+    const requestedIdSet = new Set(requestedOrder);
+    return this.prisma.$transaction(
+      async (tx) => {
+        const allLinks = await tx.restaurantMenuItem.findMany({
+          where: { restaurantMenuId: menuId },
+          orderBy: [{ sortOrder: 'asc' }, { id: 'asc' }],
+          select: { id: true, menuItemId: true },
+          take: MAX_MENU_REORDER_ITEMS + 1,
+        });
+        if (allLinks.length > MAX_MENU_REORDER_ITEMS)
+          return 'TOO_LARGE' as const;
+        const linkByMenuItemId = new Map(
+          allLinks.map((link) => [link.menuItemId, link]),
+        );
+        if (requestedOrder.some((id) => !linkByMenuItemId.has(id))) {
+          return 'INVALID' as const;
+        }
+        let requestedIndex = 0;
+        const completeLinks = allLinks.map((link) =>
+          requestedIdSet.has(link.menuItemId)
+            ? { ...link, menuItemId: requestedOrder[requestedIndex++] }
+            : link,
+        );
+        for (const [sortOrder, entry] of completeLinks.entries()) {
+          await tx.restaurantMenuItem.update({
+            where: {
+              id: linkByMenuItemId.get(entry.menuItemId)?.id ?? entry.id,
+            },
+            data: { sortOrder },
+          });
+        }
+        return completeLinks.length;
+      },
+      { maxWait: 5_000, timeout: 30_000 },
+    );
+  }
+
+  findActiveItemsForReorder(ids: string[]) {
+    return this.prisma.menuItem.findMany({
+      where: { id: { in: ids }, deletedAt: null },
+      select: { id: true, restaurantId: true },
+    });
+  }
+
+  findMenuItemLink(menuId: string, itemId: string) {
+    return this.prisma.restaurantMenuItem.findUnique({
+      where: {
+        restaurantMenuId_menuItemId: {
+          restaurantMenuId: menuId,
+          menuItemId: itemId,
+        },
+      },
+      select: { id: true },
+    });
+  }
+
+  reorderMenuItemLink(id: string, sortOrder: number) {
+    return this.prisma.restaurantMenuItem.update({
+      where: { id },
+      data: { sortOrder },
+      select: { menuItemId: true, restaurantMenuId: true, sortOrder: true },
+    });
+  }
+
+  findForReorder(id: string) {
+    return this.prisma.menuItem.findUnique({
+      where: { id },
+      select: { id: true, restaurantId: true, deletedAt: true },
+    });
+  }
+
+  reorderOne(id: string, sortOrder: number) {
+    return this.prisma.menuItem.update({
+      where: { id },
+      data: { sortOrder },
+      select: { id: true, sortOrder: true },
+    });
+  }
+
+  restaurantBelongsToTenant(restaurantId: string, tenantId: string) {
+    return this.prisma.restaurant.findFirst({
+      where: { id: restaurantId, tenantId, deletedAt: null },
+      select: { id: true },
+    });
+  }
+
+  findActiveCategories(restaurantId: string, ids: string[]) {
+    return this.prisma.menuCategory.findMany({
+      where: { id: { in: ids }, restaurantId, deletedAt: null },
+      select: { id: true },
+    });
+  }
+
+  findActiveCuisines(ids: string[]) {
+    return this.prisma.cuisine.findMany({
+      where: { id: { in: ids }, deletedAt: null },
+      select: { id: true },
+    });
+  }
+
+  countActiveModifiers(restaurantId: string, ids: string[]) {
+    return this.prisma.modifier.count({
+      where: { id: { in: ids }, deletedAt: null, restaurantId },
+    });
+  }
+
+  countItemsUsingProductLabel(tenantId: string, value: string) {
+    return this.prisma.menuItem.count({
+      where: {
+        restaurant: { tenantId },
+        deletedAt: null,
+        dietaryFlags: { array_contains: [value] },
+      },
+    });
+  }
+
+  findRestaurantProductLabelSettings(restaurantId: string) {
+    return this.prisma.restaurant.findFirst({
+      where: { id: restaurantId, deletedAt: null },
+      select: { tenant: { select: { settings: true } } },
+    });
+  }
+
+  upsertGlobalProductLabels(defaultLabels: Prisma.InputJsonValue) {
+    return this.prisma.globalSetting.upsert({
+      where: { scopeKey: 'GLOBAL' },
+      update: {},
+      create: { scopeKey: 'GLOBAL', productLabels: defaultLabels },
+      select: { productLabels: true },
+    });
+  }
+
+  updateTenantSettings(tenantId: string, settings: Prisma.InputJsonValue) {
+    return this.prisma.tenant.update({
+      where: { id: tenantId },
+      data: { settings },
+    });
+  }
+
+  findRestaurantTenantSettings(restaurantId: string) {
+    return this.prisma.restaurant.findFirst({
+      where: { id: restaurantId, deletedAt: null },
+      select: { tenantId: true, tenant: { select: { settings: true } } },
+    });
+  }
+
+  findActiveTenantSettings(tenantId: string) {
+    return this.prisma.tenant.findFirst({
+      where: { id: tenantId, deletedAt: null },
+      select: { settings: true },
+    });
+  }
+
+  countItemsUsingAllergenCode(tenantId: string, code: string) {
+    return this.prisma.menuItem.count({
+      where: {
+        restaurant: { tenantId },
+        deletedAt: null,
+        allergenFlags: { array_contains: [code] },
+      },
+    });
+  }
+
+  findGlobalTaxSettings() {
+    return this.prisma.globalSetting.findUnique({
+      where: { scopeKey: 'GLOBAL' },
+      select: { taxTypes: true, globalTaxPercentage: true },
+    });
+  }
+
+  createModifierGroupLink(
+    tx: PrismaTx,
+    args: Prisma.MenuItemModifierGroupCreateArgs,
+  ) {
+    return tx.menuItemModifierGroup.create(args);
+  }
+
+  deleteModifierOverrides(
+    tx: PrismaTx,
+    args: Prisma.MenuItemModifierPriceOverrideDeleteManyArgs,
+  ) {
+    return tx.menuItemModifierPriceOverride.deleteMany(args);
+  }
+
+  createModifierOverrides(
+    tx: PrismaTx,
+    args: Prisma.MenuItemModifierPriceOverrideCreateManyArgs,
+  ) {
+    return tx.menuItemModifierPriceOverride.createMany(args);
+  }
+
+  deleteCategoryLinks(
+    tx: PrismaTx,
+    args: Prisma.MenuItemCategoryDeleteManyArgs,
+  ) {
+    return tx.menuItemCategory.deleteMany(args);
+  }
+
+  createCategoryLinks(
+    tx: PrismaTx,
+    args: Prisma.MenuItemCategoryCreateManyArgs,
+  ) {
+    return tx.menuItemCategory.createMany(args);
+  }
+
+  deleteCuisineLinks(tx: PrismaTx, args: Prisma.MenuItemCuisineDeleteManyArgs) {
+    return tx.menuItemCuisine.deleteMany(args);
+  }
+
+  createCuisineLinks(tx: PrismaTx, args: Prisma.MenuItemCuisineCreateManyArgs) {
+    return tx.menuItemCuisine.createMany(args);
+  }
+
+  findVariations(tx: PrismaTx, args: Prisma.MenuItemVariationFindManyArgs) {
+    return tx.menuItemVariation.findMany(args);
+  }
+
+  deleteVariationOverrides(
+    tx: PrismaTx,
+    args: Prisma.MenuItemVariationPriceOverrideDeleteManyArgs,
+  ) {
+    return tx.menuItemVariationPriceOverride.deleteMany(args);
+  }
+
+  deleteVariationModifierOverrides(
+    tx: PrismaTx,
+    args: Prisma.MenuVariationModifierPriceOverrideDeleteManyArgs,
+  ) {
+    return tx.menuVariationModifierPriceOverride.deleteMany(args);
+  }
+
+  createVariationOverrides(
+    tx: PrismaTx,
+    args: Prisma.MenuItemVariationPriceOverrideCreateManyArgs,
+  ) {
+    return tx.menuItemVariationPriceOverride.createMany(args);
+  }
+
+  createVariationModifierOverrides(
+    tx: PrismaTx,
+    args: Prisma.MenuVariationModifierPriceOverrideCreateManyArgs,
+  ) {
+    return tx.menuVariationModifierPriceOverride.createMany(args);
+  }
+
   private resolveListOrderBy(
     query: ListMenuItemsDto,
   ): Prisma.MenuItemOrderByWithRelationInput[] {
@@ -393,6 +724,19 @@ export class MenuItemRepository {
             orderBy: [{ variation: { sortOrder: 'asc' } }],
           },
           variationModifierPriceOverrides: true,
+          branchOverrides: query.branchId
+            ? {
+                where: { branchId: query.branchId },
+                take: 1,
+                select: { priceOverride: true, isAvailable: true },
+              }
+            : false,
+          branchVariationAvailabilityOverrides: query.branchId
+            ? {
+                where: { branchId: query.branchId },
+                select: { variationId: true, isAvailable: true },
+              }
+            : false,
           _count: {
             select: {
               modifierLinks: true,
@@ -410,15 +754,22 @@ export class MenuItemRepository {
           ? item.variationPriceOverrides.map((override) => ({
               ...override.variation,
               itemPriceOverrides: [override],
+              baseAvailability: override.variation.isActive,
             }))
           : item.category.variationLinks.length
             ? item.category.variationLinks.map((link) => ({
                 ...link.variation,
                 sortOrder: link.sortOrder,
                 isDefault: link.isDefault,
-                isActive: link.isActive,
+                masterIsActive: link.variation.isActive,
+                linkIsActive: link.isActive,
+                baseAvailability: link.variation.isActive && link.isActive,
+                isActive: link.variation.isActive && link.isActive,
               }))
-            : item.category.variations;
+            : item.category.variations.map((variation) => ({
+                ...variation,
+                baseAvailability: variation.isActive,
+              }));
         const variations = this.resolveItemVariations(
           item.id,
           itemVariations,
@@ -430,6 +781,27 @@ export class MenuItemRepository {
         const modifierGroups = this.resolveItemModifierGroups(
           item.modifierLinks,
         );
+        const branchOverride = item.branchOverrides?.[0] ?? null;
+        const branchAvailabilityByVariation = new Map(
+          (item.branchVariationAvailabilityOverrides ?? []).map((override) => [
+            override.variationId,
+            override.isAvailable,
+          ]),
+        );
+        const baseAvailabilityByVariation = new Map(
+          itemVariations.map((variation) => [
+            variation.id,
+            variation.baseAvailability,
+          ]),
+        );
+        const availableVariations = variations.filter(
+          (variation) =>
+            baseAvailabilityByVariation.get(variation.id) !== false &&
+            branchAvailabilityByVariation.get(variation.id) !== false,
+        ).length;
+        const effectivePrice = branchOverride?.priceOverride ?? item.basePrice;
+        const effectiveAvailability =
+          item.isActive && (branchOverride?.isAvailable ?? true);
 
         return {
           ...item,
@@ -444,6 +816,32 @@ export class MenuItemRepository {
           variations,
           modifiers,
           modifierGroups,
+          baseAvailability: item.isActive,
+          availabilityOverride: branchOverride?.isAvailable ?? null,
+          effectiveAvailability,
+          availabilitySource: branchOverride ? 'BRANCH_OVERRIDE' : 'BASE',
+          priceOverride: branchOverride?.priceOverride ?? null,
+          branchEffectivePrice: effectivePrice,
+          effectivePrice,
+          variationStatusSummary: {
+            total: variations.length,
+            unavailable: variations.length - availableVariations,
+            available: availableVariations,
+          },
+          branchManagement: {
+            branchId: query.branchId ?? null,
+            effectivePrice,
+            priceSource: branchOverride?.priceOverride
+              ? 'BRANCH_OVERRIDE'
+              : 'BASE',
+            baseAvailability: item.isActive,
+            availabilityOverride: branchOverride?.isAvailable ?? null,
+            effectiveAvailability,
+            availabilitySource: branchOverride ? 'BRANCH_OVERRIDE' : 'MASTER',
+            variationCount: variations.length,
+            availableVariationCount: availableVariations,
+            unavailableVariationCount: variations.length - availableVariations,
+          },
           _count: {
             ...item._count,
             variations: variations.length,

@@ -5,10 +5,9 @@ import {
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
-import { Prisma } from '@prisma/client';
+import { Prisma, StaffAccountType } from '@prisma/client';
 import { AuthUserContext } from '../../../common/decorators';
 import { UserRoleEnum } from '../../../common/enums';
-import { PrismaService } from '../../../database';
 import {
   GetBranchMenuItemPricesDto,
   MAX_BRANCH_PRICE_VARIATIONS,
@@ -23,7 +22,6 @@ import { BranchOverrideRepository } from './branch-override.repository';
 export class BranchOverrideService {
   constructor(
     private readonly branchOverrideRepository: BranchOverrideRepository,
-    private readonly prisma: PrismaService,
     private readonly staffMenuAccessService: StaffMenuAccessService,
   ) {}
 
@@ -62,6 +60,11 @@ export class BranchOverrideService {
           id: scope.item.id,
           name: scope.item.name,
           isActive: scope.item.isActive,
+          baseAvailability: scope.item.isActive,
+          availabilityOverride: itemOverride?.isAvailable ?? null,
+          effectiveAvailability:
+            scope.item.isActive && (itemOverride?.isAvailable ?? true),
+          availabilitySource: itemOverride ? 'BRANCH_OVERRIDE' : 'BASE',
           basePrice: itemBasePrice,
           overridePrice: itemOverridePrice,
           effectivePrice: itemOverridePrice ?? itemBasePrice,
@@ -71,14 +74,26 @@ export class BranchOverrideService {
         variations: page.items.map((variation) => {
           const itemPrice = variation.itemPriceOverrides[0] ?? null;
           const branchPrice = variation.branchPriceOverrides[0] ?? null;
+          const branchAvailability =
+            variation.branchAvailabilityOverrides?.[0] ?? null;
           const basePrice = this.money(itemPrice?.price ?? variation.price);
           const overridePrice = branchPrice
-            ? this.money(branchPrice.priceOverride)
+            ? branchPrice.priceOverride
+              ? this.money(branchPrice.priceOverride)
+              : null
             : null;
           return {
             id: variation.id,
             name: variation.name,
             isActive: variation.isActive,
+            baseAvailability: variation.isActive,
+            availabilityOverride: branchAvailability?.isAvailable ?? null,
+            effectiveAvailability:
+              variation.isActive && (branchAvailability?.isAvailable ?? true),
+            availabilitySource:
+              branchAvailability?.isAvailable === undefined
+                ? 'BASE'
+                : 'BRANCH_OVERRIDE',
             basePrice,
             overridePrice,
             effectivePrice: overridePrice ?? basePrice,
@@ -109,47 +124,44 @@ export class BranchOverrideService {
       dto.branchId,
       'write',
     );
-    const applicable =
-      await this.branchOverrideRepository.listApplicableVariationIds({
-        menuItemId: scope.item.id,
-        restaurantId: scope.item.restaurantId,
-        categoryId: scope.item.categoryId,
-        maximum: MAX_BRANCH_PRICE_VARIATIONS,
-      });
-    if (applicable.length > MAX_BRANCH_PRICE_VARIATIONS) {
-      throw new BadRequestException(
-        'Menu item has too many active variations for an atomic price update',
-      );
-    }
-    const expectedIds = new Set(applicable.map((variation) => variation.id));
-    if (
-      dto.variationOverrides.length !== expectedIds.size ||
-      dto.variationOverrides.some(
-        (override) => !expectedIds.has(override.variationId),
-      )
-    ) {
-      throw new BadRequestException(
-        'variationOverrides must include every active variation exactly once',
-      );
-    }
-
     try {
       const result = await this.branchOverrideRepository.replaceItemPrices({
         branchId: scope.branch.id,
         menuItemId: scope.item.id,
+        restaurantId: scope.item.restaurantId,
+        categoryId: scope.item.categoryId,
+        maximumVariations: MAX_BRANCH_PRICE_VARIATIONS,
         expectedRevision: dto.expectedRevision,
         basePriceOverride:
           dto.basePriceOverride === null
             ? null
             : new Prisma.Decimal(dto.basePriceOverride),
+        isAvailable: dto.itemAvailabilityOverride,
         variationOverrides: dto.variationOverrides.map((override) => ({
           variationId: override.variationId,
           priceOverride:
             override.priceOverride === null
               ? null
               : new Prisma.Decimal(override.priceOverride),
+          isAvailable: override.availabilityOverride,
         })),
       });
+      if (result.status === 'TOO_MANY_VARIATIONS') {
+        throw new BadRequestException(
+          'Menu item has too many active variations for an atomic price update',
+        );
+      }
+      if (result.status === 'INVALID_VARIATIONS') {
+        throw new BadRequestException(
+          'variationOverrides must include every active variation exactly once',
+        );
+      }
+      if (result.status === 'SCOPE_CHANGED') {
+        throw new ConflictException({
+          code: 'BRANCH_MENU_SCOPE_CHANGED',
+          message: 'Menu item or branch scope changed; refresh and retry',
+        });
+      }
       if (result.status === 'CONFLICT') {
         throw new ConflictException({
           code: 'BRANCH_MENU_PRICE_REVISION_CONFLICT',
@@ -187,9 +199,9 @@ export class BranchOverrideService {
     user: AuthUserContext,
     dto: UpsertBranchMenuItemOverrideDto,
   ) {
-    const item = await this.prisma.menuItem.findUnique({
-      where: { id: dto.menuItemId },
-    });
+    const item = await this.branchOverrideRepository.findMenuItem(
+      dto.menuItemId,
+    );
     if (!item || item.deletedAt) {
       throw new NotFoundException('Menu item not found');
     }
@@ -219,9 +231,9 @@ export class BranchOverrideService {
     user: AuthUserContext,
     dto: UpsertBranchCategoryOverrideDto,
   ) {
-    const category = await this.prisma.menuCategory.findUnique({
-      where: { id: dto.menuCategoryId },
-    });
+    const category = await this.branchOverrideRepository.findCategory(
+      dto.menuCategoryId,
+    );
 
     if (!category || category.deletedAt) {
       throw new NotFoundException('Menu category not found');
@@ -278,12 +290,24 @@ export class BranchOverrideService {
     }
 
     if (this.staffMenuAccessService.isStaff(user)) {
-      await this.staffMenuAccessService.assertCanAccessBranch(
-        user,
-        branch.id,
-        item.restaurantId,
-        operation,
-      );
+      if (user.accountType === StaffAccountType.POS_PRINTER) {
+        if (
+          user.bid !== branch.id ||
+          user.rid !== item.restaurantId ||
+          user.tid !== branch.tenantId
+        ) {
+          throw new ForbiddenException(
+            'POS printer accounts can only manage their assigned branch',
+          );
+        }
+      } else {
+        await this.staffMenuAccessService.assertCanAccessBranch(
+          user,
+          branch.id,
+          item.restaurantId,
+          operation,
+        );
+      }
     } else if (user.role === UserRoleEnum.BRANCH_ADMIN) {
       if (user.bid !== branch.id) {
         throw new ForbiddenException(
@@ -326,9 +350,7 @@ export class BranchOverrideService {
       }
 
       const branchId = requestedBranchId ?? user.bid!;
-      const branch = await this.prisma.branch.findUnique({
-        where: { id: branchId },
-      });
+      const branch = await this.branchOverrideRepository.findBranch(branchId);
       if (!branch || branch.deletedAt) {
         throw new NotFoundException('Branch not found');
       }
@@ -354,9 +376,7 @@ export class BranchOverrideService {
         throw new ForbiddenException('Branch context is required');
       }
 
-      const branch = await this.prisma.branch.findUnique({
-        where: { id: user.bid },
-      });
+      const branch = await this.branchOverrideRepository.findBranch(user.bid);
       if (!branch || branch.deletedAt) {
         throw new NotFoundException('Branch not found');
       }
@@ -378,9 +398,8 @@ export class BranchOverrideService {
         throw new BadRequestException('branchId is required');
       }
 
-      const branch = await this.prisma.branch.findUnique({
-        where: { id: requestedBranchId },
-      });
+      const branch =
+        await this.branchOverrideRepository.findBranch(requestedBranchId);
       if (!branch || branch.deletedAt) {
         throw new NotFoundException('Branch not found');
       }

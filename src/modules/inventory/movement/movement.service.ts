@@ -8,7 +8,6 @@ import { Prisma, StockMovementType } from '@prisma/client';
 import { AuthUserContext } from '../../../common/decorators';
 import { UserRoleEnum } from '../../../common/enums';
 import { buildPaginationMeta } from '../../../common/utils';
-import { PrismaService } from '../../../database';
 import { InventoryItemRepository } from '../item/item.repository';
 import {
   CreateInventoryMovementDto,
@@ -22,7 +21,6 @@ export class InventoryMovementService {
   constructor(
     private readonly movementRepository: InventoryMovementRepository,
     private readonly itemRepository: InventoryItemRepository,
-    private readonly prisma: PrismaService,
   ) {}
 
   async create(user: AuthUserContext, dto: CreateInventoryMovementDto) {
@@ -39,7 +37,7 @@ export class InventoryMovementService {
 
     const qtyDelta = this.calcDelta(dto.movementType, dto.quantity);
 
-    const result = await this.prisma.$transaction(async (tx) => {
+    const result = await this.movementRepository.transaction(async (tx) => {
       const movement = await this.movementRepository.create(
         {
           inventoryItemId: dto.inventoryItemId,

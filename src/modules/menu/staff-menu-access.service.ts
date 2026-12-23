@@ -2,7 +2,7 @@ import { ForbiddenException, Injectable } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { AuthUserContext } from '../../common/decorators';
 import { UserRoleEnum } from '../../common/enums';
-import { PrismaService } from '../../database';
+import { StaffMenuAccessRepository } from './staff-menu-access.repository';
 
 type StaffMenuOperation = 'read' | 'create' | 'update' | 'delete' | 'write';
 
@@ -14,7 +14,7 @@ interface StaffRestaurantAccessScope {
 
 @Injectable()
 export class StaffMenuAccessService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(private readonly repository: StaffMenuAccessRepository) {}
 
   isStaff(user: AuthUserContext) {
     return user.actorType === 'STAFF' || user.role === UserRoleEnum.STAFF;
@@ -115,25 +115,7 @@ export class StaffMenuAccessService {
       throw new ForbiddenException('Staff authentication is required');
     }
 
-    const staff = await this.prisma.staffUser.findUnique({
-      where: { id: user.uid },
-      select: {
-        id: true,
-        restaurantId: true,
-        branchId: true,
-        restaurantAccess: true,
-        isActive: true,
-        deletedAt: true,
-        staffRole: {
-          select: {
-            permissions: true,
-            restaurantAccess: true,
-            isActive: true,
-            deletedAt: true,
-          },
-        },
-      },
-    });
+    const staff = await this.repository.findStaffAccessById(user.uid);
 
     if (
       !staff ||
@@ -195,14 +177,11 @@ export class StaffMenuAccessService {
         'branch-overrides',
         'cuisines',
       ]);
-      const requiredOperations =
-        operation === 'read'
-          ? ['read', 'list', 'view', '*']
-          : [operation, 'write', 'manage', '*'];
+      const requiredOperations = this.compatibleOperations(operation);
 
       return (
         allowedAccesses.has(access) &&
-        requiredOperations.some((required) =>
+        [...requiredOperations].some((required) =>
           normalizedOperations.includes(required),
         )
       );
@@ -211,6 +190,29 @@ export class StaffMenuAccessService {
     if (!canAccess) {
       throw new ForbiddenException('Staff role does not allow menu access');
     }
+  }
+
+  private compatibleOperations(operation: StaffMenuOperation) {
+    const operations = new Set([operation, 'manage', '*', 'all']);
+    if (operation === 'read') {
+      operations.add('view');
+      operations.add('list');
+      operations.add('get');
+      operations.add('write');
+      operations.add('create');
+      operations.add('update');
+      operations.add('edit');
+    }
+    if (['create', 'update', 'delete'].includes(operation)) {
+      operations.add('write');
+    }
+    if (operation === 'update') {
+      operations.add('edit');
+    }
+    if (operation === 'delete') {
+      operations.add('remove');
+    }
+    return operations;
   }
 
   private resolveAccess(

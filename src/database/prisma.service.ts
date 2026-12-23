@@ -6,6 +6,7 @@ import {
 } from '@nestjs/common';
 import { PrismaClient } from '@prisma/client';
 import { PrismaPg } from '@prisma/adapter-pg';
+import { ConfigService } from '@nestjs/config';
 import { SafePrismaPg } from './safe-prisma-pg';
 
 @Injectable()
@@ -15,12 +16,8 @@ export class PrismaService
 {
   private readonly logger = new Logger(PrismaService.name);
 
-  constructor() {
-    const connectionString = process.env.DATABASE_URL;
-
-    if (!connectionString) {
-      throw new Error('DATABASE_URL is not set for PrismaService');
-    }
+  constructor(configService: ConfigService = new ConfigService()) {
+    const connectionString = configService.getOrThrow<string>('DATABASE_URL');
 
     const adapter = new SafePrismaPg(new PrismaPg({ connectionString }));
     super({ adapter });

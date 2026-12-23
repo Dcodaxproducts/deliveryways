@@ -114,7 +114,7 @@ describe('AdminUsersService', () => {
       const service = new AdminUsersService(
         usersService as never,
         {
-          branch: { findFirst },
+          findActiveBranch: findFirst,
         } as never,
       );
 
@@ -134,16 +134,11 @@ describe('AdminUsersService', () => {
         } as never,
       );
 
-      expect(findFirst).toHaveBeenCalledWith({
-        where: {
-          id: 'branch-1',
-          tenantId: 'tenant-1',
-          restaurantId: 'restaurant-1',
-          isActive: true,
-          deletedAt: null,
-        },
-        select: { id: true },
-      });
+      expect(findFirst).toHaveBeenCalledWith(
+        'branch-1',
+        'tenant-1',
+        'restaurant-1',
+      );
       expect(usersService.listCustomers).toHaveBeenCalledWith(
         'tenant-1',
         expect.objectContaining({
@@ -159,7 +154,7 @@ describe('AdminUsersService', () => {
       const service = new AdminUsersService(
         usersService as never,
         {
-          branch: { findFirst: jest.fn().mockResolvedValue(null) },
+          findActiveBranch: jest.fn().mockResolvedValue(null),
         } as never,
       );
 
@@ -274,9 +269,7 @@ describe('AdminUsersService', () => {
       const service = new AdminUsersService(
         usersService as never,
         {
-          branch: {
-            findFirst: jest.fn().mockResolvedValue({ id: 'branch-1' }),
-          },
+          findActiveBranch: jest.fn().mockResolvedValue({ id: 'branch-1' }),
         } as never,
       );
 
@@ -564,9 +557,7 @@ describe('AdminUsersService', () => {
       const service = new AdminUsersService(
         usersService as never,
         {
-          branch: {
-            findFirst: jest.fn().mockResolvedValue({ id: 'branch-1' }),
-          },
+          findActiveBranch: jest.fn().mockResolvedValue({ id: 'branch-1' }),
         } as never,
       );
 
@@ -721,17 +712,15 @@ describe('AdminUsersService', () => {
         }),
       };
       const prisma = {
-        tenantSubscription: {
-          findFirst: jest.fn().mockResolvedValue({
-            id: 'subscription-1',
-            paymentStatus: PaymentStatus.PAID,
-            packagePlan: {
-              billingModel: 'PLAN',
-              planPrice: { greaterThan: () => true },
-              trialDays: 0,
-            },
-          }),
-        },
+        findLatestRegistrationSubscription: jest.fn().mockResolvedValue({
+          id: 'subscription-1',
+          paymentStatus: PaymentStatus.PAID,
+          packagePlan: {
+            billingModel: 'PLAN',
+            planPrice: { greaterThan: () => true },
+            trialDays: 0,
+          },
+        }),
       };
 
       const service = new AdminUsersService(
@@ -806,17 +795,15 @@ describe('AdminUsersService', () => {
         setApprovalStatus: jest.fn(),
       };
       const prisma = {
-        tenantSubscription: {
-          findFirst: jest.fn().mockResolvedValue({
-            id: 'subscription-1',
-            paymentStatus: PaymentStatus.PENDING,
-            packagePlan: {
-              billingModel: 'PLAN',
-              planPrice: { greaterThan: () => true },
-              trialDays: 0,
-            },
-          }),
-        },
+        findLatestRegistrationSubscription: jest.fn().mockResolvedValue({
+          id: 'subscription-1',
+          paymentStatus: PaymentStatus.PENDING,
+          packagePlan: {
+            billingModel: 'PLAN',
+            planPrice: { greaterThan: () => true },
+            trialDays: 0,
+          },
+        }),
       };
 
       const service = new AdminUsersService(
@@ -855,17 +842,15 @@ describe('AdminUsersService', () => {
         }),
       };
       const prisma = {
-        tenantSubscription: {
-          findFirst: jest.fn().mockResolvedValue({
-            id: 'subscription-1',
-            paymentStatus: PaymentStatus.PENDING,
-            packagePlan: {
-              billingModel: 'PLAN',
-              planPrice: { greaterThan: () => true },
-              trialDays: 14,
-            },
-          }),
-        },
+        findLatestRegistrationSubscription: jest.fn().mockResolvedValue({
+          id: 'subscription-1',
+          paymentStatus: PaymentStatus.PENDING,
+          packagePlan: {
+            billingModel: 'PLAN',
+            planPrice: { greaterThan: () => true },
+            trialDays: 14,
+          },
+        }),
       };
 
       const service = new AdminUsersService(
@@ -906,18 +891,16 @@ describe('AdminUsersService', () => {
         }),
       };
       const prisma = {
-        tenantSubscription: {
-          findFirst: jest.fn().mockResolvedValue({
-            id: 'subscription-1',
-            paymentStatus: PaymentStatus.PAID,
-            status: SubscriptionStatus.ACTIVE,
-            packagePlan: {
-              billingModel: 'PLAN',
-              planPrice: { greaterThan: () => true },
-              trialDays: 0,
-            },
-          }),
-        },
+        findLatestRegistrationSubscription: jest.fn().mockResolvedValue({
+          id: 'subscription-1',
+          paymentStatus: PaymentStatus.PAID,
+          status: SubscriptionStatus.ACTIVE,
+          packagePlan: {
+            billingModel: 'PLAN',
+            planPrice: { greaterThan: () => true },
+            trialDays: 0,
+          },
+        }),
       };
       const paymentsService = {
         refundTenantSubscriptionForRejection: jest.fn().mockResolvedValue({

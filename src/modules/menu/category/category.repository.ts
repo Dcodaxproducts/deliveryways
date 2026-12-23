@@ -12,6 +12,67 @@ export class MenuCategoryRepository {
     return tx ?? this.prisma;
   }
 
+  transaction<T>(operation: (tx: PrismaTx) => Promise<T>): Promise<T> {
+    return this.prisma.$transaction(operation);
+  }
+
+  findMenuForReorder(id: string) {
+    return this.prisma.restaurantMenu.findUnique({
+      where: { id },
+      select: { id: true, restaurantId: true, deletedAt: true },
+    });
+  }
+
+  findMenuCategoryLinksForReorder(menuId: string, categoryIds: string[]) {
+    return this.prisma.restaurantMenuCategory.findMany({
+      where: { restaurantMenuId: menuId, menuCategoryId: { in: categoryIds } },
+      select: { id: true, menuCategoryId: true },
+    });
+  }
+
+  reorderMenuCategoryLinks(items: Array<{ id: string; sortOrder: number }>) {
+    return this.prisma.$transaction(
+      items.map((item) =>
+        this.prisma.restaurantMenuCategory.update({
+          where: { id: item.id },
+          data: { sortOrder: item.sortOrder },
+        }),
+      ),
+    );
+  }
+
+  findCategoriesForReorder(ids: string[]) {
+    return this.prisma.menuCategory.findMany({
+      where: { id: { in: ids }, deletedAt: null },
+      select: { id: true, restaurantId: true },
+    });
+  }
+
+  reorderCategories(items: Array<{ id: string; sortOrder: number }>) {
+    return this.prisma.$transaction(
+      items.map((item) =>
+        this.prisma.menuCategory.update({
+          where: { id: item.id },
+          data: { sortOrder: item.sortOrder },
+        }),
+      ),
+    );
+  }
+
+  restaurantBelongsToTenant(restaurantId: string, tenantId: string) {
+    return this.prisma.restaurant.findFirst({
+      where: { id: restaurantId, tenantId, deletedAt: null },
+      select: { id: true },
+    });
+  }
+
+  findActiveParent(parentCategoryId: string, restaurantId: string) {
+    return this.prisma.menuCategory.findFirst({
+      where: { id: parentCategoryId, restaurantId, deletedAt: null },
+      select: { id: true },
+    });
+  }
+
   private resolveListOrderBy(
     query: ListMenuCategoriesDto,
   ): Prisma.MenuCategoryOrderByWithRelationInput[] {

@@ -4906,7 +4906,7 @@ export class PackagePlansService {
         startedAt,
       });
     if (sending.count !== 1) {
-      throw new Error(
+      throw new ConflictException(
         'Payout email preparation lease expired before SMTP send',
       );
     }
@@ -4948,7 +4948,7 @@ export class PackagePlansService {
           error:
             'SMTP accepted the message but the accepted outcome could not be recorded',
         });
-        throw new Error(
+        throw new InternalServerErrorException(
           'Payout email delivery requires reconciliation before any resend',
         );
       }

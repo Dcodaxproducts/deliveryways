@@ -4,11 +4,10 @@ import {
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
-import { MenuItemPricingMode, Prisma } from '@prisma/client';
+import { MenuItemPricingMode, Prisma, StaffAccountType } from '@prisma/client';
 import { AuthUserContext } from '../../../common/decorators';
 import { UserRoleEnum } from '../../../common/enums';
 import { buildPaginationMeta } from '../../../common/utils';
-import { PrismaService } from '../../../database';
 import { StorageService } from '../../storage/storage.service';
 import {
   CouponsService,
@@ -63,7 +62,6 @@ interface DuplicateMenuItemModifierGroupLink {
 export class MenuItemService {
   constructor(
     private readonly itemRepository: MenuItemRepository,
-    private readonly prisma: PrismaService,
     private readonly storageService?: StorageService,
     private readonly couponsService?: CouponsService,
     private readonly staffMenuAccessService?: StaffMenuAccessService,
@@ -133,7 +131,7 @@ export class MenuItemService {
     cuisineIds: string[],
   ) {
     try {
-      return await this.prisma.$transaction(async (tx) => {
+      return await this.itemRepository.transaction(async (tx) => {
         const created = await this.itemRepository.create(
           {
             restaurant: { connect: { id: restaurantId } },
@@ -278,45 +276,12 @@ export class MenuItemService {
       });
     }
 
-    const result = await this.prisma.$transaction(async (tx) => {
-      const created = await tx.menuItem.createMany({ data: payload });
-      const items = await tx.menuItem.findMany({
-        where: {
-          restaurantId,
-          slug: { in: categoryLinks.map((link) => link.slug) },
-        },
-        select: { id: true, slug: true },
-      });
-      const itemIdsBySlug = new Map(items.map((item) => [item.slug, item.id]));
-      await tx.menuItemCategory.createMany({
-        data: categoryLinks.flatMap((link) => {
-          const menuItemId = itemIdsBySlug.get(link.slug);
-          if (!menuItemId) return [];
-          return link.categoryIds.map((menuCategoryId, sortOrder) => ({
-            menuItemId,
-            menuCategoryId,
-            sortOrder,
-          }));
-        }),
-        skipDuplicates: true,
-      });
-      const menuItemCuisineRows = cuisineLinks.flatMap((link) => {
-        const menuItemId = itemIdsBySlug.get(link.slug);
-        if (!menuItemId) return [];
-        return link.cuisineIds.map((cuisineId, sortOrder) => ({
-          menuItemId,
-          cuisineId,
-          sortOrder,
-        }));
-      });
-      if (menuItemCuisineRows.length) {
-        await tx.menuItemCuisine.createMany({
-          data: menuItemCuisineRows,
-          skipDuplicates: true,
-        });
-      }
-      return created;
-    });
+    const result = await this.itemRepository.createManyWithLinks(
+      restaurantId,
+      payload,
+      categoryLinks,
+      cuisineLinks,
+    );
 
     return {
       data: { count: result.count },
@@ -329,11 +294,11 @@ export class MenuItemService {
       user,
       query.restaurantId,
     );
-    const { items, total } = await this.itemRepository.list(
-      restaurantId,
-      query,
-    );
     const branchId = this.resolvePricingBranchId(user, query.branchId);
+    const { items, total } = await this.itemRepository.list(restaurantId, {
+      ...query,
+      branchId,
+    });
     const [rawPromotions, rawHappyHours] = restaurantId
       ? await Promise.all([
           this.couponsService?.getActiveAutoApplyPromotions(
@@ -420,7 +385,7 @@ export class MenuItemService {
     );
     await this.assertUniqueFields(item.restaurantId, { sku }, id);
 
-    const data = await this.prisma.$transaction(async (tx) => {
+    const data = await this.itemRepository.transaction(async (tx) => {
       const updated = await this.itemRepository.update(
         id,
         {
@@ -587,10 +552,7 @@ export class MenuItemService {
       return requested;
     }
 
-    return user.role === UserRoleEnum.BRANCH_ADMIN ||
-      user.role === UserRoleEnum.CUSTOMER
-      ? user.bid
-      : undefined;
+    return user.bid;
   }
 
   private resolveBestScopedHappyHour(
@@ -1096,32 +1058,7 @@ export class MenuItemService {
     id: string,
     dto: DuplicateMenuItemDto,
   ) {
-    const item = await this.prisma.menuItem.findUnique({
-      where: { id },
-      include: {
-        modifierLinks: {
-          orderBy: [{ sortOrder: 'asc' }],
-          include: {
-            modifierGroup: {
-              include: {
-                modifierLinks: {
-                  orderBy: [{ sortOrder: 'asc' }],
-                  select: {
-                    modifierId: true,
-                    sortOrder: true,
-                  },
-                },
-              },
-            },
-          },
-        },
-        modifierPriceOverrides: true,
-        variationPriceOverrides: {
-          include: { variation: true },
-        },
-        variationModifierPriceOverrides: true,
-      },
-    });
+    const item = await this.itemRepository.findForDuplicate(id);
 
     if (!item || item.deletedAt) {
       throw new NotFoundException('Menu item not found');
@@ -1138,7 +1075,7 @@ export class MenuItemService {
       dto.sku !== undefined ? this.resolveOptionalString(dto.sku) : undefined;
     await this.assertUniqueFields(item.restaurantId, { sku });
 
-    const created = await this.prisma.$transaction(async (tx) => {
+    const created = await this.itemRepository.transaction(async (tx) => {
       const sortOrder = await this.itemRepository.getNextRestaurantSortOrder(
         item.restaurantId,
         tx,
@@ -1230,10 +1167,7 @@ export class MenuItemService {
     }
 
     if (dto.menuId) {
-      const menu = await this.prisma.restaurantMenu.findUnique({
-        where: { id: dto.menuId },
-        select: { id: true, restaurantId: true, deletedAt: true },
-      });
+      const menu = await this.itemRepository.findMenuForReorder(dto.menuId);
 
       if (!menu || menu.deletedAt) {
         throw new NotFoundException('Restaurant menu not found');
@@ -1244,56 +1178,20 @@ export class MenuItemService {
       const requestedOrder = [...dto.items]
         .sort((a, b) => a.sortOrder - b.sortOrder)
         .map((item) => item.id);
-      const requestedIdSet = new Set(requestedOrder);
-      await this.prisma.$transaction(
-        async (tx) => {
-          const allLinks = await tx.restaurantMenuItem.findMany({
-            where: { restaurantMenuId: dto.menuId },
-            orderBy: [{ sortOrder: 'asc' }, { id: 'asc' }],
-            select: { id: true, menuItemId: true },
-            take: MAX_MENU_REORDER_ITEMS + 1,
-          });
-          if (allLinks.length > MAX_MENU_REORDER_ITEMS) {
-            throw new BadRequestException(
-              `Menu reorder scope cannot exceed ${MAX_MENU_REORDER_ITEMS} items`,
-            );
-          }
-
-          const linkByMenuItemId = new Map(
-            allLinks.map((link) => [link.menuItemId, link]),
-          );
-          if (requestedOrder.some((id) => !linkByMenuItemId.has(id))) {
-            throw new BadRequestException(
-              'All items must be attached to the menu',
-            );
-          }
-
-          let requestedIndex = 0;
-          const completeLinks = allLinks.map((link) =>
-            requestedIdSet.has(link.menuItemId)
-              ? {
-                  ...link,
-                  menuItemId: requestedOrder[requestedIndex++],
-                }
-              : link,
-          );
-
-          for (const [sortOrder, entry] of completeLinks.entries()) {
-            await tx.restaurantMenuItem.update({
-              where: {
-                id: linkByMenuItemId.get(entry.menuItemId)?.id ?? entry.id,
-              },
-              data: { sortOrder },
-            });
-          }
-        },
-        { maxWait: 5_000, timeout: 30_000 },
+      const result = await this.itemRepository.reorderMenuItems(
+        dto.menuId,
+        requestedOrder,
       );
+      if (result === 'TOO_LARGE') {
+        throw new BadRequestException(
+          `Menu reorder scope cannot exceed ${MAX_MENU_REORDER_ITEMS} items`,
+        );
+      }
+      if (result === 'INVALID') {
+        throw new BadRequestException('All items must be attached to the menu');
+      }
     } else {
-      const items = await this.prisma.menuItem.findMany({
-        where: { id: { in: ids }, deletedAt: null },
-        select: { id: true, restaurantId: true },
-      });
+      const items = await this.itemRepository.findActiveItemsForReorder(ids);
 
       if (items.length !== ids.length) {
         throw new BadRequestException('One or more menu items were not found');
@@ -1339,10 +1237,7 @@ export class MenuItemService {
 
   async reorderOne(user: AuthUserContext, id: string, dto: ReorderMenuItemDto) {
     if (dto.menuId) {
-      const menu = await this.prisma.restaurantMenu.findUnique({
-        where: { id: dto.menuId },
-        select: { id: true, restaurantId: true, deletedAt: true },
-      });
+      const menu = await this.itemRepository.findMenuForReorder(dto.menuId);
 
       if (!menu || menu.deletedAt) {
         throw new NotFoundException('Restaurant menu not found');
@@ -1350,25 +1245,16 @@ export class MenuItemService {
 
       await this.ensureCanAccessRestaurant(user, menu.restaurantId, 'write');
 
-      const link = await this.prisma.restaurantMenuItem.findUnique({
-        where: {
-          restaurantMenuId_menuItemId: {
-            restaurantMenuId: dto.menuId,
-            menuItemId: id,
-          },
-        },
-        select: { id: true },
-      });
+      const link = await this.itemRepository.findMenuItemLink(dto.menuId, id);
 
       if (!link) {
         throw new BadRequestException('Item must be attached to the menu');
       }
 
-      const data = await this.prisma.restaurantMenuItem.update({
-        where: { id: link.id },
-        data: { sortOrder: dto.sortOrder },
-        select: { menuItemId: true, restaurantMenuId: true, sortOrder: true },
-      });
+      const data = await this.itemRepository.reorderMenuItemLink(
+        link.id,
+        dto.sortOrder,
+      );
 
       return {
         data,
@@ -1376,10 +1262,7 @@ export class MenuItemService {
       };
     }
 
-    const item = await this.prisma.menuItem.findUnique({
-      where: { id },
-      select: { id: true, restaurantId: true, deletedAt: true },
-    });
+    const item = await this.itemRepository.findForReorder(id);
 
     if (!item || item.deletedAt) {
       throw new NotFoundException('Menu item not found');
@@ -1387,11 +1270,7 @@ export class MenuItemService {
 
     await this.ensureCanAccessRestaurant(user, item.restaurantId, 'write');
 
-    const data = await this.prisma.menuItem.update({
-      where: { id },
-      data: { sortOrder: dto.sortOrder },
-      select: { id: true, sortOrder: true },
-    });
+    const data = await this.itemRepository.reorderOne(id, dto.sortOrder);
 
     return {
       data,
@@ -1409,7 +1288,7 @@ export class MenuItemService {
 
     const orderItemsCount = await this.itemRepository.countOrderItems(id);
 
-    const data = await this.prisma.$transaction(async (tx) => {
+    const data = await this.itemRepository.transaction(async (tx) => {
       await this.cleanupMenuItemReferences(id, tx);
 
       if (orderItemsCount > 0) {
@@ -1489,6 +1368,17 @@ export class MenuItemService {
     user: AuthUserContext,
     requestedRestaurantId?: string,
   ): Promise<string | undefined> {
+    if (user.accountType === StaffAccountType.POS_PRINTER) {
+      if (
+        !user.rid ||
+        (requestedRestaurantId && requestedRestaurantId !== user.rid)
+      ) {
+        throw new ForbiddenException(
+          'POS printer accounts can only list their assigned restaurant',
+        );
+      }
+      return user.rid;
+    }
     if (
       typeof this.staffMenuAccessService?.isStaff === 'function' &&
       this.staffMenuAccessService.isStaff(user)
@@ -1576,10 +1466,10 @@ export class MenuItemService {
     tenantId: string,
     restaurantId: string,
   ) {
-    const restaurant = await this.prisma.restaurant.findFirst({
-      where: { id: restaurantId, tenantId, deletedAt: null },
-      select: { id: true },
-    });
+    const restaurant = await this.itemRepository.restaurantBelongsToTenant(
+      restaurantId,
+      tenantId,
+    );
 
     if (!restaurant) {
       throw new ForbiddenException(
@@ -1682,7 +1572,7 @@ export class MenuItemService {
     tx: Prisma.TransactionClient,
   ) {
     for (const link of links) {
-      await tx.menuItemModifierGroup.create({
+      await this.itemRepository.createModifierGroupLink(tx, {
         data: {
           menuItemId,
           modifierGroupId: link.modifierGroup.id,
@@ -1723,10 +1613,10 @@ export class MenuItemService {
     restaurantId: string,
     categoryIds: string[],
   ) {
-    const categories = await this.prisma.menuCategory.findMany({
-      where: { id: { in: categoryIds }, restaurantId, deletedAt: null },
-      select: { id: true },
-    });
+    const categories = await this.itemRepository.findActiveCategories(
+      restaurantId,
+      categoryIds,
+    );
 
     if (categories.length !== categoryIds.length) {
       throw new BadRequestException('Category not found in restaurant');
@@ -1745,10 +1635,7 @@ export class MenuItemService {
       return;
     }
 
-    const cuisines = await this.prisma.cuisine.findMany({
-      where: { id: { in: cuisineIds }, deletedAt: null },
-      select: { id: true },
-    });
+    const cuisines = await this.itemRepository.findActiveCuisines(cuisineIds);
 
     if (cuisines.length !== cuisineIds.length) {
       throw new BadRequestException('Cuisine not found');
@@ -1768,13 +1655,10 @@ export class MenuItemService {
     }
 
     const modifierIds = [...new Set(overrides.map((item) => item.modifierId))];
-    const count = await this.prisma.modifier.count({
-      where: {
-        id: { in: modifierIds },
-        deletedAt: null,
-        restaurantId,
-      },
-    });
+    const count = await this.itemRepository.countActiveModifiers(
+      restaurantId,
+      modifierIds,
+    );
 
     if (count !== modifierIds.length) {
       throw new BadRequestException(
@@ -1813,7 +1697,7 @@ export class MenuItemService {
   ) {
     this.assertUniqueModifierOverrides(overrides);
 
-    await tx.menuItemModifierPriceOverride.deleteMany({
+    await this.itemRepository.deleteModifierOverrides(tx, {
       where: { menuItemId },
     });
 
@@ -1821,7 +1705,7 @@ export class MenuItemService {
       return;
     }
 
-    await tx.menuItemModifierPriceOverride.createMany({
+    await this.itemRepository.createModifierOverrides(tx, {
       data: overrides.map((item) => ({
         menuItemId,
         modifierId: item.modifierId,
@@ -1836,8 +1720,10 @@ export class MenuItemService {
     categoryIds: string[],
     tx: Prisma.TransactionClient,
   ) {
-    await tx.menuItemCategory.deleteMany({ where: { menuItemId } });
-    await tx.menuItemCategory.createMany({
+    await this.itemRepository.deleteCategoryLinks(tx, {
+      where: { menuItemId },
+    });
+    await this.itemRepository.createCategoryLinks(tx, {
       data: categoryIds.map((menuCategoryId, sortOrder) => ({
         menuItemId,
         menuCategoryId,
@@ -1852,13 +1738,13 @@ export class MenuItemService {
     cuisineIds: string[],
     tx: Prisma.TransactionClient,
   ) {
-    await tx.menuItemCuisine.deleteMany({ where: { menuItemId } });
+    await this.itemRepository.deleteCuisineLinks(tx, { where: { menuItemId } });
 
     if (!cuisineIds.length) {
       return;
     }
 
-    await tx.menuItemCuisine.createMany({
+    await this.itemRepository.createCuisineLinks(tx, {
       data: cuisineIds.map((cuisineId, sortOrder) => ({
         menuItemId,
         cuisineId,
@@ -1905,7 +1791,7 @@ export class MenuItemService {
     }
 
     const variations = overrideMap.size
-      ? await tx.menuItemVariation.findMany({
+      ? await this.itemRepository.findVariations(tx, {
           where: {
             id: { in: [...overrideMap.keys()] },
             restaurantId,
@@ -1921,10 +1807,10 @@ export class MenuItemService {
       );
     }
 
-    await tx.menuItemVariationPriceOverride.deleteMany({
+    await this.itemRepository.deleteVariationOverrides(tx, {
       where: { menuItemId },
     });
-    await tx.menuVariationModifierPriceOverride.deleteMany({
+    await this.itemRepository.deleteVariationModifierOverrides(tx, {
       where: { menuItemId },
     });
 
@@ -1932,7 +1818,7 @@ export class MenuItemService {
       return;
     }
 
-    await tx.menuItemVariationPriceOverride.createMany({
+    await this.itemRepository.createVariationOverrides(tx, {
       data: overrides.map((override) => ({
         menuItemId,
         variationId: override.variationId,
@@ -1962,7 +1848,7 @@ export class MenuItemService {
       return;
     }
 
-    await tx.menuVariationModifierPriceOverride.createMany({
+    await this.itemRepository.createVariationModifierOverrides(tx, {
       data: modifierPriceOverrides,
     });
   }
@@ -2056,13 +1942,10 @@ export class MenuItemService {
   }
 
   private async assertProductLabelNotInUse(tenantId: string, value: string) {
-    const count = await this.prisma.menuItem.count({
-      where: {
-        restaurant: { tenantId },
-        deletedAt: null,
-        dietaryFlags: { array_contains: [value] },
-      },
-    });
+    const count = await this.itemRepository.countItemsUsingProductLabel(
+      tenantId,
+      value,
+    );
 
     if (count > 0) {
       throw new BadRequestException(
@@ -2084,10 +1967,10 @@ export class MenuItemService {
   }
 
   private async getProductLabelsForRestaurant(restaurantId: string) {
-    const restaurant = await this.prisma.restaurant.findFirst({
-      where: { id: restaurantId, deletedAt: null },
-      select: { tenant: { select: { settings: true } } },
-    });
+    const restaurant =
+      await this.itemRepository.findRestaurantProductLabelSettings(
+        restaurantId,
+      );
 
     if (!restaurant) {
       throw new NotFoundException('Restaurant not found');
@@ -2104,16 +1987,9 @@ export class MenuItemService {
   }
 
   private async getGlobalProductLabels() {
-    const settings = await this.prisma.globalSetting.upsert({
-      where: { scopeKey: 'GLOBAL' },
-      update: {},
-      create: {
-        scopeKey: 'GLOBAL',
-        productLabels:
-          DEFAULT_MENU_ITEM_LABELS as unknown as Prisma.InputJsonValue,
-      },
-      select: { productLabels: true },
-    });
+    const settings = await this.itemRepository.upsertGlobalProductLabels(
+      DEFAULT_MENU_ITEM_LABELS as unknown as Prisma.InputJsonValue,
+    );
 
     const labels = this.readProductLabels(settings.productLabels);
     return labels.length ? labels : DEFAULT_MENU_ITEM_LABELS;
@@ -2147,10 +2023,10 @@ export class MenuItemService {
     labels: Array<{ value: string; label: string }>,
   ) {
     settings.productLabels = labels as unknown as Prisma.JsonValue;
-    await this.prisma.tenant.update({
-      where: { id: tenantId },
-      data: { settings: settings as Prisma.InputJsonValue },
-    });
+    await this.itemRepository.updateTenantSettings(
+      tenantId,
+      settings as Prisma.InputJsonValue,
+    );
   }
 
   private readProductLabels(input: unknown) {
@@ -2242,10 +2118,8 @@ export class MenuItemService {
               requestedRestaurantId,
             );
 
-      const restaurant = await this.prisma.restaurant.findFirst({
-        where: { id: restaurantId, deletedAt: null },
-        select: { tenantId: true, tenant: { select: { settings: true } } },
-      });
+      const restaurant =
+        await this.itemRepository.findRestaurantTenantSettings(restaurantId);
 
       if (!restaurant) {
         throw new NotFoundException('Restaurant not found');
@@ -2266,10 +2140,9 @@ export class MenuItemService {
         await this.assertRestaurantInTenant(user.tid, requestedRestaurantId);
       }
 
-      const tenant = await this.prisma.tenant.findFirst({
-        where: { id: user.tid, deletedAt: null },
-        select: { settings: true },
-      });
+      const tenant = await this.itemRepository.findActiveTenantSettings(
+        user.tid,
+      );
 
       if (!tenant) {
         throw new NotFoundException('Tenant not found');
@@ -2286,10 +2159,9 @@ export class MenuItemService {
         throw new BadRequestException('restaurantId is required');
       }
 
-      const restaurant = await this.prisma.restaurant.findFirst({
-        where: { id: requestedRestaurantId, deletedAt: null },
-        select: { tenantId: true, tenant: { select: { settings: true } } },
-      });
+      const restaurant = await this.itemRepository.findRestaurantTenantSettings(
+        requestedRestaurantId,
+      );
 
       if (!restaurant) {
         throw new NotFoundException('Restaurant not found');
@@ -2305,10 +2177,9 @@ export class MenuItemService {
       throw new ForbiddenException('Restaurant context is required');
     }
 
-    const restaurant = await this.prisma.restaurant.findFirst({
-      where: { id: user.rid, deletedAt: null },
-      select: { tenantId: true, tenant: { select: { settings: true } } },
-    });
+    const restaurant = await this.itemRepository.findRestaurantTenantSettings(
+      user.rid,
+    );
 
     if (!restaurant) {
       throw new NotFoundException('Restaurant not found');
@@ -2332,20 +2203,17 @@ export class MenuItemService {
     customerApp.allergenAdditiveTemplates = templates;
     settings.customerApp = customerApp;
 
-    await this.prisma.tenant.update({
-      where: { id: tenantId },
-      data: { settings: settings as Prisma.InputJsonValue },
-    });
+    await this.itemRepository.updateTenantSettings(
+      tenantId,
+      settings as Prisma.InputJsonValue,
+    );
   }
 
   private async assertAllergenCodeNotInUse(tenantId: string, code: string) {
-    const count = await this.prisma.menuItem.count({
-      where: {
-        restaurant: { tenantId },
-        deletedAt: null,
-        allergenFlags: { array_contains: [code] },
-      },
-    });
+    const count = await this.itemRepository.countItemsUsingAllergenCode(
+      tenantId,
+      code,
+    );
 
     if (count > 0) {
       throw new BadRequestException(
@@ -2690,10 +2558,7 @@ export class MenuItemService {
   }
 
   private async findActiveTaxType(code: string) {
-    const settings = await this.prisma.globalSetting.findUnique({
-      where: { scopeKey: 'GLOBAL' },
-      select: { taxTypes: true, globalTaxPercentage: true },
-    });
+    const settings = await this.itemRepository.findGlobalTaxSettings();
     const taxTypes = this.extractTaxTypes(
       settings?.taxTypes,
       settings?.globalTaxPercentage,
@@ -2705,10 +2570,7 @@ export class MenuItemService {
   }
 
   async getTaxTypes() {
-    const settings = await this.prisma.globalSetting.findUnique({
-      where: { scopeKey: 'GLOBAL' },
-      select: { taxTypes: true, globalTaxPercentage: true },
-    });
+    const settings = await this.itemRepository.findGlobalTaxSettings();
     const taxTypes = this.extractTaxTypes(
       settings?.taxTypes,
       settings?.globalTaxPercentage,

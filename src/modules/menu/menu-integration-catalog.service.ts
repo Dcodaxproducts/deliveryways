@@ -28,6 +28,25 @@ export class MenuIntegrationCatalogService implements MenuIntegrationCatalogPort
     return {
       items: [
         ...items.flatMap((item) => {
+          const branchPrices = new Map(
+            item.branchVariationOverrides.map((override) => [
+              override.variationId,
+              override.priceOverride,
+            ]),
+          );
+          const branchAvailability = new Map(
+            (item.branchVariationAvailabilityOverrides ?? []).map(
+              (override) => [override.variationId, override.isAvailable],
+            ),
+          );
+          const variations = item.variationPriceOverrides.length
+            ? item.variationPriceOverrides.map((override) => ({
+                ...override.variation,
+                price: override.price,
+              }))
+            : item.category.variationLinks.length
+              ? item.category.variationLinks.map((link) => link.variation)
+              : item.category.variations;
           const basePrice =
             item.branchOverrides[0]?.priceOverride ?? item.basePrice;
           const base: MenuIntegrationItemOption = {
@@ -42,15 +61,22 @@ export class MenuIntegrationCatalogService implements MenuIntegrationCatalogPort
 
           return [
             base,
-            ...item.variationPriceOverrides.map((override) => ({
-              key: `item:${item.id}:variation:${override.variation.id}`,
-              menuItemId: item.id,
-              menuItemName: item.name,
-              variationId: override.variation.id,
-              variationName: override.variation.name,
-              sku: override.variation.sku ?? item.sku,
-              price: override.price.toNumber(),
-            })),
+            ...variations.flatMap((variation) => {
+              if (branchAvailability.get(variation.id) === false) return [];
+              return [
+                {
+                  key: `item:${item.id}:variation:${variation.id}`,
+                  menuItemId: item.id,
+                  menuItemName: item.name,
+                  variationId: variation.id,
+                  variationName: variation.name,
+                  sku: variation.sku ?? item.sku,
+                  price: (
+                    branchPrices.get(variation.id) ?? variation.price
+                  ).toNumber(),
+                },
+              ];
+            }),
           ];
         }),
         ...deals.map((deal) =>

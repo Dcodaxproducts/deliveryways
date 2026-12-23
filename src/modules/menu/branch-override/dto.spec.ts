@@ -12,6 +12,7 @@ describe('branch price DTOs', () => {
       const dto = plainToInstance(ReplaceBranchMenuItemPricesDto, {
         expectedRevision: 0,
         basePriceOverride: price,
+        isAvailable: true,
         variationOverrides: [],
       });
       await expect(validate(dto)).resolves.toHaveLength(0);
@@ -24,6 +25,7 @@ describe('branch price DTOs', () => {
       const dto = plainToInstance(ReplaceBranchMenuItemPricesDto, {
         expectedRevision: 0,
         basePriceOverride: price,
+        isAvailable: true,
         variationOverrides: [],
       });
       expect(await validate(dto)).not.toHaveLength(0);
@@ -37,13 +39,35 @@ describe('branch price DTOs', () => {
     expect(await validate(invalid)).not.toHaveLength(0);
   });
 
+  it('accepts the legacy price-only payload without availability fields', async () => {
+    const dto = plainToInstance(ReplaceBranchMenuItemPricesDto, {
+      expectedRevision: 2,
+      basePriceOverride: '10.00',
+      variationOverrides: [
+        { variationId: 'variation-1', priceOverride: '3.00' },
+      ],
+    });
+    await expect(validate(dto)).resolves.toHaveLength(0);
+    expect(dto.itemAvailabilityOverride).toBeUndefined();
+    expect(dto.variationOverrides[0].availabilityOverride).toBeUndefined();
+  });
+
   it('rejects duplicate variation identifiers', async () => {
     const dto = plainToInstance(ReplaceBranchMenuItemPricesDto, {
       expectedRevision: 0,
       basePriceOverride: null,
+      isAvailable: true,
       variationOverrides: [
-        { variationId: 'variation-1', priceOverride: '2.00' },
-        { variationId: 'variation-1', priceOverride: null },
+        {
+          variationId: 'variation-1',
+          priceOverride: '2.00',
+          isAvailable: true,
+        },
+        {
+          variationId: 'variation-1',
+          priceOverride: null,
+          isAvailable: false,
+        },
       ],
     });
     expect(await validate(dto)).not.toHaveLength(0);

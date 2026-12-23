@@ -16,7 +16,6 @@ import {
 import { AuthUserContext } from '../../common/decorators';
 import { UserRoleEnum } from '../../common/enums';
 import { buildPaginationMeta } from '../../common/utils';
-import { PrismaService } from '../../database';
 import {
   AssignChatThreadDto,
   CreateChatMessageDto,
@@ -48,7 +47,7 @@ export type ChatRealtimeEventPayload =
 @Injectable()
 export class ChatService {
   constructor(
-    private readonly prisma: PrismaService,
+    private readonly persistenceRepository: ChatRepository,
     private readonly chatRepository: ChatRepository,
     private readonly chatRealtimeService: ChatRealtimeService,
     private readonly storageService?: StorageService,
@@ -86,7 +85,7 @@ export class ChatService {
     }
 
     const now = new Date();
-    const data = await this.prisma.$transaction(async (tx) => {
+    const data = await this.persistenceRepository.$transaction(async (tx) => {
       const thread = await this.chatRepository.createThread(
         {
           tenant: { connect: { id: context.tenantId } },
@@ -189,7 +188,7 @@ export class ChatService {
         ? ChatThreadStatus.OPEN
         : ChatThreadStatus.IN_PROGRESS;
 
-    await this.prisma.$transaction(async (tx) => {
+    await this.persistenceRepository.$transaction(async (tx) => {
       await this.chatRepository.createMessage(
         this.buildMessageCreateInput(user, id, body),
         tx,
@@ -423,18 +422,10 @@ export class ChatService {
     user: AuthUserContext,
     orderId: string,
   ): Promise<{ tenantId: string; restaurantId: string; branchId: string }> {
-    const order = await this.prisma.order.findFirst({
-      where: {
-        id: orderId,
-        customerId: user.uid,
-      },
-      select: {
-        id: true,
-        tenantId: true,
-        restaurantId: true,
-        branchId: true,
-      },
-    });
+    const order = await this.chatRepository.findCustomerOrder(
+      orderId,
+      user.uid,
+    );
 
     if (!order) {
       throw new BadRequestException('Order not found for this customer');
@@ -454,17 +445,7 @@ export class ChatService {
   }
 
   async ensureDeliveryThreadForOrder(orderId: string, deliverymanId: string) {
-    const order = await this.prisma.order.findFirst({
-      where: { id: orderId },
-      select: {
-        id: true,
-        tenantId: true,
-        restaurantId: true,
-        branchId: true,
-        customerId: true,
-        deliverymanId: true,
-      },
-    });
+    const order = await this.chatRepository.findCustomerOrder(orderId);
 
     if (!order) {
       throw new NotFoundException('Order not found');
@@ -563,17 +544,11 @@ export class ChatService {
       };
     }
 
-    const branch = await this.prisma.branch.findFirst({
-      where: {
-        id: requestedBranchId,
-        restaurantId: user.rid,
-        tenantId: user.tid,
-        deletedAt: null,
-      },
-      select: {
-        id: true,
-      },
-    });
+    const branch = await this.chatRepository.findBranchInRestaurant(
+      requestedBranchId,
+      user.rid,
+      user.tid,
+    );
 
     if (!branch) {
       throw new BadRequestException('Branch not found for this restaurant');
@@ -799,19 +774,8 @@ export class ChatService {
     thread: { tenantId: string; restaurantId: string; branchId: string | null },
     assignedStaffUserId: string,
   ) {
-    const staff = await this.prisma.staffUser.findFirst({
-      where: {
-        id: assignedStaffUserId,
-        deletedAt: null,
-        isActive: true,
-      },
-      select: {
-        id: true,
-        tenantId: true,
-        restaurantId: true,
-        branchId: true,
-      },
-    });
+    const staff =
+      await this.chatRepository.findAssignableStaff(assignedStaffUserId);
 
     if (!staff) {
       throw new BadRequestException('Staff account not found');
@@ -844,24 +808,7 @@ export class ChatService {
     user: AuthUserContext,
     operation: StaffPermissionOperation,
   ) {
-    const staff = await this.prisma.staffUser.findFirst({
-      where: {
-        id: user.uid,
-        deletedAt: null,
-        isActive: true,
-      },
-      select: {
-        id: true,
-        staffRole: {
-          select: {
-            id: true,
-            isActive: true,
-            deletedAt: true,
-            permissions: true,
-          },
-        },
-      },
-    });
+    const staff = await this.chatRepository.findStaffPermissions(user.uid);
 
     if (
       !staff ||
@@ -926,16 +873,10 @@ export class ChatService {
     tenantId: string,
     restaurantId: string,
   ) {
-    const restaurant = await this.prisma.restaurant.findFirst({
-      where: {
-        id: restaurantId,
-        tenantId,
-        deletedAt: null,
-      },
-      select: {
-        id: true,
-      },
-    });
+    const restaurant = await this.chatRepository.findRestaurantInTenant(
+      restaurantId,
+      tenantId,
+    );
 
     if (!restaurant) {
       throw new ForbiddenException(

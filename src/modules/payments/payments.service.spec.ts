@@ -212,6 +212,7 @@ describe('PaymentsService', () => {
         update: jest.fn(),
         findUnique: jest.fn(),
       },
+      listRestaurantPayoutRequests: jest.fn().mockResolvedValue([[], 0]),
       $transaction: jest.fn((input: unknown) => {
         if (Array.isArray(input)) {
           return Promise.all(input);
@@ -221,6 +222,9 @@ describe('PaymentsService', () => {
           (input as (tx: unknown) => unknown)(transactionTx),
         );
       }),
+      transaction: jest.fn((input: unknown) =>
+        Promise.resolve((input as (tx: unknown) => unknown)(transactionTx)),
+      ),
     };
     paymentsRepository.lockOrderForPaymentAttempt.mockImplementation(
       () =>
@@ -4335,16 +4339,13 @@ describe('PaymentsService', () => {
     );
   });
 
-  it('uses the payout request ID as a descending tie-breaker for equal timestamps', async () => {
+  it('delegates bounded payout request pagination to the repository', async () => {
     const { service, prisma } = makeService();
     prisma.restaurant.findFirst.mockResolvedValue({
       id: 'restaurant-1',
       tenantId: 'tenant-1',
       settings: {},
     });
-    prisma.restaurantPayoutRequest.findMany.mockResolvedValue([]);
-    prisma.restaurantPayoutRequest.count.mockResolvedValue(0);
-
     await service.listRestaurantPayoutRequests(
       {
         uid: 'admin-1',
@@ -4355,12 +4356,10 @@ describe('PaymentsService', () => {
       { page: 2, limit: 10 } as never,
     );
 
-    expect(prisma.restaurantPayoutRequest.findMany).toHaveBeenCalledWith(
-      expect.objectContaining({
-        skip: 10,
-        take: 10,
-        orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
-      }),
+    expect(prisma.listRestaurantPayoutRequests).toHaveBeenCalledWith(
+      { restaurantId: 'restaurant-1' },
+      2,
+      10,
     );
   });
 

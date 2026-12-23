@@ -12,6 +12,14 @@ export class RecipeRepository {
     return tx ?? this.prisma;
   }
 
+  findMenuItem(id: string) {
+    return this.prisma.menuItem.findUnique({ where: { id } });
+  }
+
+  findInventoryItem(id: string) {
+    return this.prisma.inventoryItem.findUnique({ where: { id } });
+  }
+
   async upsert(
     menuItemId: string,
     inventoryItemId: string,

@@ -8,29 +8,23 @@ import { Prisma } from '@prisma/client';
 import { AuthUserContext } from '../../../common/decorators';
 import { UserRoleEnum } from '../../../common/enums';
 import { buildPaginationMeta } from '../../../common/utils';
-import { PrismaService } from '../../../database';
 import { CreateRecipeDto, ListRecipesDto } from './dto';
 import { RecipeRepository } from './recipe.repository';
 
 @Injectable()
 export class RecipeService {
-  constructor(
-    private readonly recipeRepository: RecipeRepository,
-    private readonly prisma: PrismaService,
-  ) {}
+  constructor(private readonly recipeRepository: RecipeRepository) {}
 
   async create(user: AuthUserContext, dto: CreateRecipeDto) {
-    const menuItem = await this.prisma.menuItem.findUnique({
-      where: { id: dto.menuItemId },
-    });
+    const menuItem = await this.recipeRepository.findMenuItem(dto.menuItemId);
 
     if (!menuItem || menuItem.deletedAt) {
       throw new NotFoundException('Menu item not found');
     }
 
-    const invItem = await this.prisma.inventoryItem.findUnique({
-      where: { id: dto.inventoryItemId },
-    });
+    const invItem = await this.recipeRepository.findInventoryItem(
+      dto.inventoryItemId,
+    );
 
     if (!invItem || invItem.deletedAt) {
       throw new NotFoundException('Inventory item not found');
@@ -65,9 +59,7 @@ export class RecipeService {
     }
 
     if (query.menuItemId) {
-      const item = await this.prisma.menuItem.findUnique({
-        where: { id: query.menuItemId },
-      });
+      const item = await this.recipeRepository.findMenuItem(query.menuItemId);
 
       if (!item || item.deletedAt) {
         throw new NotFoundException('Menu item not found');
@@ -77,9 +69,9 @@ export class RecipeService {
     }
 
     if (query.inventoryItemId) {
-      const invItem = await this.prisma.inventoryItem.findUnique({
-        where: { id: query.inventoryItemId },
-      });
+      const invItem = await this.recipeRepository.findInventoryItem(
+        query.inventoryItemId,
+      );
 
       if (!invItem || invItem.deletedAt) {
         throw new NotFoundException('Inventory item not found');
@@ -103,9 +95,9 @@ export class RecipeService {
       throw new NotFoundException('Recipe mapping not found');
     }
 
-    const menuItem = await this.prisma.menuItem.findUnique({
-      where: { id: recipe.menuItemId },
-    });
+    const menuItem = await this.recipeRepository.findMenuItem(
+      recipe.menuItemId,
+    );
 
     if (menuItem) {
       this.ensureWriteAccess(user, menuItem.restaurantId);

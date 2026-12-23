@@ -12,6 +12,66 @@ export class ChatRepository {
     return tx ?? this.prisma;
   }
 
+  transaction<T>(work: (tx: PrismaTx) => Promise<T>): Promise<T> {
+    return this.prisma.$transaction(work);
+  }
+
+  $transaction<T>(work: (tx: PrismaTx) => Promise<T>): Promise<T> {
+    return this.prisma.$transaction(work);
+  }
+
+  findCustomerOrder(orderId: string, customerId?: string) {
+    return this.prisma.order.findFirst({
+      where: { id: orderId, ...(customerId ? { customerId } : {}) },
+      select: {
+        id: true,
+        tenantId: true,
+        restaurantId: true,
+        branchId: true,
+        customerId: true,
+        deliverymanId: true,
+      },
+    });
+  }
+
+  findBranchInRestaurant(id: string, restaurantId: string, tenantId: string) {
+    return this.prisma.branch.findFirst({
+      where: { id, restaurantId, tenantId, deletedAt: null },
+      select: { id: true },
+    });
+  }
+
+  findAssignableStaff(id: string) {
+    return this.prisma.staffUser.findFirst({
+      where: { id, deletedAt: null, isActive: true },
+      select: { id: true, tenantId: true, restaurantId: true, branchId: true },
+    });
+  }
+
+  findStaffPermissions(id: string) {
+    return this.prisma.staffUser.findFirst({
+      where: { id, deletedAt: null, isActive: true },
+      select: {
+        id: true,
+        staffRole: {
+          select: {
+            id: true,
+            isActive: true,
+            deletedAt: true,
+            permissions: true,
+          },
+        },
+      },
+    });
+  }
+
+  findRestaurantInTenant(id: string, tenantId: string) {
+    return this.prisma.restaurant.findFirst({
+      where: { id, tenantId, deletedAt: null },
+      select: { id: true },
+    });
+  }
+
   readonly threadInclude = {
     customer: {
       select: {

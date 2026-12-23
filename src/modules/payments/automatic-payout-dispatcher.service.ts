@@ -14,7 +14,7 @@ import {
   RestaurantWalletTransactionType,
 } from '@prisma/client';
 import { createHash, randomUUID } from 'node:crypto';
-import { PrismaService } from '../../database';
+import { PaymentsRepository } from './payments.repository';
 import { GlobalSettingsService } from '../global-settings/global-settings.service';
 import {
   PaypalPayoutEnvironment,
@@ -60,7 +60,7 @@ export class AutomaticPayoutDispatcherService {
   private readonly maxAttempts = 8;
 
   constructor(
-    private readonly prisma: PrismaService,
+    private readonly db: PaymentsRepository,
     private readonly globalSettingsService: GlobalSettingsService,
     private readonly payoutCredentialsService: PayoutCredentialsService,
     private readonly stripePaymentsService: StripePaymentsService,
@@ -70,7 +70,7 @@ export class AutomaticPayoutDispatcherService {
   @Cron('7 * * * *')
   async dispatchDuePayouts(now = new Date(), take = 50) {
     await this.recoverExpiredClaims(now, take);
-    const due = await this.prisma.automaticPayoutTransfer.findMany({
+    const due = await this.db.automaticPayoutTransfer.findMany({
       where: {
         state: {
           in: [
@@ -103,12 +103,12 @@ export class AutomaticPayoutDispatcherService {
 
   async executeManualPayout(input: ManualPayoutInput) {
     const providerKey = this.manualProviderKey(input);
-    let transfer = await this.prisma.automaticPayoutTransfer.findUnique({
+    let transfer = await this.db.automaticPayoutTransfer.findUnique({
       where: { idempotencyKey: providerKey },
     });
     if (!transfer) {
       try {
-        transfer = await this.prisma.automaticPayoutTransfer.create({
+        transfer = await this.db.automaticPayoutTransfer.create({
           data: {
             tenantId: input.tenantId,
             restaurantId: input.restaurantId,
@@ -122,7 +122,7 @@ export class AutomaticPayoutDispatcherService {
         });
       } catch (error) {
         if (!this.isPrismaError(error, 'P2002')) throw error;
-        transfer = await this.prisma.automaticPayoutTransfer.findUniqueOrThrow({
+        transfer = await this.db.automaticPayoutTransfer.findUniqueOrThrow({
           where: { idempotencyKey: providerKey },
         });
       }
@@ -144,12 +144,10 @@ export class AutomaticPayoutDispatcherService {
     ) {
       await this.dispatchOne(transfer.id, new Date());
     }
-    const current = await this.prisma.automaticPayoutTransfer.findUniqueOrThrow(
-      {
-        where: { id: transfer.id },
-        include: { payoutRequest: true },
-      },
-    );
+    const current = await this.db.automaticPayoutTransfer.findUniqueOrThrow({
+      where: { id: transfer.id },
+      include: { payoutRequest: true },
+    });
     if (current.state === AutomaticPayoutTransferState.SUCCEEDED) {
       return current.payoutRequest;
     }
@@ -165,7 +163,7 @@ export class AutomaticPayoutDispatcherService {
   }
 
   async listUnknownPayouts() {
-    return this.prisma.automaticPayoutTransfer.findMany({
+    return this.db.automaticPayoutTransfer.findMany({
       where: { state: AutomaticPayoutTransferState.UNKNOWN },
       orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
       take: 100,
@@ -213,7 +211,7 @@ export class AutomaticPayoutDispatcherService {
         input.note,
       );
     }
-    return this.prisma.automaticPayoutTransfer.findUniqueOrThrow({
+    return this.db.automaticPayoutTransfer.findUniqueOrThrow({
       where: { id: input.id },
       include: { payoutRequest: true },
     });
@@ -224,7 +222,7 @@ export class AutomaticPayoutDispatcherService {
     now: Date,
   ): Promise<'succeeded' | 'blocked' | 'retrying' | 'unknown'> {
     const claimToken = randomUUID();
-    const claimed = await this.prisma.automaticPayoutTransfer.updateMany({
+    const claimed = await this.db.automaticPayoutTransfer.updateMany({
       where: {
         id,
         state: {
@@ -245,7 +243,7 @@ export class AutomaticPayoutDispatcherService {
     });
     if (claimed.count !== 1) return 'retrying';
 
-    let transfer = await this.prisma.automaticPayoutTransfer.findUniqueOrThrow({
+    let transfer = await this.db.automaticPayoutTransfer.findUniqueOrThrow({
       where: { id },
       include: { restaurant: { select: { settings: true } } },
     });
@@ -286,7 +284,7 @@ export class AutomaticPayoutDispatcherService {
 
     try {
       await this.reserve(id, claimToken, now, provider);
-      transfer = await this.prisma.automaticPayoutTransfer.findUniqueOrThrow({
+      transfer = await this.db.automaticPayoutTransfer.findUniqueOrThrow({
         where: { id },
         include: { restaurant: { select: { settings: true } } },
       });
@@ -300,7 +298,7 @@ export class AutomaticPayoutDispatcherService {
       ) {
         throw new BadRequestException('Approved Stripe account ID is missing');
       }
-      const sending = await this.prisma.automaticPayoutTransfer.updateMany({
+      const sending = await this.db.automaticPayoutTransfer.updateMany({
         where: {
           id,
           claimToken,
@@ -658,7 +656,7 @@ export class AutomaticPayoutDispatcherService {
       return;
     }
     const delaySeconds = Math.min(30 * 2 ** Math.max(attempts - 1, 0), 3600);
-    await this.prisma.automaticPayoutTransfer.updateMany({
+    await this.db.automaticPayoutTransfer.updateMany({
       where: { id, claimToken, state: AutomaticPayoutTransferState.PREPARING },
       data: {
         state: AutomaticPayoutTransferState.RETRY_WAIT,
@@ -722,7 +720,7 @@ export class AutomaticPayoutDispatcherService {
   }
 
   private async recoverExpiredClaims(now: Date, take: number) {
-    const expired = await this.prisma.automaticPayoutTransfer.findMany({
+    const expired = await this.db.automaticPayoutTransfer.findMany({
       where: {
         state: {
           in: [
@@ -738,7 +736,7 @@ export class AutomaticPayoutDispatcherService {
     });
     for (const item of expired) {
       if (!item.claimToken || !item.claimExpiresAt) continue;
-      await this.prisma.automaticPayoutTransfer.updateMany({
+      await this.db.automaticPayoutTransfer.updateMany({
         where: {
           id: item.id,
           state: item.state,
@@ -771,7 +769,7 @@ export class AutomaticPayoutDispatcherService {
     reason: string,
     provider: RestaurantPayoutProvider | null,
   ) {
-    return this.prisma.automaticPayoutTransfer.updateMany({
+    return this.db.automaticPayoutTransfer.updateMany({
       where: { id, claimToken, state: AutomaticPayoutTransferState.PREPARING },
       data: {
         state: AutomaticPayoutTransferState.BLOCKED,
@@ -789,7 +787,7 @@ export class AutomaticPayoutDispatcherService {
     error: unknown,
     providerReference: string | null,
   ) {
-    return this.prisma.automaticPayoutTransfer.updateMany({
+    return this.db.automaticPayoutTransfer.updateMany({
       where: { id, claimToken, state: AutomaticPayoutTransferState.SENDING },
       data: {
         state: AutomaticPayoutTransferState.UNKNOWN,
@@ -920,7 +918,7 @@ export class AutomaticPayoutDispatcherService {
   ) {
     for (let attempt = 0; attempt < 3; attempt += 1) {
       try {
-        return await this.prisma.$transaction(work, {
+        return await this.db.$transaction(work, {
           isolationLevel: Prisma.TransactionIsolationLevel.Serializable,
         });
       } catch (error) {

@@ -151,6 +151,18 @@ export class CustomerAppRepository {
             take: 1,
           }
         : false,
+      branchVariationOverrides: branchId
+        ? {
+            where: { branchId },
+            select: { variationId: true, priceOverride: true },
+          }
+        : false,
+      branchVariationAvailabilityOverrides: branchId
+        ? {
+            where: { branchId },
+            select: { variationId: true, isAvailable: true },
+          }
+        : false,
     } satisfies Prisma.MenuItemInclude;
   }
 
@@ -305,6 +317,18 @@ export class CustomerAppRepository {
             take: 1,
           }
         : false,
+      branchVariationOverrides: branchId
+        ? {
+            where: { branchId },
+            select: { variationId: true, priceOverride: true },
+          }
+        : false,
+      branchVariationAvailabilityOverrides: branchId
+        ? {
+            where: { branchId },
+            select: { variationId: true, isAvailable: true },
+          }
+        : false,
     } satisfies Prisma.MenuItemInclude;
   }
 
@@ -401,6 +425,18 @@ export class CustomerAppRepository {
             where: { branchId },
             select: { priceOverride: true, isAvailable: true },
             take: 1,
+          }
+        : false,
+      branchVariationOverrides: branchId
+        ? {
+            where: { branchId },
+            select: { variationId: true, priceOverride: true },
+          }
+        : false,
+      branchVariationAvailabilityOverrides: branchId
+        ? {
+            where: { branchId },
+            select: { variationId: true, isAvailable: true },
           }
         : false,
     } satisfies Prisma.MenuItemInclude;
@@ -762,6 +798,18 @@ export class CustomerAppRepository {
                 where: { branchId },
                 select: { priceOverride: true, isAvailable: true },
                 take: 1,
+              }
+            : false,
+          branchVariationOverrides: branchId
+            ? {
+                where: { branchId },
+                select: { variationId: true, priceOverride: true },
+              }
+            : false,
+          branchVariationAvailabilityOverrides: branchId
+            ? {
+                where: { branchId },
+                select: { variationId: true, isAvailable: true },
               }
             : false,
         },
@@ -2312,6 +2360,18 @@ export class CustomerAppRepository {
                     where: { branchId },
                     select: { priceOverride: true, isAvailable: true },
                     take: 1,
+                  }
+                : false,
+              branchVariationOverrides: branchId
+                ? {
+                    where: { branchId },
+                    select: { variationId: true, priceOverride: true },
+                  }
+                : false,
+              branchVariationAvailabilityOverrides: branchId
+                ? {
+                    where: { branchId },
+                    select: { variationId: true, isAvailable: true },
                   }
                 : false,
             },

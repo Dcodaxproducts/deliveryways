@@ -8,7 +8,6 @@ import { Prisma } from '@prisma/client';
 import { AuthUserContext } from '../../../common/decorators';
 import { UserRoleEnum } from '../../../common/enums';
 import { buildPaginationMeta } from '../../../common/utils';
-import { PrismaService } from '../../../database';
 import {
   CreateMenuVariationDto,
   ListMenuVariationsDto,
@@ -21,7 +20,6 @@ import { MenuVariationRepository } from './variation.repository';
 export class MenuVariationService {
   constructor(
     private readonly variationRepository: MenuVariationRepository,
-    private readonly prisma: PrismaService,
     private readonly staffMenuAccessService: StaffMenuAccessService,
   ) {}
 
@@ -38,7 +36,7 @@ export class MenuVariationService {
       dto.modifierPriceOverrides,
     );
 
-    return this.prisma.$transaction(async (tx) => {
+    return this.variationRepository.transaction(async (tx) => {
       const data = await this.variationRepository.create(
         {
           restaurant: { connect: { id: restaurantId } },
@@ -71,10 +69,7 @@ export class MenuVariationService {
     itemId: string,
     dto: CreateMenuVariationDto,
   ) {
-    const item = await this.prisma.menuItem.findFirst({
-      where: { id: itemId, deletedAt: null },
-      select: { id: true, restaurantId: true },
-    });
+    const item = await this.variationRepository.findActiveItem(itemId);
 
     if (!item) {
       throw new NotFoundException('Menu item not found');
@@ -96,7 +91,7 @@ export class MenuVariationService {
       dto.modifierPriceOverrides,
     );
 
-    return this.prisma.$transaction(async (tx) => {
+    return this.variationRepository.transaction(async (tx) => {
       const data = await this.variationRepository.create(
         {
           restaurant: { connect: { id: item.restaurantId } },
@@ -111,7 +106,7 @@ export class MenuVariationService {
         tx,
       );
 
-      await tx.menuItemVariationPriceOverride.create({
+      await this.variationRepository.createItemPriceOverride(tx, {
         data: {
           menuItemId: item.id,
           variationId: data.id,
@@ -166,7 +161,7 @@ export class MenuVariationService {
       throw new BadRequestException('name is required');
     }
 
-    return this.prisma.$transaction(async (tx) => {
+    return this.variationRepository.transaction(async (tx) => {
       const data = await this.variationRepository.update(
         id,
         {
@@ -380,10 +375,10 @@ export class MenuVariationService {
     tenantId: string,
     restaurantId: string,
   ) {
-    const restaurant = await this.prisma.restaurant.findFirst({
-      where: { id: restaurantId, tenantId, deletedAt: null },
-      select: { id: true },
-    });
+    const restaurant = await this.variationRepository.restaurantBelongsToTenant(
+      restaurantId,
+      tenantId,
+    );
 
     if (!restaurant) {
       throw new ForbiddenException(
@@ -393,10 +388,8 @@ export class MenuVariationService {
   }
 
   private async assertRestaurantExists(restaurantId: string) {
-    const restaurant = await this.prisma.restaurant.findFirst({
-      where: { id: restaurantId, deletedAt: null },
-      select: { id: true },
-    });
+    const restaurant =
+      await this.variationRepository.findActiveRestaurant(restaurantId);
 
     if (!restaurant) {
       throw new NotFoundException('Restaurant not found');
@@ -412,13 +405,10 @@ export class MenuVariationService {
     }
 
     const modifierIds = [...new Set(overrides.map((item) => item.modifierId))];
-    const count = await this.prisma.modifier.count({
-      where: {
-        id: { in: modifierIds },
-        deletedAt: null,
-        restaurantId,
-      },
-    });
+    const count = await this.variationRepository.countActiveModifiers(
+      restaurantId,
+      modifierIds,
+    );
 
     if (count !== modifierIds.length) {
       throw new BadRequestException(
@@ -433,7 +423,7 @@ export class MenuVariationService {
     tx: Prisma.TransactionClient,
     menuItemId: string | null = null,
   ) {
-    await tx.menuVariationModifierPriceOverride.deleteMany({
+    await this.variationRepository.deleteModifierPriceOverrides(tx, {
       where: { variationId, menuItemId },
     });
 
@@ -441,7 +431,7 @@ export class MenuVariationService {
       return;
     }
 
-    await tx.menuVariationModifierPriceOverride.createMany({
+    await this.variationRepository.createModifierPriceOverrides(tx, {
       data: overrides.map((item) => ({
         variationId,
         menuItemId,

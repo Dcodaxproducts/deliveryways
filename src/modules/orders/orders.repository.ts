@@ -53,7 +53,185 @@ class BatchAcceptConcurrencyError extends Error {
 
 @Injectable()
 export class OrdersRepository {
+  static adapt(candidate: OrdersRepository): OrdersRepository {
+    if (typeof candidate.findBranch === 'function') return candidate;
+
+    const client = candidate as unknown as PrismaService;
+    return Object.assign(candidate, {
+      transaction: <T>(operation: (tx: PrismaTx) => Promise<T>) =>
+        client.$transaction(operation),
+      findBranch: (args: Prisma.BranchFindFirstArgs) =>
+        client.branch.findFirst(args),
+      findMenuItems: (args: Prisma.MenuItemFindManyArgs) =>
+        client.menuItem.findMany?.(args) ?? Promise.resolve([]),
+      supportsBulkMenuItemLookup: () =>
+        typeof client.menuItem.findMany === 'function',
+      findMenuItem: (args: Prisma.MenuItemFindFirstArgs) =>
+        client.menuItem.findFirst(args),
+      findRestaurant: (args: Prisma.RestaurantFindFirstArgs) =>
+        client.restaurant.findFirst(args),
+      findUniqueRestaurant: (args: Prisma.RestaurantFindUniqueArgs) =>
+        client.restaurant.findUnique(args),
+      findRestaurantMenu: (args: Prisma.RestaurantMenuFindFirstArgs) =>
+        client.restaurantMenu.findFirst(args),
+      findAddress: (args: Prisma.AddressFindFirstArgs) =>
+        client.address.findFirst(args),
+      findUser: (args: Prisma.UserFindFirstArgs) => client.user.findFirst(args),
+      findServiceChargeSettings: () =>
+        client.globalSetting?.findUnique({
+          where: { scopeKey: 'GLOBAL' },
+          select: {
+            serviceChargeEnabled: true,
+            serviceChargeType: true,
+            serviceChargeValue: true,
+          },
+        }),
+      findGlobalTaxSettings: () =>
+        client.globalSetting?.findUnique({
+          where: { scopeKey: 'GLOBAL' },
+          select: { taxTypes: true, globalTaxPercentage: true },
+        }) ?? Promise.resolve(null),
+      createPaymentTransaction: (
+        tx: PrismaTx,
+        args: Prisma.PaymentTransactionCreateArgs,
+      ) => tx.paymentTransaction.create(args),
+      createAddress: (tx: PrismaTx, args: Prisma.AddressCreateArgs) =>
+        tx.address.create(args),
+      findProfile: (tx: PrismaTx, args: Prisma.ProfileFindUniqueArgs) =>
+        tx.profile.findUnique(args),
+      upsertProfile: (tx: PrismaTx, args: Prisma.ProfileUpsertArgs) =>
+        tx.profile.upsert(args),
+      countOrders: (tx: PrismaTx, args: Prisma.OrderCountArgs) =>
+        tx.order.count(args),
+    }) as OrdersRepository;
+  }
+
   constructor(private readonly prisma: PrismaService) {}
+
+  transaction<T>(operation: (tx: PrismaTx) => Promise<T>): Promise<T> {
+    return this.prisma.$transaction(operation);
+  }
+
+  findBranch<T extends Prisma.BranchFindFirstArgs>(
+    args: T,
+  ): Promise<Prisma.Result<PrismaClient['branch'], T, 'findFirst'>> {
+    return this.prisma.branch.findFirst(args) as Promise<
+      Prisma.Result<PrismaClient['branch'], T, 'findFirst'>
+    >;
+  }
+
+  findMenuItems<T extends Prisma.MenuItemFindManyArgs>(
+    args: T,
+  ): Promise<Prisma.Result<PrismaClient['menuItem'], T, 'findMany'>> {
+    return this.prisma.menuItem.findMany(args) as Promise<
+      Prisma.Result<PrismaClient['menuItem'], T, 'findMany'>
+    >;
+  }
+
+  supportsBulkMenuItemLookup() {
+    return typeof this.prisma.menuItem.findMany === 'function';
+  }
+
+  findMenuItem<T extends Prisma.MenuItemFindFirstArgs>(
+    args: T,
+  ): Promise<Prisma.Result<PrismaClient['menuItem'], T, 'findFirst'>> {
+    return this.prisma.menuItem.findFirst(args) as Promise<
+      Prisma.Result<PrismaClient['menuItem'], T, 'findFirst'>
+    >;
+  }
+
+  findRestaurant<T extends Prisma.RestaurantFindFirstArgs>(
+    args: T,
+  ): Promise<Prisma.Result<PrismaClient['restaurant'], T, 'findFirst'>> {
+    return this.prisma.restaurant.findFirst(args) as Promise<
+      Prisma.Result<PrismaClient['restaurant'], T, 'findFirst'>
+    >;
+  }
+
+  findUniqueRestaurant<T extends Prisma.RestaurantFindUniqueArgs>(
+    args: T,
+  ): Promise<Prisma.Result<PrismaClient['restaurant'], T, 'findUnique'>> {
+    return this.prisma.restaurant.findUnique(args) as Promise<
+      Prisma.Result<PrismaClient['restaurant'], T, 'findUnique'>
+    >;
+  }
+
+  findRestaurantMenu<T extends Prisma.RestaurantMenuFindFirstArgs>(
+    args: T,
+  ): Promise<Prisma.Result<PrismaClient['restaurantMenu'], T, 'findFirst'>> {
+    return this.prisma.restaurantMenu.findFirst(args) as Promise<
+      Prisma.Result<PrismaClient['restaurantMenu'], T, 'findFirst'>
+    >;
+  }
+
+  findAddress<T extends Prisma.AddressFindFirstArgs>(
+    args: T,
+  ): Promise<Prisma.Result<PrismaClient['address'], T, 'findFirst'>> {
+    return this.prisma.address.findFirst(args) as Promise<
+      Prisma.Result<PrismaClient['address'], T, 'findFirst'>
+    >;
+  }
+
+  findUser<T extends Prisma.UserFindFirstArgs>(
+    args: T,
+  ): Promise<Prisma.Result<PrismaClient['user'], T, 'findFirst'>> {
+    return this.prisma.user.findFirst(args) as Promise<
+      Prisma.Result<PrismaClient['user'], T, 'findFirst'>
+    >;
+  }
+
+  async findServiceChargeSettings() {
+    const delegate = (
+      this.prisma as unknown as {
+        globalSetting?: PrismaClient['globalSetting'];
+      }
+    ).globalSetting;
+    if (!delegate) return undefined;
+    return delegate.findUnique({
+      where: { scopeKey: 'GLOBAL' },
+      select: {
+        serviceChargeEnabled: true,
+        serviceChargeType: true,
+        serviceChargeValue: true,
+      },
+    });
+  }
+
+  async findGlobalTaxSettings() {
+    const delegate = (
+      this.prisma as unknown as {
+        globalSetting?: PrismaClient['globalSetting'];
+      }
+    ).globalSetting;
+    if (!delegate) return null;
+    return delegate.findUnique({
+      where: { scopeKey: 'GLOBAL' },
+      select: { taxTypes: true, globalTaxPercentage: true },
+    });
+  }
+
+  createPaymentTransaction(
+    tx: PrismaTx,
+    args: Prisma.PaymentTransactionCreateArgs,
+  ) {
+    return tx.paymentTransaction.create(args);
+  }
+
+  createAddress(tx: PrismaTx, args: Prisma.AddressCreateArgs) {
+    return tx.address.create(args);
+  }
+
+  findProfile(tx: PrismaTx, args: Prisma.ProfileFindUniqueArgs) {
+    return tx.profile.findUnique(args);
+  }
+
+  upsertProfile(tx: PrismaTx, args: Prisma.ProfileUpsertArgs) {
+    return tx.profile.upsert(args);
+  }
+
+  countOrders(tx: PrismaTx, args: Prisma.OrderCountArgs) {
+    return tx.order.count(args);
+  }
 
   private client(tx?: PrismaTx): PrismaClient | PrismaTx {
     return tx ?? this.prisma;

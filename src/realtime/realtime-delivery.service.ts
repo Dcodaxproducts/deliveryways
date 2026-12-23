@@ -1,4 +1,9 @@
-import { Injectable, Logger, OnApplicationBootstrap } from '@nestjs/common';
+import {
+  Injectable,
+  InternalServerErrorException,
+  Logger,
+  OnApplicationBootstrap,
+} from '@nestjs/common';
 import type { Server } from 'socket.io';
 import { AuthUserContext } from '../common/decorators';
 import {
@@ -89,7 +94,10 @@ export class RealtimeDeliveryService implements OnApplicationBootstrap {
         envelope.payload,
         envelope.eventId,
       );
-    else throw new Error('unsupported realtime event: ' + envelope.event);
+    else
+      throw new InternalServerErrorException(
+        'unsupported realtime event: ' + envelope.event,
+      );
   }
 
   /**
@@ -111,7 +119,10 @@ export class RealtimeDeliveryService implements OnApplicationBootstrap {
     eventId: string,
   ): Promise<void> {
     const orderId = this.readString(intent, 'id');
-    if (!orderId) throw new Error('malformed order outbox intent: missing id');
+    if (!orderId)
+      throw new InternalServerErrorException(
+        'malformed order outbox intent: missing id',
+      );
     const entity = await this.authorization.resolveEntity({
       kind: 'order',
       id: orderId,
@@ -125,7 +136,7 @@ export class RealtimeDeliveryService implements OnApplicationBootstrap {
       orderId,
     );
     if (!payload)
-      throw new Error(
+      throw new InternalServerErrorException(
         'order realtime payload unavailable for existing entity ' + orderId,
       );
     const stamped = this.withEventId(payload, eventId);
@@ -161,7 +172,9 @@ export class RealtimeDeliveryService implements OnApplicationBootstrap {
     const threadId =
       this.readString(intent, 'threadId') ?? this.readString(intent, 'id');
     if (!threadId)
-      throw new Error('malformed chat outbox intent: missing thread id');
+      throw new InternalServerErrorException(
+        'malformed chat outbox intent: missing thread id',
+      );
     const message = (intent as { message?: unknown }).message;
     const entity = await this.authorization.resolveEntity({
       kind: 'chat',
@@ -177,7 +190,7 @@ export class RealtimeDeliveryService implements OnApplicationBootstrap {
       this.readString(message, 'id') ?? undefined,
     );
     if (!payload)
-      throw new Error(
+      throw new InternalServerErrorException(
         'chat realtime payload unavailable for existing entity ' + threadId,
       );
     const threadRoom = RealtimeRooms.chatThread(threadId);
@@ -281,7 +294,10 @@ export class RealtimeDeliveryService implements OnApplicationBootstrap {
   }
 
   private requireServer(server: Server | undefined): Server {
-    if (!server) throw new Error('Realtime gateway server is not ready');
+    if (!server)
+      throw new InternalServerErrorException(
+        'Realtime gateway server is not ready',
+      );
     return server;
   }
 

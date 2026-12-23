@@ -7,6 +7,7 @@ import {
   Query,
 } from '@nestjs/common';
 import { ApiTags } from '@nestjs/swagger';
+import { ConfigService } from '@nestjs/config';
 import { QueryDto } from '../../common/dto';
 import { Public } from '../../common/decorators';
 import { LoginDto, RegisterTenantDto } from '../auth/dto';
@@ -30,10 +31,11 @@ export class DevTestingController {
     private readonly restaurantsService: RestaurantsService,
     private readonly branchesService: BranchesService,
     private readonly devTestingService: DevTestingService,
+    private readonly configService: ConfigService = new ConfigService(),
   ) {}
 
   private assertDevMode(): void {
-    if (process.env.NODE_ENV === 'production') {
+    if (this.configService.get<string>('NODE_ENV') === 'production') {
       throw new ForbiddenException(
         'DEV_TESTING endpoints are disabled in production',
       );

@@ -2,7 +2,7 @@ import { Injectable } from '@nestjs/common';
 import { StaffPanelType } from '@prisma/client';
 import { AuthUserContext } from '../common/decorators';
 import { UserRoleEnum } from '../common/enums';
-import { PrismaService } from '../database';
+import { RealtimeDeliveryAuthorizationRepository } from './realtime-delivery-authorization.repository';
 
 export type RealtimeResource =
   | { kind: 'order'; id: string }
@@ -52,22 +52,15 @@ const isDeliveryman = (user: AuthUserContext): boolean =>
 
 @Injectable()
 export class RealtimeDeliveryAuthorizationService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly repository: RealtimeDeliveryAuthorizationRepository,
+  ) {}
 
   async resolveEntity(
     resource: RealtimeResource,
   ): Promise<RealtimeEntity | null> {
     if (resource.kind === 'order') {
-      const order = await this.prisma.order.findUnique({
-        where: { id: resource.id },
-        select: {
-          customerId: true,
-          deliverymanId: true,
-          tenantId: true,
-          restaurantId: true,
-          branchId: true,
-        },
-      });
+      const order = await this.repository.findOrder(resource.id);
       return order
         ? {
             ...order,
@@ -77,17 +70,7 @@ export class RealtimeDeliveryAuthorizationService {
           }
         : null;
     }
-    const thread = await this.prisma.chatThread.findUnique({
-      where: { id: resource.id },
-      select: {
-        customerId: true,
-        deliverymanId: true,
-        assignedStaffUserId: true,
-        tenantId: true,
-        restaurantId: true,
-        branchId: true,
-      },
-    });
+    const thread = await this.repository.findChatThread(resource.id);
     return thread ? { ...thread, kind: 'chat', id: resource.id } : null;
   }
 
@@ -109,60 +92,11 @@ export class RealtimeDeliveryAuthorizationService {
       else userIds.add(user.uid);
     }
     const [dbUsers, staff, deliverymen] = await Promise.all([
-      userIds.size === 0
-        ? []
-        : this.prisma.user.findMany({
-            where: { id: { in: [...userIds] } },
-            select: {
-              id: true,
-              role: true,
-              tenantId: true,
-              restaurantId: true,
-              branchId: true,
-              authVersion: true,
-              isActive: true,
-              deletedAt: true,
-            },
-          }),
-      staffIds.size === 0
-        ? []
-        : this.prisma.staffUser.findMany({
-            where: { id: { in: [...staffIds] } },
-            select: {
-              id: true,
-              tenantId: true,
-              restaurantId: true,
-              branchId: true,
-              staffRoleId: true,
-              authVersion: true,
-              isActive: true,
-              deletedAt: true,
-              panelType: true,
-              restaurantAccess: true,
-              staffRole: {
-                select: {
-                  isActive: true,
-                  deletedAt: true,
-                  permissions: true,
-                  restaurantAccess: true,
-                },
-              },
-            },
-          }),
+      userIds.size === 0 ? [] : this.repository.findUsers([...userIds]),
+      staffIds.size === 0 ? [] : this.repository.findStaff([...staffIds]),
       deliverymanIds.size === 0
         ? []
-        : this.prisma.deliveryman.findMany({
-            where: { id: { in: [...deliverymanIds] } },
-            select: {
-              id: true,
-              tenantId: true,
-              restaurantId: true,
-              branchId: true,
-              authVersion: true,
-              isActive: true,
-              deletedAt: true,
-            },
-          }),
+        : this.repository.findDeliverymen([...deliverymanIds]),
     ]);
     const currentUsers = new Map(dbUsers.map((item) => [item.id, item]));
     const currentStaff = new Map(staff.map((item) => [item.id, item]));

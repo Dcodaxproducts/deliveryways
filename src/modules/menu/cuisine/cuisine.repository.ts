@@ -14,6 +14,28 @@ export class CuisineRepository {
     return tx ?? this.prisma;
   }
 
+  transaction<T>(operation: (tx: PrismaTx) => Promise<T>): Promise<T> {
+    return this.prisma.$transaction(operation);
+  }
+
+  findForReorder(ids: string[]) {
+    return this.prisma.cuisine.findMany({
+      where: { id: { in: ids }, deletedAt: null },
+      select: { id: true },
+    });
+  }
+
+  reorder(items: Array<{ id: string; sortOrder: number }>) {
+    return this.prisma.$transaction(
+      items.map((item) =>
+        this.prisma.cuisine.update({
+          where: { id: item.id },
+          data: { sortOrder: item.sortOrder },
+        }),
+      ),
+    );
+  }
+
   private resolveListOrderBy(
     query: ListCuisinesAdminDto,
   ): Prisma.CuisineOrderByWithRelationInput[] {

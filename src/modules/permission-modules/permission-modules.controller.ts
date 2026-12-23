@@ -7,10 +7,12 @@ import {
   Patch,
   Post,
   Query,
+  UseGuards,
 } from '@nestjs/common';
 import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
 import { Roles } from '../../common/decorators';
 import { RolesEnum } from '../../common/enums';
+import { TenantAccessGuard } from '../../common/guards';
 import {
   CreatePermissionModuleDto,
   ListPermissionModulesDto,
@@ -20,6 +22,7 @@ import { PermissionModulesService } from './permission-modules.service';
 
 @ApiTags('Permission Modules')
 @ApiBearerAuth()
+@UseGuards(TenantAccessGuard)
 @Controller('permission-modules')
 export class PermissionModulesController {
   constructor(

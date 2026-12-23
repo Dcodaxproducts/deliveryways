@@ -9,7 +9,11 @@ import {
   UseGuards,
 } from '@nestjs/common';
 import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
-import { CurrentUser, Roles } from '../../../common/decorators';
+import {
+  CurrentUser,
+  PosPrinterAccess,
+  Roles,
+} from '../../../common/decorators';
 import { AuthUserContext } from '../../../common/decorators';
 import { RolesEnum } from '../../../common/enums';
 import {
@@ -39,6 +43,7 @@ export class BranchOverrideController {
     RolesEnum.STAFF,
   )
   @Get('items/:menuItemId/prices')
+  @PosPrinterAccess()
   getItemPrices(
     @CurrentUser() user: AuthUserContext,
     @Param('menuItemId') menuItemId: string,
@@ -56,6 +61,7 @@ export class BranchOverrideController {
     RolesEnum.STAFF,
   )
   @Put('items/:menuItemId/prices')
+  @PosPrinterAccess()
   replaceItemPrices(
     @CurrentUser() user: AuthUserContext,
     @Param('menuItemId') menuItemId: string,

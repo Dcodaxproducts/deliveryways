@@ -511,6 +511,26 @@ export class UsersRepository {
     });
   }
 
+  async deleteStaleUnverifiedUsers(threshold: Date): Promise<number> {
+    return this.prisma.$transaction(async (tx) => {
+      const staleUsers = await tx.user.findMany({
+        where: {
+          isVerified: false,
+          createdAt: { lt: threshold },
+          tenantId: null,
+        },
+        orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+        take: 500,
+        select: { id: true },
+      });
+      const userIds = staleUsers.map((user) => user.id);
+      if (userIds.length === 0) return 0;
+      await tx.profile.deleteMany({ where: { userId: { in: userIds } } });
+      await tx.user.deleteMany({ where: { id: { in: userIds } } });
+      return userIds.length;
+    });
+  }
+
   async createBusinessAdmin(
     payload: {
       email: string;

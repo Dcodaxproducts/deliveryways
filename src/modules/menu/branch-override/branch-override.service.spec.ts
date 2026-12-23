@@ -4,10 +4,9 @@ import {
   ForbiddenException,
   NotFoundException,
 } from '@nestjs/common';
-import { Prisma } from '@prisma/client';
+import { Prisma, StaffAccountType } from '@prisma/client';
 import { AuthUserContext } from '../../../common/decorators';
 import { UserRoleEnum } from '../../../common/enums';
-import { PrismaService } from '../../../database';
 import { BranchOverrideRepository } from './branch-override.repository';
 import { BranchOverrideService } from './branch-override.service';
 import { StaffMenuAccessService } from '../staff-menu-access.service';
@@ -20,6 +19,8 @@ function itemScope(input?: {
   deletedAt?: Date | null;
   baseOverride?: string | null;
   revision?: number;
+  isAvailable?: boolean;
+  isActive?: boolean;
 }) {
   const baseOverride = input?.baseOverride;
   return {
@@ -28,7 +29,7 @@ function itemScope(input?: {
     restaurantId: input?.restaurantId ?? 'restaurant-1',
     categoryId: 'category-1',
     basePrice: new Prisma.Decimal('10.00'),
-    isActive: true,
+    isActive: input?.isActive ?? true,
     updatedAt: now,
     deletedAt: input?.deletedAt ?? null,
     restaurant: { tenantId: input?.tenantId ?? 'tenant-1' },
@@ -37,6 +38,7 @@ function itemScope(input?: {
         ? []
         : [
             {
+              isAvailable: input?.isAvailable ?? true,
               priceOverride:
                 baseOverride === null ? null : new Prisma.Decimal(baseOverride),
               revision: input?.revision ?? 1,
@@ -101,7 +103,6 @@ describe('BranchOverrideService branch price contract', () => {
     };
     service = new BranchOverrideService(
       repository as unknown as BranchOverrideRepository,
-      {} as PrismaService,
       staffAccess as unknown as StaffMenuAccessService,
     );
   });
@@ -153,6 +154,79 @@ describe('BranchOverrideService branch price contract', () => {
     expect(repository.listVariationPrices).toHaveBeenCalledWith(
       expect.objectContaining({ limit: 1 }),
     );
+  });
+
+  it('keeps branch-deactivated entries visible with effective status metadata', async () => {
+    repository.findItemScope.mockResolvedValue(
+      itemScope({ baseOverride: null, isAvailable: false }),
+    );
+    repository.listVariationPrices.mockResolvedValue({
+      invalidCursor: false,
+      items: [
+        {
+          id: 'variation-1',
+          name: 'Large',
+          price: new Prisma.Decimal('3.00'),
+          sortOrder: 1,
+          isActive: true,
+          updatedAt: now,
+          itemPriceOverrides: [],
+          branchPriceOverrides: [],
+          branchAvailabilityOverrides: [{ isAvailable: false, updatedAt: now }],
+        },
+      ],
+      hasMore: false,
+      nextCursor: null,
+    });
+
+    const result = await service.getItemPrices(businessUser(), 'item-1', {
+      branchId: 'branch-1',
+      limit: 50,
+    });
+
+    expect(result.data.menuItem).toMatchObject({
+      availabilityOverride: false,
+      effectiveAvailability: false,
+      availabilitySource: 'BRANCH_OVERRIDE',
+    });
+    expect(result.data.variations[0]).toMatchObject({
+      availabilityOverride: false,
+      effectiveAvailability: false,
+      availabilitySource: 'BRANCH_OVERRIDE',
+    });
+  });
+
+  it('allows a POS printer only for its assigned branch scope', async () => {
+    const staffAccess = {
+      isStaff: jest.fn().mockReturnValue(true),
+      assertCanAccessBranch: jest.fn(),
+    };
+    service = new BranchOverrideService(
+      repository as unknown as BranchOverrideRepository,
+      staffAccess as unknown as StaffMenuAccessService,
+    );
+    const posUser = businessUser({
+      role: UserRoleEnum.STAFF,
+      actorType: 'STAFF',
+      accountType: StaffAccountType.POS_PRINTER,
+      bid: 'branch-1',
+    });
+
+    await expect(
+      service.getItemPrices(posUser, 'item-1', { limit: 50 }),
+    ).resolves.toMatchObject({ data: { branchId: 'branch-1' } });
+
+    repository.findItemScope.mockResolvedValueOnce(itemScope());
+    repository.findBranchScope.mockResolvedValueOnce(
+      branchScope({ id: 'branch-2' }),
+    );
+    await expect(
+      service.getItemPrices(posUser, 'item-1', {
+        branchId: 'branch-2',
+        limit: 50,
+      }),
+    ).rejects.toBeInstanceOf(ForbiddenException);
+    expect(staffAccess.assertCanAccessBranch).not.toHaveBeenCalled();
   });
 
   it('allows a tenant Business Admin without a restaurant claim', async () => {
@@ -243,9 +317,18 @@ describe('BranchOverrideService branch price contract', () => {
       branchId: 'branch-1',
       expectedRevision: 0,
       basePriceOverride: '10.25',
+      itemAvailabilityOverride: false,
       variationOverrides: [
-        { variationId: 'variation-1', priceOverride: '3.15' },
-        { variationId: 'variation-2', priceOverride: null },
+        {
+          variationId: 'variation-1',
+          priceOverride: '3.15',
+          availabilityOverride: true,
+        },
+        {
+          variationId: 'variation-2',
+          priceOverride: null,
+          availabilityOverride: false,
+        },
       ],
     });
 
@@ -279,6 +362,7 @@ describe('BranchOverrideService branch price contract', () => {
         branchId: 'branch-1',
         expectedRevision: 1,
         basePriceOverride: null,
+        itemAvailabilityOverride: true,
         variationOverrides: [],
       }),
     ).rejects.toBeInstanceOf(ConflictException);
@@ -294,6 +378,7 @@ describe('BranchOverrideService branch price contract', () => {
       branchId: 'branch-1',
       expectedRevision: 1,
       basePriceOverride: null,
+      itemAvailabilityOverride: true,
       variationOverrides: [],
     });
 
@@ -311,19 +396,24 @@ describe('BranchOverrideService branch price contract', () => {
       }),
     ).rejects.toBeInstanceOf(NotFoundException);
 
-    repository.listApplicableVariationIds.mockResolvedValueOnce([
-      { id: 'active-variation' },
-    ]);
+    repository.replaceItemPrices.mockResolvedValueOnce({
+      status: 'INVALID_VARIATIONS',
+    });
     await expect(
       service.replaceItemPrices(businessUser(), 'item-1', {
         branchId: 'branch-1',
         expectedRevision: 0,
         basePriceOverride: null,
+        itemAvailabilityOverride: true,
         variationOverrides: [
-          { variationId: 'inactive-or-deleted', priceOverride: '2.00' },
+          {
+            variationId: 'inactive-or-deleted',
+            priceOverride: '2.00',
+            availabilityOverride: true,
+          },
         ],
       }),
     ).rejects.toBeInstanceOf(BadRequestException);
-    expect(repository.replaceItemPrices).not.toHaveBeenCalled();
+    expect(repository.replaceItemPrices).toHaveBeenCalledTimes(1);
   });
 });

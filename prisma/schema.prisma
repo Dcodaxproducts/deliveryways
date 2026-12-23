@@ -555,7 +555,8 @@ model Branch {
   staffRoles          StaffRole[]
   staffUsers          StaffUser[]
   menuItemOverrides   BranchMenuItemOverride[]
-  menuVariationOverrides BranchMenuItemVariationOverride[]
+  menuVariationOverrides             BranchMenuItemVariationOverride[]
+  menuVariationAvailabilityOverrides BranchMenuItemVariationAvailabilityOverride[]
   categoryOverrides   BranchCategoryOverride[]
   inventoryMovements  InventoryMovement[]
   coupons             Coupon[]
@@ -857,7 +858,8 @@ model MenuItem {
   variationPriceOverrides         MenuItemVariationPriceOverride[]
   variationModifierPriceOverrides MenuVariationModifierPriceOverride[]
   branchOverrides                 BranchMenuItemOverride[]
-  branchVariationOverrides        BranchMenuItemVariationOverride[]
+  branchVariationOverrides             BranchMenuItemVariationOverride[]
+  branchVariationAvailabilityOverrides BranchMenuItemVariationAvailabilityOverride[]
   recipes                         MenuItemRecipe[]
   couponScopes                    Coupon[]
   couponScopeLinks                CouponScopeMenuItem[]
@@ -976,7 +978,8 @@ model MenuItemVariation {
   couponCategoryScopes   CouponScopeCategory[]                @relation("CouponScopeCategoryForcedVariation")
   modifierPriceOverrides MenuVariationModifierPriceOverride[]
   itemPriceOverrides     MenuItemVariationPriceOverride[]
-  branchPriceOverrides   BranchMenuItemVariationOverride[]
+  branchPriceOverrides        BranchMenuItemVariationOverride[]
+  branchAvailabilityOverrides BranchMenuItemVariationAvailabilityOverride[]
 
   @@index([restaurantId, name])
   @@index([categoryId])
@@ -1199,6 +1202,25 @@ model BranchMenuItemVariationOverride {
   @@index([menuItemId, variationId], map: "branch_menu_var_override_item_variation_idx")
   @@index([variationId], map: "branch_menu_var_override_variation_idx")
   @@map("branch_menu_item_variation_overrides")
+}
+
+model BranchMenuItemVariationAvailabilityOverride {
+  id          String   @id @default(cuid())
+  branchId    String   @map("branch_id")
+  menuItemId  String   @map("menu_item_id")
+  variationId String   @map("variation_id")
+  isAvailable Boolean  @map("is_available")
+  createdAt   DateTime @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt   DateTime @updatedAt @map("updated_at") @db.Timestamptz
+
+  branch    Branch            @relation(fields: [branchId], references: [id], onDelete: Cascade)
+  menuItem  MenuItem          @relation(fields: [menuItemId], references: [id], onDelete: Cascade)
+  variation MenuItemVariation @relation(fields: [variationId], references: [id], onDelete: Cascade)
+
+  @@unique([branchId, menuItemId, variationId], map: "branch_menu_var_availability_scope_key")
+  @@index([menuItemId, variationId], map: "branch_menu_var_availability_item_variation_idx")
+  @@index([variationId], map: "branch_menu_var_availability_variation_idx")
+  @@map("branch_menu_item_variation_availability_overrides")
 }
 
 model BranchCategoryOverride {

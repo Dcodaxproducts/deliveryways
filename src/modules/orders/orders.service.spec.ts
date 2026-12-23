@@ -5187,9 +5187,9 @@ describe('OrdersService - response mapping', () => {
   it('marks list responses originating from group orders with nested participant items', async () => {
     const menuItemFindMany = (
       service as unknown as {
-        prisma: { menuItem: { findMany: jest.Mock } };
+        ordersDataRepository: { menuItem: { findMany: jest.Mock } };
       }
-    ).prisma.menuItem.findMany;
+    ).ordersDataRepository.menuItem.findMany;
 
     menuItemFindMany.mockResolvedValue([
       {
@@ -5387,9 +5387,9 @@ describe('OrdersService - response mapping', () => {
   it('includes group-order participants with nested participant items in details responses', async () => {
     const menuItemFindMany = (
       service as unknown as {
-        prisma: { menuItem: { findMany: jest.Mock } };
+        ordersDataRepository: { menuItem: { findMany: jest.Mock } };
       }
-    ).prisma.menuItem.findMany;
+    ).ordersDataRepository.menuItem.findMany;
 
     menuItemFindMany.mockResolvedValue([
       {
@@ -8254,6 +8254,13 @@ describe('OrdersService - wallet payment', () => {
             },
             modifierLinks: [],
             branchOverrides: [],
+            branchVariationOverrides: [
+              {
+                variationId: 'var-large',
+                priceOverride: new Prisma.Decimal(1600),
+              },
+            ],
+            branchVariationAvailabilityOverrides: [],
           },
           {
             id: 'flavor-2',
@@ -8274,6 +8281,13 @@ describe('OrdersService - wallet payment', () => {
             },
             modifierLinks: [],
             branchOverrides: [],
+            branchVariationOverrides: [
+              {
+                variationId: 'var-large',
+                priceOverride: new Prisma.Decimal(1700),
+              },
+            ],
+            branchVariationAvailabilityOverrides: [],
           },
         ]),
       },
@@ -8335,12 +8349,12 @@ describe('OrdersService - wallet payment', () => {
       expect.objectContaining({
         variationId: 'var-large',
         variationName: 'Large',
-        unitPrice: 1500,
+        unitPrice: 1700,
       }),
     );
   });
 
-  it('falls back to split section base price when selected variation is missing on one flavor', async () => {
+  it('rejects a branch-disabled split section variation', async () => {
     const prisma = {
       branch: {
         findFirst: jest.fn().mockResolvedValue({
@@ -8405,6 +8419,10 @@ describe('OrdersService - wallet payment', () => {
             },
             modifierLinks: [],
             branchOverrides: [],
+            branchVariationOverrides: [],
+            branchVariationAvailabilityOverrides: [
+              { variationId: 'var-large', isAvailable: false },
+            ],
           },
         ]),
       },
@@ -8436,39 +8454,33 @@ describe('OrdersService - wallet payment', () => {
       } as never,
     );
 
-    const result = await service.quote(
-      {
-        uid: 'customer-1',
-        tid: 'tenant-1',
-        rid: 'restaurant-1',
-        role: UserRoleEnum.CUSTOMER,
-      },
-      {
-        branchId: 'branch-1',
-        orderType: OrderTypeEnum.DELIVERY,
-        deliveryAddressId: 'address-1',
-        items: [
-          {
-            menuItemId: 'menu-parent',
-            variationId: 'var-large',
-            quantity: 1,
-            sections: [
-              { slot: 'LEFT', menuItemId: 'flavor-1' },
-              { slot: 'RIGHT', menuItemId: 'flavor-2' },
-            ],
-          },
-        ],
-        orderTime: '2026-03-24T19:30:00.000Z',
-      },
-    );
-
-    expect(result.data.items[0]).toEqual(
-      expect.objectContaining({
-        variationId: 'var-large',
-        variationName: 'Large',
-        unitPrice: 1500,
-      }),
-    );
+    await expect(
+      service.quote(
+        {
+          uid: 'customer-1',
+          tid: 'tenant-1',
+          rid: 'restaurant-1',
+          role: UserRoleEnum.CUSTOMER,
+        },
+        {
+          branchId: 'branch-1',
+          orderType: OrderTypeEnum.DELIVERY,
+          deliveryAddressId: 'address-1',
+          items: [
+            {
+              menuItemId: 'menu-parent',
+              variationId: 'var-large',
+              quantity: 1,
+              sections: [
+                { slot: 'LEFT', menuItemId: 'flavor-1' },
+                { slot: 'RIGHT', menuItemId: 'flavor-2' },
+              ],
+            },
+          ],
+          orderTime: '2026-03-24T19:30:00.000Z',
+        },
+      ),
+    ).rejects.toThrow('Split section variation unavailable at branch');
   });
 
   it('enforces selected menu membership and timed availability only when restaurantMenuId is provided', async () => {

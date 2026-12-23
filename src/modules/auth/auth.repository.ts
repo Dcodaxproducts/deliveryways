@@ -7,6 +7,44 @@ import { QueryDto } from '../../common/dto';
 export class AuthRepository {
   constructor(private readonly prisma: PrismaService) {}
 
+  get packagePlan() {
+    return this.prisma.packagePlan;
+  }
+
+  get restaurant() {
+    return this.prisma.restaurant;
+  }
+
+  get tenantSubscription() {
+    return this.prisma.tenantSubscription;
+  }
+
+  get deliveryman() {
+    return this.prisma.deliveryman;
+  }
+
+  get user() {
+    return this.prisma.user;
+  }
+
+  get profile() {
+    return this.prisma.profile;
+  }
+
+  get pushDeviceToken() {
+    return this.prisma.pushDeviceToken;
+  }
+
+  get branch() {
+    return this.prisma.branch;
+  }
+
+  $transaction<T>(
+    callback: (tx: Prisma.TransactionClient) => Promise<T>,
+  ): Promise<T> {
+    return this.prisma.$transaction(callback);
+  }
+
   async findUserByEmail(email: string, restaurantId?: string) {
     return this.prisma.user.findFirst({
       where: {

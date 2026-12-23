@@ -39,6 +39,15 @@ describe('ChatService', () => {
       findThreadById: jest.fn(),
       findOpenOrderThread: jest.fn(),
       findDeliveryThreadByOrder: jest.fn(),
+      findCustomerOrder: jest.fn(() => prisma.order.findFirst() as never),
+      findBranchInRestaurant: jest.fn(() => prisma.branch.findFirst() as never),
+      findAssignableStaff: jest.fn(() => prisma.staffUser.findFirst() as never),
+      findStaffPermissions: jest.fn(
+        () => prisma.staffUser.findFirst() as never,
+      ),
+      findRestaurantInTenant: jest.fn(
+        () => prisma.restaurant.findFirst() as never,
+      ),
       buildWhere: jest.fn(),
       list: jest.fn(),
       updateThread: jest.fn(),

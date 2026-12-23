@@ -6,6 +6,7 @@ import {
 } from '@nestjs/common';
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
+import { ConfigService } from '@nestjs/config';
 import { SystemHealthIntegrationType, SystemHealthRange } from './dto';
 
 type RequestMetricRecord = {
@@ -51,9 +52,13 @@ export class SystemHealthMetricsService
   private dirty = false;
   private flushTimer: NodeJS.Timeout | null = null;
   private flushPromise: Promise<void> | null = null;
-  private readonly storePath =
-    process.env.SYSTEM_HEALTH_STORE_PATH?.trim() ||
-    join(process.cwd(), 'storage', 'system-health', 'metrics-store.json');
+  private readonly storePath: string;
+
+  constructor(configService: ConfigService = new ConfigService()) {
+    this.storePath =
+      configService.get<string>('SYSTEM_HEALTH_STORE_PATH')?.trim() ||
+      join(process.cwd(), 'storage', 'system-health', 'metrics-store.json');
+  }
 
   async onModuleInit() {
     await this.loadStateFromDisk();

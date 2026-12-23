@@ -1,3 +1,4 @@
+/* eslint-disable @typescript-eslint/no-unsafe-return */
 import { Prisma } from '@prisma/client';
 import { BadRequestException, ForbiddenException } from '@nestjs/common';
 import { plainToInstance } from 'class-transformer';
@@ -113,10 +114,15 @@ describe('MenuItemService', () => {
         }),
       },
       $transaction: jest.fn(
-        (input: Array<Promise<unknown>> | ((tx: unknown) => unknown)) =>
-          Array.isArray(input)
+        (
+          input: Array<Promise<unknown>> | ((tx: unknown) => unknown),
+          _options?: { maxWait?: number; timeout?: number },
+        ) => {
+          void _options;
+          return Array.isArray(input)
             ? Promise.all(input)
-            : Promise.resolve(input(tx)),
+            : Promise.resolve(input(tx));
+        },
       ),
     };
 
@@ -132,10 +138,128 @@ describe('MenuItemService', () => {
       resolveRestaurantIdForRead: jest.fn(),
       resolveRestaurantIdForWrite: jest.fn(),
     };
+    Object.assign(itemRepository, {
+      transaction: prisma.$transaction,
+      restaurantBelongsToTenant: (restaurantId: string, tenantId: string) =>
+        prisma.restaurant.findFirst({
+          where: { id: restaurantId, tenantId, deletedAt: null },
+          select: { id: true },
+        }),
+      findGlobalTaxSettings: () =>
+        prisma.globalSetting.findUnique({
+          where: { scopeKey: 'GLOBAL' },
+          select: { taxTypes: true, globalTaxPercentage: true },
+        }),
+      findActiveTenantSettings: (tenantId: string) =>
+        prisma.tenant.findFirst({
+          where: { id: tenantId, deletedAt: null },
+          select: { settings: true },
+        }),
+      updateTenantSettings: (tenantId: string, settings: unknown) =>
+        prisma.tenant.update({ where: { id: tenantId }, data: { settings } }),
+      findRestaurantTenantSettings: (restaurantId: string) =>
+        prisma.restaurant.findFirst({
+          where: { id: restaurantId, deletedAt: null },
+          select: { tenantId: true, tenant: { select: { settings: true } } },
+        }),
+      findRestaurantProductLabelSettings: (restaurantId: string) =>
+        prisma.restaurant.findFirst({
+          where: { id: restaurantId, deletedAt: null },
+          select: { tenant: { select: { settings: true } } },
+        }),
+      upsertGlobalProductLabels: prisma.globalSetting.upsert,
+      countItemsUsingProductLabel: prisma.menuItem.count,
+      countItemsUsingAllergenCode: prisma.menuItem.count,
+      findActiveCategories: prisma.menuCategory.findMany,
+      countActiveModifiers: prisma.modifier.count,
+      findForDuplicate: prisma.menuItem.findUnique,
+      findMenuForReorder: (menuId: string) =>
+        prisma.restaurantMenu.findUnique({
+          where: { id: menuId },
+          select: { id: true, restaurantId: true, deletedAt: true },
+        }),
+      reorderMenuItems: (menuId: string, requestedOrder: string[]) =>
+        prisma.$transaction(
+          async (transaction: unknown) => {
+            const transactionClient = transaction as typeof tx;
+            const links = (await transactionClient.restaurantMenuItem.findMany({
+              where: { restaurantMenuId: menuId },
+              orderBy: [{ sortOrder: 'asc' }, { id: 'asc' }],
+              select: { id: true, menuItemId: true },
+              take: 201,
+            })) as Array<{ id: string; menuItemId: string }>;
+            const byItemId = new Map(
+              links.map((link) => [link.menuItemId, link]),
+            );
+            let requestedIndex = 0;
+            const requestedSet = new Set(requestedOrder);
+            const completeLinks = links.map((link) =>
+              requestedSet.has(link.menuItemId)
+                ? { ...link, menuItemId: requestedOrder[requestedIndex++] }
+                : link,
+            );
+            for (const [sortOrder, entry] of completeLinks.entries()) {
+              await transactionClient.restaurantMenuItem.update({
+                where: { id: byItemId.get(entry.menuItemId)?.id ?? entry.id },
+                data: { sortOrder },
+              });
+            }
+            return completeLinks.length;
+          },
+          { maxWait: 5_000, timeout: 30_000 },
+        ),
+      findActiveItemsForReorder: prisma.menuItem.findMany,
+      findMenuItemLink: (menuId: string, itemId: string) =>
+        prisma.restaurantMenuItem.findUnique({
+          where: {
+            restaurantMenuId_menuItemId: {
+              restaurantMenuId: menuId,
+              menuItemId: itemId,
+            },
+          },
+          select: { id: true },
+        }),
+      reorderMenuItemLink: (id: string, sortOrder: number) =>
+        prisma.restaurantMenuItem.update({
+          where: { id },
+          data: { sortOrder },
+          select: { menuItemId: true, restaurantMenuId: true, sortOrder: true },
+        }),
+      findForReorder: prisma.menuItem.findUnique,
+      reorderOne: (id: string, sortOrder: number) =>
+        prisma.menuItem.update({
+          where: { id },
+          data: { sortOrder },
+          select: { id: true, sortOrder: true },
+        }),
+      createModifierGroupLink: (transaction: typeof tx, args: unknown) =>
+        transaction.menuItemModifierGroup.create(args),
+      deleteModifierOverrides: (transaction: typeof tx, args: unknown) =>
+        transaction.menuItemModifierPriceOverride.deleteMany(args),
+      createModifierOverrides: (transaction: typeof tx, args: unknown) =>
+        transaction.menuItemModifierPriceOverride.createMany(args),
+      deleteCategoryLinks: (transaction: typeof tx, args: unknown) =>
+        transaction.menuItemCategory.deleteMany(args),
+      createCategoryLinks: (transaction: typeof tx, args: unknown) =>
+        transaction.menuItemCategory.createMany(args),
+      findVariations: (transaction: typeof tx, args: unknown) =>
+        transaction.menuItemVariation.findMany(args),
+      deleteVariationOverrides: (transaction: typeof tx, args: unknown) =>
+        transaction.menuItemVariationPriceOverride.deleteMany(args),
+      deleteVariationModifierOverrides: (
+        transaction: typeof tx,
+        args: unknown,
+      ) => transaction.menuVariationModifierPriceOverride.deleteMany(args),
+      createVariationOverrides: (transaction: typeof tx, args: unknown) =>
+        transaction.menuItemVariationPriceOverride.createMany(args),
+      createVariationModifierOverrides: (
+        transaction: typeof tx,
+        args: unknown,
+      ) => transaction.menuVariationModifierPriceOverride.createMany(args),
+    });
 
     const service = new MenuItemService(
       itemRepository as never,
-      prisma as never,
       storageService as never,
       couponsService as never,
       staffMenuAccessService as never,

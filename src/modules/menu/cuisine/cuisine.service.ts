@@ -8,7 +8,6 @@ import { Prisma } from '@prisma/client';
 import { AuthUserContext } from '../../../common/decorators';
 import { UserRoleEnum } from '../../../common/enums';
 import { buildPaginationMeta } from '../../../common/utils';
-import { PrismaService } from '../../../database';
 import { StorageService } from '../../storage/storage.service';
 import {
   BulkCreateCuisinesDto,
@@ -23,7 +22,6 @@ import { CuisineRepository } from './cuisine.repository';
 export class CuisineService {
   constructor(
     private readonly cuisineRepository: CuisineRepository,
-    private readonly prisma: PrismaService,
     private readonly storageService?: StorageService,
   ) {}
 
@@ -149,10 +147,7 @@ export class CuisineService {
     }
 
     this.assertSuperAdmin(user);
-    const cuisines = await this.prisma.cuisine.findMany({
-      where: { id: { in: ids }, deletedAt: null },
-      select: { id: true },
-    });
+    const cuisines = await this.cuisineRepository.findForReorder(ids);
 
     if (cuisines.length !== ids.length) {
       throw new BadRequestException('One or more cuisines were not found');
@@ -161,13 +156,11 @@ export class CuisineService {
     const sortOrderById = new Map(
       dto.items.map((item) => [item.id, item.sortOrder]),
     );
-    await this.prisma.$transaction(
-      cuisines.map((cuisine) =>
-        this.prisma.cuisine.update({
-          where: { id: cuisine.id },
-          data: { sortOrder: sortOrderById.get(cuisine.id) ?? 0 },
-        }),
-      ),
+    await this.cuisineRepository.reorder(
+      cuisines.map((cuisine) => ({
+        id: cuisine.id,
+        sortOrder: sortOrderById.get(cuisine.id) ?? 0,
+      })),
     );
 
     return {
@@ -191,7 +184,7 @@ export class CuisineService {
       );
     }
 
-    const data = await this.prisma.$transaction(async (tx) => {
+    const data = await this.cuisineRepository.transaction(async (tx) => {
       await this.cuisineRepository.deleteItemLinks(id, tx);
       return this.cuisineRepository.hardDelete(id, tx);
     });

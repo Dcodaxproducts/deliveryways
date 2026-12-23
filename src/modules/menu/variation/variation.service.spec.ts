@@ -1,3 +1,4 @@
+/* eslint-disable @typescript-eslint/no-unsafe-return */
 import {
   BadRequestException,
   ForbiddenException,
@@ -46,10 +47,59 @@ describe('MenuVariationService', () => {
     const staffMenuAccessService = {
       isStaff: jest.fn().mockReturnValue(false),
     };
+    Object.assign(variationRepository, {
+      transaction: prisma.$transaction,
+      findActiveItem: (id: string) =>
+        prisma.menuItem.findFirst({
+          where: { id, deletedAt: null },
+          select: { id: true, restaurantId: true },
+        }),
+      restaurantBelongsToTenant: (restaurantId: string, tenantId: string) =>
+        prisma.restaurant.findFirst({
+          where: { id: restaurantId, tenantId, deletedAt: null },
+          select: { id: true },
+        }),
+      findActiveRestaurant: (restaurantId: string) =>
+        prisma.restaurant.findFirst({
+          where: { id: restaurantId, deletedAt: null },
+          select: { id: true },
+        }),
+      countActiveModifiers: (restaurantId: string, modifierIds: string[]) =>
+        prisma.modifier.count({
+          where: {
+            id: { in: modifierIds },
+            deletedAt: null,
+            restaurantId,
+          },
+        }),
+      createItemPriceOverride: (
+        transaction: {
+          menuItemVariationPriceOverride: {
+            create: (args: unknown) => unknown;
+          };
+        },
+        args: unknown,
+      ) => transaction.menuItemVariationPriceOverride.create(args),
+      deleteModifierPriceOverrides: (
+        transaction: {
+          menuVariationModifierPriceOverride: {
+            deleteMany: (args: unknown) => unknown;
+          };
+        },
+        args: unknown,
+      ) => transaction.menuVariationModifierPriceOverride.deleteMany(args),
+      createModifierPriceOverrides: (
+        transaction: {
+          menuVariationModifierPriceOverride: {
+            createMany: (args: unknown) => unknown;
+          };
+        },
+        args: unknown,
+      ) => transaction.menuVariationModifierPriceOverride.createMany(args),
+    });
 
     const service = new MenuVariationService(
       variationRepository as never,
-      prisma as never,
       staffMenuAccessService as never,
     );
 

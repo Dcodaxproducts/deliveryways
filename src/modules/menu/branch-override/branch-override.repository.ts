@@ -6,16 +6,35 @@ interface BranchPriceWriteInput {
   branchId: string;
   menuItemId: string;
   expectedRevision: number;
+  restaurantId: string;
+  categoryId: string;
+  maximumVariations: number;
   basePriceOverride: Prisma.Decimal | null;
+  isAvailable?: boolean;
   variationOverrides: Array<{
     variationId: string;
     priceOverride: Prisma.Decimal | null;
+    isAvailable?: boolean;
   }>;
 }
 
 @Injectable()
 export class BranchOverrideRepository {
   constructor(private readonly prisma: PrismaService) {}
+
+  findMenuItem(menuItemId: string) {
+    return this.prisma.menuItem.findUnique({ where: { id: menuItemId } });
+  }
+
+  findCategory(menuCategoryId: string) {
+    return this.prisma.menuCategory.findUnique({
+      where: { id: menuCategoryId },
+    });
+  }
+
+  findBranch(branchId: string) {
+    return this.prisma.branch.findUnique({ where: { id: branchId } });
+  }
 
   findItemScope(menuItemId: string, branchId: string) {
     return this.prisma.menuItem.findUnique({
@@ -34,6 +53,7 @@ export class BranchOverrideRepository {
           where: { branchId },
           take: 1,
           select: {
+            isAvailable: true,
             priceOverride: true,
             revision: true,
             updatedAt: true,
@@ -64,7 +84,10 @@ export class BranchOverrideRepository {
     cursor?: string;
     limit: number;
   }) {
-    const where = await this.resolveApplicableVariationWhere(input);
+    const where = await this.resolveApplicableVariationWhere(
+      this.prisma,
+      input,
+    );
     if (input.cursor) {
       const cursorExists = await this.prisma.menuItemVariation.findFirst({
         where: { ...where, id: input.cursor },
@@ -105,6 +128,14 @@ export class BranchOverrideRepository {
           take: 1,
           select: { priceOverride: true, updatedAt: true },
         },
+        branchAvailabilityOverrides: {
+          where: {
+            branchId: input.branchId,
+            menuItemId: input.menuItemId,
+          },
+          take: 1,
+          select: { isAvailable: true, updatedAt: true },
+        },
       },
     });
     const hasMore = rows.length > input.limit;
@@ -123,7 +154,10 @@ export class BranchOverrideRepository {
     categoryId: string;
     maximum: number;
   }) {
-    const where = await this.resolveApplicableVariationWhere(input);
+    const where = await this.resolveApplicableVariationWhere(
+      this.prisma,
+      input,
+    );
     return this.prisma.menuItemVariation.findMany({
       where,
       orderBy: [{ sortOrder: 'asc' }, { id: 'asc' }],
@@ -132,24 +166,29 @@ export class BranchOverrideRepository {
     });
   }
 
-  private async resolveApplicableVariationWhere(input: {
-    menuItemId: string;
-    restaurantId: string;
-    categoryId: string;
-  }): Promise<Prisma.MenuItemVariationWhereInput> {
+  private async resolveApplicableVariationWhere(
+    client: Pick<
+      Prisma.TransactionClient,
+      'menuItemVariationPriceOverride' | 'menuCategoryVariation'
+    >,
+    input: {
+      menuItemId: string;
+      restaurantId: string;
+      categoryId: string;
+    },
+  ): Promise<Prisma.MenuItemVariationWhereInput> {
     const activeScope: Prisma.MenuItemVariationWhereInput = {
       restaurantId: input.restaurantId,
       deletedAt: null,
       isActive: true,
     };
-    const itemOverride =
-      await this.prisma.menuItemVariationPriceOverride.findFirst({
-        where: {
-          menuItemId: input.menuItemId,
-          variation: activeScope,
-        },
-        select: { id: true },
-      });
+    const itemOverride = await client.menuItemVariationPriceOverride.findFirst({
+      where: {
+        menuItemId: input.menuItemId,
+        variation: activeScope,
+      },
+      select: { id: true },
+    });
     if (itemOverride) {
       return {
         ...activeScope,
@@ -157,7 +196,7 @@ export class BranchOverrideRepository {
       };
     }
 
-    const categoryLink = await this.prisma.menuCategoryVariation.findFirst({
+    const categoryLink = await client.menuCategoryVariation.findFirst({
       where: {
         categoryId: input.categoryId,
         isActive: true,
@@ -180,30 +219,117 @@ export class BranchOverrideRepository {
   async replaceItemPrices(input: BranchPriceWriteInput) {
     return this.prisma.$transaction(
       async (tx) => {
-        const [current, currentVariationOverrides] = await Promise.all([
-          tx.branchMenuItemOverride.findUnique({
-            where: {
-              branchId_menuItemId: {
+        const [transactionItem, transactionBranch, transactionCategory] =
+          await Promise.all([
+            tx.menuItem.findUnique({
+              where: { id: input.menuItemId },
+              select: {
+                id: true,
+                restaurantId: true,
+                categoryId: true,
+                deletedAt: true,
+              },
+            }),
+            tx.branch.findUnique({
+              where: { id: input.branchId },
+              select: {
+                id: true,
+                restaurantId: true,
+                isActive: true,
+                deletedAt: true,
+              },
+            }),
+            tx.menuCategory.findUnique({
+              where: { id: input.categoryId },
+              select: {
+                id: true,
+                restaurantId: true,
+                isActive: true,
+                deletedAt: true,
+              },
+            }),
+          ]);
+        if (
+          !transactionItem ||
+          transactionItem.deletedAt ||
+          transactionItem.restaurantId !== input.restaurantId ||
+          transactionItem.categoryId !== input.categoryId ||
+          !transactionCategory ||
+          transactionCategory.deletedAt ||
+          !transactionCategory.isActive ||
+          transactionCategory.restaurantId !== transactionItem.restaurantId ||
+          !transactionBranch ||
+          transactionBranch.deletedAt ||
+          !transactionBranch.isActive ||
+          transactionBranch.restaurantId !== transactionItem.restaurantId
+        ) {
+          return { status: 'SCOPE_CHANGED' as const };
+        }
+        const applicableWhere = await this.resolveApplicableVariationWhere(tx, {
+          menuItemId: transactionItem.id,
+          restaurantId: transactionItem.restaurantId,
+          categoryId: transactionItem.categoryId,
+        });
+        const applicable = await tx.menuItemVariation.findMany({
+          where: applicableWhere,
+          orderBy: [{ sortOrder: 'asc' }, { id: 'asc' }],
+          take: input.maximumVariations + 1,
+          select: { id: true },
+        });
+        if (applicable.length > input.maximumVariations) {
+          return { status: 'TOO_MANY_VARIATIONS' as const };
+        }
+        const applicableIds = applicable.map((variation) => variation.id);
+        const suppliedIds = input.variationOverrides.map(
+          (override) => override.variationId,
+        );
+        if (
+          suppliedIds.length !== applicableIds.length ||
+          suppliedIds.some((id) => !applicableIds.includes(id))
+        ) {
+          return { status: 'INVALID_VARIATIONS' as const };
+        }
+
+        const [current, currentPrices, currentAvailabilities] =
+          await Promise.all([
+            tx.branchMenuItemOverride.findUnique({
+              where: {
+                branchId_menuItemId: {
+                  branchId: input.branchId,
+                  menuItemId: input.menuItemId,
+                },
+              },
+              select: {
+                revision: true,
+                priceOverride: true,
+                isAvailable: true,
+              },
+            }),
+            tx.branchMenuItemVariationOverride.findMany({
+              where: {
                 branchId: input.branchId,
                 menuItemId: input.menuItemId,
+                variationId: { in: applicableIds },
               },
-            },
-            select: { revision: true, priceOverride: true },
-          }),
-          tx.branchMenuItemVariationOverride.findMany({
-            where: {
-              branchId: input.branchId,
-              menuItemId: input.menuItemId,
-            },
-            select: { variationId: true, priceOverride: true },
-          }),
-        ]);
+              select: { variationId: true, priceOverride: true },
+            }),
+            tx.branchMenuItemVariationAvailabilityOverride.findMany({
+              where: {
+                branchId: input.branchId,
+                menuItemId: input.menuItemId,
+                variationId: { in: applicableIds },
+              },
+              select: { variationId: true, isAvailable: true },
+            }),
+          ]);
         const currentRevision = current?.revision ?? 0;
         if (currentRevision !== input.expectedRevision) {
           if (
-            this.pricesMatch(
+            this.overridesMatch(
               current?.priceOverride ?? null,
-              currentVariationOverrides,
+              current?.isAvailable ?? true,
+              currentPrices,
+              currentAvailabilities,
               input,
             )
           ) {
@@ -222,19 +348,21 @@ export class BranchOverrideRepository {
             },
             data: {
               priceOverride: input.basePriceOverride,
+              ...(input.isAvailable === undefined
+                ? {}
+                : { isAvailable: input.isAvailable }),
               revision: { increment: 1 },
             },
           });
-          if (updated.count !== 1) {
+          if (updated.count !== 1)
             return { status: 'CONFLICT' as const, revision: currentRevision };
-          }
           revision = input.expectedRevision + 1;
         } else {
           await tx.branchMenuItemOverride.create({
             data: {
               branchId: input.branchId,
               menuItemId: input.menuItemId,
-              isAvailable: true,
+              isAvailable: input.isAvailable ?? true,
               priceOverride: input.basePriceOverride,
               revision: 1,
             },
@@ -246,18 +374,43 @@ export class BranchOverrideRepository {
           where: {
             branchId: input.branchId,
             menuItemId: input.menuItemId,
+            variationId: { in: applicableIds },
           },
         });
-        const explicitOverrides = input.variationOverrides.filter(
+        const prices = input.variationOverrides.filter(
           (override) => override.priceOverride !== null,
         );
-        if (explicitOverrides.length > 0) {
+        if (prices.length) {
           await tx.branchMenuItemVariationOverride.createMany({
-            data: explicitOverrides.map((override) => ({
+            data: prices.map((override) => ({
               branchId: input.branchId,
               menuItemId: input.menuItemId,
               variationId: override.variationId,
               priceOverride: override.priceOverride!,
+            })),
+          });
+        }
+
+        const availability = input.variationOverrides.filter(
+          (override) => override.isAvailable !== undefined,
+        );
+        if (availability.length) {
+          const availabilityIds = availability.map(
+            (override) => override.variationId,
+          );
+          await tx.branchMenuItemVariationAvailabilityOverride.deleteMany({
+            where: {
+              branchId: input.branchId,
+              menuItemId: input.menuItemId,
+              variationId: { in: availabilityIds },
+            },
+          });
+          await tx.branchMenuItemVariationAvailabilityOverride.createMany({
+            data: availability.map((override) => ({
+              branchId: input.branchId,
+              menuItemId: input.menuItemId,
+              variationId: override.variationId,
+              isAvailable: override.isAvailable!,
             })),
           });
         }
@@ -267,34 +420,53 @@ export class BranchOverrideRepository {
     );
   }
 
-  private pricesMatch(
+  private overridesMatch(
     currentBasePrice: Prisma.Decimal | null,
-    currentVariations: Array<{
+    currentIsAvailable: boolean,
+    currentPrices: Array<{
       variationId: string;
       priceOverride: Prisma.Decimal;
     }>,
+    currentAvailabilities: Array<{ variationId: string; isAvailable: boolean }>,
     desired: BranchPriceWriteInput,
   ) {
-    if (!this.decimalsEqual(currentBasePrice, desired.basePriceOverride)) {
+    if (!this.decimalsEqual(currentBasePrice, desired.basePriceOverride))
       return false;
-    }
-    const desiredVariations = desired.variationOverrides.filter(
+    if (
+      desired.isAvailable !== undefined &&
+      currentIsAvailable !== desired.isAvailable
+    )
+      return false;
+    const desiredPrices = desired.variationOverrides.filter(
       (override) => override.priceOverride !== null,
     );
-    if (currentVariations.length !== desiredVariations.length) {
-      return false;
-    }
-    const currentByVariation = new Map(
-      currentVariations.map((override) => [
+    if (currentPrices.length !== desiredPrices.length) return false;
+    const currentPriceByVariation = new Map(
+      currentPrices.map((override) => [
         override.variationId,
         override.priceOverride,
       ]),
     );
-    return desiredVariations.every((override) =>
-      this.decimalsEqual(
-        currentByVariation.get(override.variationId) ?? null,
-        override.priceOverride,
-      ),
+    if (
+      !desiredPrices.every((override) =>
+        this.decimalsEqual(
+          currentPriceByVariation.get(override.variationId) ?? null,
+          override.priceOverride,
+        ),
+      )
+    )
+      return false;
+    const currentAvailabilityByVariation = new Map(
+      currentAvailabilities.map((override) => [
+        override.variationId,
+        override.isAvailable,
+      ]),
+    );
+    return desired.variationOverrides.every(
+      (override) =>
+        override.isAvailable === undefined ||
+        (currentAvailabilityByVariation.get(override.variationId) ?? true) ===
+          override.isAvailable,
     );
   }
 

@@ -89,6 +89,82 @@ export class DeliverymenRepository {
     });
   }
 
+  findSignupBranch(branchId: string) {
+    return this.prisma.branch.findFirst({
+      where: { id: branchId, deletedAt: null, isActive: true },
+      select: {
+        id: true,
+        tenantId: true,
+        restaurantId: true,
+        restaurant: { select: { id: true, isActive: true, deletedAt: true } },
+      },
+    });
+  }
+
+  findRestaurantSettings(restaurantId: string) {
+    return this.prisma.restaurant.findUnique({
+      where: { id: restaurantId },
+      select: { settings: true },
+    });
+  }
+
+  findRestaurantInTenant(restaurantId: string, tenantId: string) {
+    return this.prisma.restaurant.findFirst({
+      where: { id: restaurantId, tenantId, deletedAt: null },
+      select: { id: true },
+    });
+  }
+
+  findActiveBranch(branchId: string, restaurantId: string) {
+    return this.prisma.branch.findFirst({
+      where: { id: branchId, restaurantId, deletedAt: null, isActive: true },
+      select: { id: true, restaurantId: true, tenantId: true },
+    });
+  }
+
+  findActiveByEmail(restaurantId: string, email: string, excludeId?: string) {
+    return this.prisma.deliveryman.findFirst({
+      where: {
+        restaurantId,
+        email,
+        deletedAt: null,
+        ...(excludeId ? { id: { not: excludeId } } : {}),
+      },
+      select: { id: true },
+    });
+  }
+
+  findActiveByPhone(branchId: string, phone: string, excludeId?: string) {
+    return this.prisma.deliveryman.findFirst({
+      where: {
+        branchId,
+        phone,
+        deletedAt: null,
+        ...(excludeId ? { id: { not: excludeId } } : {}),
+      },
+      select: { id: true },
+    });
+  }
+
+  findDeletedForReuse(
+    restaurantId: string,
+    branchId: string,
+    email: string,
+    phone: string,
+  ) {
+    return this.prisma.deliveryman.findFirst({
+      where: {
+        deletedAt: { not: null },
+        OR: [
+          { restaurantId, email },
+          { branchId, phone },
+        ],
+      },
+      select: { id: true },
+      orderBy: { updatedAt: 'desc' },
+    });
+  }
+
   async list(
     restaurantId: string | undefined,
     query: QueryDto & { branchId?: string; status?: string },

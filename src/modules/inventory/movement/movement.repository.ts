@@ -12,6 +12,10 @@ export class InventoryMovementRepository {
     return tx ?? this.prisma;
   }
 
+  transaction<T>(work: (tx: PrismaTx) => Promise<T>): Promise<T> {
+    return this.prisma.$transaction(work);
+  }
+
   async create(
     data: Prisma.InventoryMovementUncheckedCreateInput,
     tx?: PrismaTx,

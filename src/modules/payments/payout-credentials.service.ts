@@ -57,7 +57,9 @@ export class PayoutCredentialsService {
       const value: unknown = JSON.parse(decrypted.toString('utf8'));
 
       if (!value || typeof value !== 'object' || Array.isArray(value)) {
-        throw new Error('Invalid decrypted payout credentials');
+        throw new InternalServerErrorException(
+          'Invalid decrypted payout credentials',
+        );
       }
 
       return Object.fromEntries(

@@ -18,6 +18,7 @@ describe('LoyaltyWalletService', () => {
       findProfileMetadata: jest.fn(),
       findRestaurantSettings: jest.fn(),
       findRestaurantScope: jest.fn(),
+      findRestaurantContext: jest.fn(),
       findWalletAccount: jest.fn(),
       createWalletAccount: jest.fn(),
       updateWalletAccount: jest.fn(),
@@ -45,6 +46,9 @@ describe('LoyaltyWalletService', () => {
         callback({}),
       ),
     };
+    repository.findRestaurantContext.mockImplementation(
+      () => prisma.restaurant.findFirst() as never,
+    );
 
     const service = new LoyaltyWalletService(
       repository as never,

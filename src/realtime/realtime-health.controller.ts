@@ -1,4 +1,5 @@
 import { Controller, Get, ServiceUnavailableException } from '@nestjs/common';
+import { Public } from '../common/decorators';
 import { RealtimeAdapterReadinessService } from './realtime-adapter-readiness.service';
 import { RealtimeOutboxDispatcherService } from './realtime-outbox-dispatcher.service';
 
@@ -9,6 +10,7 @@ type ReadyBody = {
 };
 
 @Controller()
+@Public()
 export class RealtimeHealthController {
   constructor(
     private readonly dispatcher: RealtimeOutboxDispatcherService,
