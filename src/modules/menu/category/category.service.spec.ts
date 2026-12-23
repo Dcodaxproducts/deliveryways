@@ -1,3 +1,4 @@
+/* eslint-disable @typescript-eslint/no-unsafe-return */
 import { BadRequestException, ForbiddenException } from '@nestjs/common';
 import { UserRoleEnum } from '../../../common/enums';
 import { MenuCategoryService } from './category.service';
@@ -55,10 +56,22 @@ describe('MenuCategoryService', () => {
     const storageService = {
       resolveMediaUrlsDeep: jest.fn((value) => Promise.resolve(value)),
     };
+    Object.assign(categoryRepository, {
+      transaction: prisma.$transaction,
+      restaurantBelongsToTenant: (restaurantId: string, tenantId: string) =>
+        prisma.restaurant.findFirst({
+          where: { id: restaurantId, tenantId, deletedAt: null },
+          select: { id: true },
+        }),
+      findActiveParent: (parentCategoryId: string, restaurantId: string) =>
+        prisma.menuCategory.findFirst({
+          where: { id: parentCategoryId, restaurantId, deletedAt: null },
+          select: { id: true },
+        }),
+    });
 
     const service = new MenuCategoryService(
       categoryRepository as never,
-      prisma as never,
       storageService as never,
     );
 

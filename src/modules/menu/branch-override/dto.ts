@@ -78,6 +78,13 @@ export class BranchVariationPriceOverrideDto {
   @IsString()
   @Matches(MONEY_PATTERN)
   priceOverride!: string | null;
+
+  @ApiPropertyOptional({
+    description: 'Whether this variation is available at the selected branch',
+  })
+  @IsOptional()
+  @IsBoolean()
+  availabilityOverride?: boolean;
 }
 
 export class ReplaceBranchMenuItemPricesDto {
@@ -103,6 +110,13 @@ export class ReplaceBranchMenuItemPricesDto {
   @IsString()
   @Matches(MONEY_PATTERN)
   basePriceOverride!: string | null;
+
+  @ApiPropertyOptional({
+    description: 'Whether this item is available at the selected branch',
+  })
+  @IsOptional()
+  @IsBoolean()
+  itemAvailabilityOverride?: boolean;
 
   @ApiProperty({
     type: [BranchVariationPriceOverrideDto],

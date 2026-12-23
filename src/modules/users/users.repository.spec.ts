@@ -521,3 +521,42 @@ describe('UsersRepository', () => {
     expect(modelMocks.get('user')?.deleteMany).not.toHaveBeenCalled();
   });
 });
+
+describe('UsersRepository stale user cleanup', () => {
+  it('deletes one deterministic bounded batch', async () => {
+    const tx = {
+      user: {
+        findMany: jest.fn().mockResolvedValue([{ id: 'user-1' }]),
+        deleteMany: jest.fn().mockResolvedValue({ count: 1 }),
+      },
+      profile: {
+        deleteMany: jest.fn().mockResolvedValue({ count: 1 }),
+      },
+    };
+    const prisma = {
+      $transaction: jest.fn(
+        (callback: (transaction: typeof tx) => Promise<unknown>) =>
+          callback(tx),
+      ),
+    };
+    const repository = new UsersRepository(prisma as never);
+    const threshold = new Date('2026-12-22T00:00:00.000Z');
+
+    await expect(
+      repository.deleteStaleUnverifiedUsers(threshold),
+    ).resolves.toBe(1);
+    expect(tx.user.findMany).toHaveBeenCalledWith({
+      where: {
+        isVerified: false,
+        createdAt: { lt: threshold },
+        tenantId: null,
+      },
+      orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+      take: 500,
+      select: { id: true },
+    });
+    expect(tx.profile.deleteMany).toHaveBeenCalledWith({
+      where: { userId: { in: ['user-1'] } },
+    });
+  });
+});

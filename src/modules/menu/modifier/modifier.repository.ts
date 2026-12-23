@@ -16,6 +16,32 @@ export class ModifierRepository {
     return tx ?? this.prisma;
   }
 
+  transaction<T>(operation: (tx: PrismaTx) => Promise<T>): Promise<T> {
+    return this.prisma.$transaction(operation);
+  }
+
+  findMenuItemById(id: string) {
+    return this.prisma.menuItem.findUnique({ where: { id } });
+  }
+
+  findMenuCategoryById(id: string) {
+    return this.prisma.menuCategory.findUnique({ where: { id } });
+  }
+
+  findActiveMenuCategories(restaurantId: string, ids: string[]) {
+    return this.prisma.menuCategory.findMany({
+      where: { id: { in: ids }, restaurantId, deletedAt: null },
+      select: { id: true },
+    });
+  }
+
+  restaurantBelongsToTenant(restaurantId: string, tenantId: string) {
+    return this.prisma.restaurant.findFirst({
+      where: { id: restaurantId, tenantId, deletedAt: null },
+      select: { id: true },
+    });
+  }
+
   private resolveModifierCategoryOrderBy(
     query: ListModifierCategoriesDto,
   ): Prisma.ModifierCategoryOrderByWithRelationInput[] {

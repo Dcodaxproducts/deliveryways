@@ -4,15 +4,13 @@ import { UserRoleEnum } from '../../common/enums';
 
 describe('StaffMenuAccessService', () => {
   const makeService = (staff: unknown) => {
-    const prisma = {
-      staffUser: {
-        findUnique: jest.fn().mockResolvedValue(staff),
-      },
+    const repository = {
+      findStaffAccessById: jest.fn().mockResolvedValue(staff),
     };
 
     return {
-      service: new StaffMenuAccessService(prisma as never),
-      prisma,
+      service: new StaffMenuAccessService(repository as never),
+      repository,
     };
   };
 
@@ -41,6 +39,57 @@ describe('StaffMenuAccessService', () => {
     await expect(
       service.assertCanAccessRestaurant(user, 'restaurant-1', 'write'),
     ).resolves.toBeUndefined();
+  });
+
+  it('allows granular update permission for aggregate reads and updates', async () => {
+    const { service } = makeService({
+      id: 'staff-1',
+      restaurantId: 'restaurant-1',
+      branchId: 'branch-1',
+      restaurantAccess: {
+        restaurantIds: ['restaurant-1'],
+        branchIds: ['branch-1'],
+      },
+      isActive: true,
+      deletedAt: null,
+      staffRole: {
+        permissions: [{ access: 'menu-management', operations: ['update'] }],
+        restaurantAccess: null,
+        isActive: true,
+        deletedAt: null,
+      },
+    });
+
+    await expect(
+      service.assertCanAccessBranch(user, 'branch-1', 'restaurant-1', 'read'),
+    ).resolves.toBeUndefined();
+    await expect(
+      service.assertCanAccessBranch(user, 'branch-1', 'restaurant-1', 'update'),
+    ).resolves.toBeUndefined();
+  });
+
+  it('rejects POS-only permission for ordinary staff aggregate access', async () => {
+    const { service } = makeService({
+      id: 'staff-1',
+      restaurantId: 'restaurant-1',
+      branchId: 'branch-1',
+      restaurantAccess: {
+        restaurantIds: ['restaurant-1'],
+        branchIds: ['branch-1'],
+      },
+      isActive: true,
+      deletedAt: null,
+      staffRole: {
+        permissions: [{ access: 'auto-printing-pos', operations: ['update'] }],
+        restaurantAccess: null,
+        isActive: true,
+        deletedAt: null,
+      },
+    });
+
+    await expect(
+      service.assertCanAccessBranch(user, 'branch-1', 'restaurant-1', 'update'),
+    ).rejects.toBeInstanceOf(ForbiddenException);
   });
 
   it('denies staff menu writes without write permission', async () => {

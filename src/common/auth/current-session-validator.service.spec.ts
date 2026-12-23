@@ -12,7 +12,13 @@ describe('CurrentSessionValidator', () => {
     deliveryman: { findUnique: jest.fn() },
     branch: { findFirst: jest.fn() },
   };
-  const validator = new CurrentSessionValidator(prisma as never);
+  const repository = {
+    findUser: prisma.user.findUnique,
+    findStaff: prisma.staffUser.findUnique,
+    findDeliveryman: prisma.deliveryman.findUnique,
+    findScopedBranch: prisma.branch.findFirst,
+  };
+  const validator = new CurrentSessionValidator(repository as never);
   const baseUser: AuthUserContext = {
     uid: 'user-1',
     actorType: 'USER',

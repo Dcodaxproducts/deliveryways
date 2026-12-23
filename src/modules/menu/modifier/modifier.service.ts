@@ -8,7 +8,6 @@ import { ModifierSelectionType, Prisma } from '@prisma/client';
 import { AuthUserContext } from '../../../common/decorators';
 import { UserRoleEnum } from '../../../common/enums';
 import { buildPaginationMeta } from '../../../common/utils';
-import { PrismaService } from '../../../database';
 import {
   AttachModifierGroupDto,
   AttachModifierToGroupDto,
@@ -31,7 +30,6 @@ import { ModifierRepository } from './modifier.repository';
 export class ModifierService {
   constructor(
     private readonly modifierRepository: ModifierRepository,
-    private readonly prisma: PrismaService,
     private readonly staffMenuAccessService: StaffMenuAccessService,
   ) {}
 
@@ -257,7 +255,7 @@ export class ModifierService {
 
     await this.ensureWriteAccess(user, group.restaurantId);
 
-    const data = await this.prisma.$transaction(async (tx) => {
+    const data = await this.modifierRepository.transaction(async (tx) => {
       await this.modifierRepository.deleteGroupItemLinks(id, tx);
       await this.modifierRepository.deleteGroupCategoryLinks(id, tx);
       await this.modifierRepository.deleteGroupModifierLinks(id, tx);
@@ -286,7 +284,7 @@ export class ModifierService {
       );
     }
 
-    const data = await this.prisma.$transaction(async (tx) => {
+    const data = await this.modifierRepository.transaction(async (tx) => {
       const modifier = await this.modifierRepository.createModifier(
         {
           restaurant: { connect: { id: restaurantId } },
@@ -338,7 +336,7 @@ export class ModifierService {
       }
     }
 
-    const data = await this.prisma.$transaction(async (tx) => {
+    const data = await this.modifierRepository.transaction(async (tx) => {
       const duplicated = await this.modifierRepository.createModifier(
         {
           restaurant: { connect: { id: modifier.restaurantId } },
@@ -393,7 +391,7 @@ export class ModifierService {
       }
     }
 
-    const data = await this.prisma.$transaction(async (tx) => {
+    const data = await this.modifierRepository.transaction(async (tx) => {
       return this.modifierRepository.updateModifier(
         id,
         {
@@ -504,9 +502,7 @@ export class ModifierService {
     groupId: string,
     dto: AttachModifierGroupDto,
   ) {
-    const item = await this.prisma.menuItem.findUnique({
-      where: { id: itemId },
-    });
+    const item = await this.modifierRepository.findMenuItemById(itemId);
     if (!item || item.deletedAt) {
       throw new NotFoundException('Menu item not found');
     }
@@ -543,7 +539,7 @@ export class ModifierService {
     groupId: string,
   ) {
     const [item, group] = await Promise.all([
-      this.prisma.menuItem.findUnique({ where: { id: itemId } }),
+      this.modifierRepository.findMenuItemById(itemId),
       this.modifierRepository.findGroupById(groupId),
     ]);
 
@@ -576,9 +572,8 @@ export class ModifierService {
     groupId: string,
     dto: AttachModifierGroupDto,
   ) {
-    const category = await this.prisma.menuCategory.findUnique({
-      where: { id: categoryId },
-    });
+    const category =
+      await this.modifierRepository.findMenuCategoryById(categoryId);
     if (!category || category.deletedAt) {
       throw new NotFoundException('Menu category not found');
     }
@@ -613,9 +608,8 @@ export class ModifierService {
   }
 
   async listCategoryGroups(user: AuthUserContext, categoryId: string) {
-    const category = await this.prisma.menuCategory.findUnique({
-      where: { id: categoryId },
-    });
+    const category =
+      await this.modifierRepository.findMenuCategoryById(categoryId);
     if (!category || category.deletedAt) {
       throw new NotFoundException('Menu category not found');
     }
@@ -666,14 +660,10 @@ export class ModifierService {
 
     const categoryIds = [...new Set(dto.categoryIds)];
     const categories = categoryIds.length
-      ? await this.prisma.menuCategory.findMany({
-          where: {
-            id: { in: categoryIds },
-            restaurantId: group.restaurantId,
-            deletedAt: null,
-          },
-          select: { id: true },
-        })
+      ? await this.modifierRepository.findActiveMenuCategories(
+          group.restaurantId,
+          categoryIds,
+        )
       : [];
 
     if (categories.length !== categoryIds.length) {
@@ -682,7 +672,7 @@ export class ModifierService {
       );
     }
 
-    const data = await this.prisma.$transaction((tx) =>
+    const data = await this.modifierRepository.transaction((tx) =>
       this.modifierRepository.syncGroupCategories(groupId, categoryIds, tx),
     );
 
@@ -1068,10 +1058,10 @@ export class ModifierService {
     tenantId: string,
     restaurantId: string,
   ) {
-    const restaurant = await this.prisma.restaurant.findFirst({
-      where: { id: restaurantId, tenantId, deletedAt: null },
-      select: { id: true },
-    });
+    const restaurant = await this.modifierRepository.restaurantBelongsToTenant(
+      restaurantId,
+      tenantId,
+    );
 
     if (!restaurant) {
       throw new ForbiddenException(

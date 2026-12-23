@@ -37,10 +37,25 @@ describe('MenuIntegrationCatalogService', () => {
         pricingMode: MenuItemPricingMode.MULTIPLE,
         basePrice: new Prisma.Decimal(10),
         branchOverrides: [{ priceOverride: new Prisma.Decimal(12) }],
+        branchVariationOverrides: [
+          {
+            variationId: 'large',
+            priceOverride: new Prisma.Decimal(16),
+          },
+        ],
+        branchVariationAvailabilityOverrides: [
+          { variationId: 'large', isAvailable: true },
+          { variationId: 'small', isAvailable: false },
+        ],
+        category: { variationLinks: [], variations: [] },
         variationPriceOverrides: [
           {
             price: new Prisma.Decimal(15),
             variation: { id: 'large', name: 'Large', sku: null },
+          },
+          {
+            price: new Prisma.Decimal(11),
+            variation: { id: 'small', name: 'Small', sku: null },
           },
         ],
       },
@@ -70,7 +85,7 @@ describe('MenuIntegrationCatalogService', () => {
       expect.objectContaining({
         key: 'item:item-1:variation:large',
         variationId: 'large',
-        price: 15,
+        price: 16,
       }),
       {
         key: 'package:family',
@@ -88,6 +103,11 @@ describe('MenuIntegrationCatalogService', () => {
     expect(result.modifiers).toEqual([
       expect.objectContaining({ key: 'modifier:olives', priceDelta: 2 }),
     ]);
+    expect(result.items).not.toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ variationId: 'small' }),
+      ]),
+    );
   });
 
   it('rejects a branch outside the supplied tenant scope', async () => {

@@ -6,6 +6,7 @@ import { MenuModule } from '../menu/menu.module';
 import { RestaurantsModule } from '../restaurants/restaurants.module';
 import { UsersModule } from '../users/users.module';
 import { DevTestingController } from './dev-testing.controller';
+import { DevTestingRepository } from './dev-testing.repository';
 import { DevTestingService } from './dev-testing.service';
 
 @Module({
@@ -18,6 +19,6 @@ import { DevTestingService } from './dev-testing.service';
     UsersModule,
   ],
   controllers: [DevTestingController],
-  providers: [DevTestingService],
+  providers: [DevTestingRepository, DevTestingService],
 })
 export class DevTestingModule {}

@@ -6,10 +6,10 @@ import {
 } from '@nestjs/common';
 import { AuthUserContext } from '../../common/decorators';
 import { UserRoleEnum } from '../../common/enums';
-import { PaymentStatus, Prisma, SubscriptionStatus } from '@prisma/client';
-import { PrismaService } from '../../database';
+import { PaymentStatus, Prisma } from '@prisma/client';
 import { UsersService } from '../users/users.service';
 import { PaymentsService } from '../payments/payments.service';
+import { AdminUsersRepository } from './admin-users.repository';
 import {
   AdminCustomerDetailsQueryDto,
   AdminForceDeleteUsersDto,
@@ -23,7 +23,7 @@ import {
 export class AdminUsersService {
   constructor(
     private readonly usersService: UsersService,
-    private readonly prisma: PrismaService,
+    private readonly adminUsersRepository: AdminUsersRepository,
     private readonly paymentsService?: PaymentsService,
   ) {}
 
@@ -372,23 +372,9 @@ export class AdminUsersService {
       return null;
     }
 
-    return this.prisma.tenantSubscription.findFirst({
-      where: {
-        tenantId: dbUser.tenantId,
-        restaurantId: { not: null },
-        status: { not: SubscriptionStatus.CANCELLED },
-      },
-      include: {
-        packagePlan: {
-          select: {
-            billingModel: true,
-            planPrice: true,
-            trialDays: true,
-          },
-        },
-      },
-      orderBy: { createdAt: 'desc' },
-    });
+    return this.adminUsersRepository.findLatestRegistrationSubscription(
+      dbUser.tenantId,
+    );
   }
 
   private isPackagePlanPaymentRequiredNow(packagePlan: {
@@ -526,16 +512,11 @@ export class AdminUsersService {
       );
     }
 
-    const branch = await this.prisma.branch.findFirst({
-      where: {
-        id: branchId,
-        tenantId: user.tid,
-        restaurantId: user.rid,
-        isActive: true,
-        deletedAt: null,
-      },
-      select: { id: true },
-    });
+    const branch = await this.adminUsersRepository.findActiveBranch(
+      branchId,
+      user.tid,
+      user.rid,
+    );
     if (!branch) {
       throw new ForbiddenException(
         'Branch admin is not assigned to an active branch',

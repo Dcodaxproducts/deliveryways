@@ -7,6 +7,7 @@ import { StaffAccountType, StaffPanelType } from '@prisma/client';
 import * as request from 'supertest';
 import { App } from 'supertest/types';
 import { Public, PosPrinterAccess } from '../decorators';
+import { CurrentSessionRepository } from '../auth/current-session.repository';
 import { PrismaService } from '../../database';
 import { JwtStrategy } from '../../modules/auth/strategies/jwt.strategy';
 import { OptionalJwtAuthGuard } from '../../modules/storage/optional-jwt-auth.guard';
@@ -63,6 +64,9 @@ describe('global POS guard order (integration)', () => {
   };
 
   beforeAll(async () => {
+    const currentSessionRepository = {
+      findStaff: jest.fn().mockResolvedValue(staff),
+    };
     const prisma = {
       staffUser: { findUnique: jest.fn().mockResolvedValue(staff) },
     };
@@ -81,6 +85,10 @@ describe('global POS guard order (integration)', () => {
             get: (key: string, fallback: string) =>
               key === 'JWT_ACCESS_SECRET' ? 'guard-order-secret' : fallback,
           },
+        },
+        {
+          provide: CurrentSessionRepository,
+          useValue: currentSessionRepository,
         },
         { provide: PrismaService, useValue: prisma },
         CurrentSessionValidator,

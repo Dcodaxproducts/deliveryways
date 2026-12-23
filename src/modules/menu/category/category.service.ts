@@ -8,7 +8,6 @@ import { Prisma } from '@prisma/client';
 import { AuthUserContext } from '../../../common/decorators';
 import { UserRoleEnum } from '../../../common/enums';
 import { buildPaginationMeta } from '../../../common/utils';
-import { PrismaService } from '../../../database';
 import { StorageService } from '../../storage/storage.service';
 import { StaffMenuAccessService } from '../staff-menu-access.service';
 import {
@@ -24,7 +23,6 @@ import { MenuCategoryRepository } from './category.repository';
 export class MenuCategoryService {
   constructor(
     private readonly categoryRepository: MenuCategoryRepository,
-    private readonly prisma: PrismaService,
     private readonly storageService?: StorageService,
     private readonly staffMenuAccessService?: StaffMenuAccessService,
   ) {}
@@ -171,10 +169,7 @@ export class MenuCategoryService {
     }
 
     if (dto.menuId) {
-      const menu = await this.prisma.restaurantMenu.findUnique({
-        where: { id: dto.menuId },
-        select: { id: true, restaurantId: true, deletedAt: true },
-      });
+      const menu = await this.categoryRepository.findMenuForReorder(dto.menuId);
 
       if (!menu || menu.deletedAt) {
         throw new NotFoundException('Restaurant menu not found');
@@ -182,10 +177,11 @@ export class MenuCategoryService {
 
       await this.ensureCanAccessRestaurant(user, menu.restaurantId, 'write');
 
-      const links = await this.prisma.restaurantMenuCategory.findMany({
-        where: { restaurantMenuId: dto.menuId, menuCategoryId: { in: ids } },
-        select: { id: true, menuCategoryId: true },
-      });
+      const links =
+        await this.categoryRepository.findMenuCategoryLinksForReorder(
+          dto.menuId,
+          ids,
+        );
 
       if (links.length !== ids.length) {
         throw new BadRequestException(
@@ -197,21 +193,15 @@ export class MenuCategoryService {
         dto.items.map((item) => [item.id, item.sortOrder]),
       );
 
-      await this.prisma.$transaction(
-        links.map((link) =>
-          this.prisma.restaurantMenuCategory.update({
-            where: { id: link.id },
-            data: {
-              sortOrder: sortOrderByCategoryId.get(link.menuCategoryId) ?? 0,
-            },
-          }),
-        ),
+      await this.categoryRepository.reorderMenuCategoryLinks(
+        links.map((link) => ({
+          id: link.id,
+          sortOrder: sortOrderByCategoryId.get(link.menuCategoryId) ?? 0,
+        })),
       );
     } else {
-      const categories = await this.prisma.menuCategory.findMany({
-        where: { id: { in: ids }, deletedAt: null },
-        select: { id: true, restaurantId: true },
-      });
+      const categories =
+        await this.categoryRepository.findCategoriesForReorder(ids);
 
       if (categories.length !== ids.length) {
         throw new BadRequestException('One or more categories were not found');
@@ -235,13 +225,11 @@ export class MenuCategoryService {
       const sortOrderById = new Map(
         dto.items.map((item) => [item.id, item.sortOrder]),
       );
-      await this.prisma.$transaction(
-        categories.map((category) =>
-          this.prisma.menuCategory.update({
-            where: { id: category.id },
-            data: { sortOrder: sortOrderById.get(category.id) ?? 0 },
-          }),
-        ),
+      await this.categoryRepository.reorderCategories(
+        categories.map((category) => ({
+          id: category.id,
+          sortOrder: sortOrderById.get(category.id) ?? 0,
+        })),
       );
     }
 
@@ -267,7 +255,7 @@ export class MenuCategoryService {
       );
     }
 
-    const data = await this.prisma.$transaction(async (tx) => {
+    const data = await this.categoryRepository.transaction(async (tx) => {
       const menuItemIds =
         await this.categoryRepository.findActiveItemIdsForCategory(id, tx);
 
@@ -464,10 +452,10 @@ export class MenuCategoryService {
     tenantId: string,
     restaurantId: string,
   ) {
-    const restaurant = await this.prisma.restaurant.findFirst({
-      where: { id: restaurantId, tenantId, deletedAt: null },
-      select: { id: true },
-    });
+    const restaurant = await this.categoryRepository.restaurantBelongsToTenant(
+      restaurantId,
+      tenantId,
+    );
 
     if (!restaurant) {
       throw new ForbiddenException(
@@ -489,14 +477,10 @@ export class MenuCategoryService {
       throw new BadRequestException('Category cannot be parent of itself');
     }
 
-    const parent = await this.prisma.menuCategory.findFirst({
-      where: {
-        id: parentCategoryId,
-        restaurantId,
-        deletedAt: null,
-      },
-      select: { id: true },
-    });
+    const parent = await this.categoryRepository.findActiveParent(
+      parentCategoryId,
+      restaurantId,
+    );
 
     if (!parent) {
       throw new BadRequestException('Parent category not found in restaurant');

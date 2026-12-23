@@ -3,8 +3,7 @@ import {
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
-import { AddressRefType, Prisma, UserRole } from '@prisma/client';
-import { PrismaService } from '../../database';
+import { Prisma, UserRole } from '@prisma/client';
 import { AuthUserContext } from '../../common/decorators';
 import { UserRoleEnum } from '../../common/enums';
 import { AuthService } from '../auth/auth.service';
@@ -16,6 +15,7 @@ import { MenuItemService } from '../menu/item/item.service';
 import { MenuVariationService } from '../menu/variation/variation.service';
 import { UsersService } from '../users/users.service';
 import { DevBootstrapStoreDto, DevTestingUserIdentifierDto } from './dto';
+import { DevTestingRepository } from './dev-testing.repository';
 
 type ResolvedDevUser = {
   id: string;
@@ -46,7 +46,7 @@ export class DevTestingService {
     private readonly inventoryCategoryService: InventoryCategoryService,
     private readonly inventoryItemService: InventoryItemService,
     private readonly usersService: UsersService,
-    private readonly prisma: PrismaService,
+    private readonly devTestingRepository: DevTestingRepository,
   ) {}
 
   async bootstrapStore(dto: DevBootstrapStoreDto) {
@@ -178,14 +178,7 @@ export class DevTestingService {
   }
 
   private async resolveBootstrapPackagePlanId(): Promise<string> {
-    const packagePlan = await this.prisma.packagePlan.findFirst({
-      where: {
-        isActive: true,
-        deletedAt: null,
-      },
-      orderBy: [{ isDefault: 'desc' }, { createdAt: 'asc' }],
-      select: { id: true },
-    });
+    const packagePlan = await this.devTestingRepository.findActivePackagePlan();
 
     if (!packagePlan) {
       throw new BadRequestException(
@@ -262,52 +255,8 @@ export class DevTestingService {
   async lookupAccountsByEmail(email: string) {
     const normalizedEmail = email.trim().toLowerCase();
 
-    const [users, staffUsers, deliverymen] = await Promise.all([
-      this.prisma.user.findMany({
-        where: {
-          email: { equals: normalizedEmail, mode: 'insensitive' },
-        },
-        select: {
-          id: true,
-          email: true,
-          role: true,
-          restaurantId: true,
-          isActive: true,
-          deletedAt: true,
-        },
-        orderBy: [{ createdAt: 'asc' }],
-      }),
-      this.prisma.staffUser.findMany({
-        where: {
-          email: { equals: normalizedEmail, mode: 'insensitive' },
-        },
-        select: {
-          id: true,
-          email: true,
-          panelType: true,
-          restaurantId: true,
-          branchId: true,
-          isActive: true,
-          deletedAt: true,
-        },
-        orderBy: [{ createdAt: 'asc' }],
-      }),
-      this.prisma.deliveryman.findMany({
-        where: {
-          email: { equals: normalizedEmail, mode: 'insensitive' },
-        },
-        select: {
-          id: true,
-          email: true,
-          restaurantId: true,
-          branchId: true,
-          status: true,
-          isActive: true,
-          deletedAt: true,
-        },
-        orderBy: [{ createdAt: 'asc' }],
-      }),
-    ]);
+    const { users, staffUsers, deliverymen } =
+      await this.devTestingRepository.findAccountsByEmail(normalizedEmail);
 
     const accounts: DevLookupAccount[] = [
       ...users.map((item) => ({
@@ -396,99 +345,7 @@ export class DevTestingService {
 
   private async deleteCustomerWithDependencies(user: ResolvedDevUser) {
     try {
-      await this.prisma.$transaction(async (tx) => {
-        const orders = await tx.order.findMany({
-          where: { customerId: user.id },
-          select: { id: true },
-        });
-        const orderIds = orders.map((order) => order.id);
-
-        const paymentTransactions = orderIds.length
-          ? await tx.paymentTransaction.findMany({
-              where: { orderId: { in: orderIds } },
-              select: { id: true },
-            })
-          : [];
-        const paymentTransactionIds = paymentTransactions.map(
-          (transaction) => transaction.id,
-        );
-
-        await tx.notification.deleteMany({
-          where: {
-            OR: [
-              { recipientUserId: user.id },
-              ...(orderIds.length > 0 ? [{ orderId: { in: orderIds } }] : []),
-              ...(paymentTransactionIds.length > 0
-                ? [{ paymentTransactionId: { in: paymentTransactionIds } }]
-                : []),
-            ],
-          },
-        });
-
-        await tx.chatMessage.deleteMany({
-          where: { senderUserId: user.id },
-        });
-        await tx.chatThread.deleteMany({
-          where: { customerId: user.id },
-        });
-
-        await tx.groupOrderParticipant.deleteMany({
-          where: { userId: user.id },
-        });
-        await tx.groupOrderSession.deleteMany({
-          where: { hostUserId: user.id },
-        });
-
-        await tx.posOrderDraft.deleteMany({
-          where: { customerId: user.id },
-        });
-
-        await tx.couponUsage.deleteMany({
-          where: { customerId: user.id },
-        });
-        await tx.walletTransaction.deleteMany({
-          where: { customerId: user.id },
-        });
-        await tx.loyaltyTransaction.deleteMany({
-          where: { customerId: user.id },
-        });
-
-        if (orderIds.length > 0) {
-          await tx.paymentTransaction.deleteMany({
-            where: { orderId: { in: orderIds } },
-          });
-          await tx.orderItem.deleteMany({
-            where: { orderId: { in: orderIds } },
-          });
-        }
-
-        await tx.order.deleteMany({
-          where: { customerId: user.id },
-        });
-
-        await tx.walletAccount.deleteMany({
-          where: { customerId: user.id },
-        });
-        await tx.loyaltyAccount.deleteMany({
-          where: { customerId: user.id },
-        });
-
-        await tx.cart.deleteMany({
-          where: { customerId: user.id },
-        });
-        await tx.address.deleteMany({
-          where: {
-            referenceId: user.id,
-            refType: AddressRefType.USER,
-          },
-        });
-        await tx.profile.deleteMany({
-          where: { userId: user.id },
-        });
-        await tx.user.delete({
-          where: { id: user.id },
-        });
-      });
+      await this.devTestingRepository.deleteCustomerWithDependencies(user.id);
     } catch (error) {
       this.rethrowDeleteError(user, error);
     }
@@ -515,46 +372,14 @@ export class DevTestingService {
     }
 
     try {
-      await this.prisma.$transaction(async (tx) => {
-        await tx.branch.updateMany({
-          where: { managerId: user.id },
-          data: { managerId: null },
-        });
-        await tx.inventoryMovement.updateMany({
-          where: { createdByUserId: user.id },
-          data: { createdByUserId: null },
-        });
-        await tx.notification.deleteMany({
-          where: { recipientUserId: user.id },
-        });
-        await tx.chatMessage.deleteMany({
-          where: { senderUserId: user.id },
-        });
-        await tx.profile.deleteMany({
-          where: { userId: user.id },
-        });
-        await tx.user.delete({
-          where: { id: user.id },
-        });
-      });
+      await this.devTestingRepository.deleteNonCustomerUser(user.id);
     } catch (error) {
       this.rethrowDeleteError(user, error);
     }
   }
 
   private async getBusinessAdminDeletionBlockers(userId: string) {
-    const [tenantOwnerships, staffRoles, staffUsers] =
-      await this.prisma.$transaction([
-        this.prisma.tenant.count({ where: { ownerId: userId } }),
-        this.prisma.staffRole.count({ where: { ownerUserId: userId } }),
-        this.prisma.staffUser.count({ where: { ownerUserId: userId } }),
-      ]);
-
-    return {
-      tenantOwnerships,
-      staffRoles,
-      staffUsers,
-    };
+    return this.devTestingRepository.getBusinessAdminDeletionBlockers(userId);
   }
 
   private rethrowDeleteError(user: ResolvedDevUser, error: unknown): never {

@@ -28,9 +28,16 @@ const makeService = (rows: Rows) => {
       findUnique: jest.fn().mockResolvedValue(rows.thread ?? null),
     },
   };
+  const repository = {
+    findUsers: prisma.user.findMany,
+    findStaff: prisma.staffUser.findMany,
+    findDeliverymen: prisma.deliveryman.findMany,
+    findOrder: prisma.order.findUnique,
+    findChatThread: prisma.chatThread.findUnique,
+  };
   return {
     prisma,
-    service: new RealtimeDeliveryAuthorizationService(prisma as never),
+    service: new RealtimeDeliveryAuthorizationService(repository as never),
   };
 };
 
@@ -268,10 +275,7 @@ describe('RealtimeDeliveryAuthorizationService', () => {
     expect(prisma.user.findMany).toHaveBeenCalledTimes(1);
     expect(prisma.staffUser.findMany).not.toHaveBeenCalled();
     expect(prisma.deliveryman.findMany).not.toHaveBeenCalled();
-    const where = (prisma.user.findMany.mock.calls as unknown[][])[0][0] as {
-      where: { id: { in: string[] } };
-    };
-    expect(where.where.id.in).toEqual(['customer-1']);
+    expect(prisma.user.findMany).toHaveBeenCalledWith(['customer-1']);
   });
 
   it('resolves the current order and thread scope', async () => {

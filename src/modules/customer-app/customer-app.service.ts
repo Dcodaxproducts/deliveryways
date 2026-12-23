@@ -3655,6 +3655,14 @@ export class CustomerAppService {
         priceOverride: Prisma.Decimal | null;
         isAvailable: boolean;
       }>;
+      branchVariationOverrides?: Array<{
+        variationId: string;
+        priceOverride: Prisma.Decimal;
+      }>;
+      branchVariationAvailabilityOverrides?: Array<{
+        variationId: string;
+        isAvailable: boolean;
+      }>;
     },
     promotions: Array<Record<string, unknown>> = [],
     happyHours: Array<Record<string, unknown>> = [],
@@ -5192,6 +5200,14 @@ export class CustomerAppService {
 
   private resolvePublicItemVariations(item: {
     id: string;
+    branchVariationOverrides?: Array<{
+      variationId: string;
+      priceOverride: Prisma.Decimal;
+    }>;
+    branchVariationAvailabilityOverrides?: Array<{
+      variationId: string;
+      isAvailable: boolean;
+    }>;
     variations?: PublicMenuItemVariation[];
     variationPriceOverrides?: PublicMenuItemVariationOverride[];
     category?: {
@@ -5204,26 +5220,59 @@ export class CustomerAppService {
       }>;
     };
   }) {
+    let variations: PublicMenuItemVariation[] | undefined;
     if (item.variationPriceOverrides?.length) {
-      return item.variationPriceOverrides.map((override) => ({
+      variations = item.variationPriceOverrides.map((override) => ({
         ...override.variation,
         price: override.price,
         pickupPrice: override.pickupPrice ?? null,
         displayText: override.displayText ?? null,
         itemPriceOverrides: [{ ...override, menuItemId: override.menuItemId }],
       }));
-    }
-
-    if (item.category?.variationLinks?.length) {
-      return item.category.variationLinks.map((link) => ({
+    } else if (item.category?.variationLinks?.length) {
+      variations = item.category.variationLinks.map((link) => ({
         ...link.variation,
         sortOrder: link.sortOrder,
         isDefault: link.isDefault,
         isActive: link.isActive,
       }));
+    } else {
+      variations = item.variations ?? item.category?.variations;
     }
-
-    return item.variations ?? item.category?.variations;
+    const branchPrices = new Map(
+      (item.branchVariationOverrides ?? []).map((override) => [
+        override.variationId,
+        override.priceOverride,
+      ]),
+    );
+    const branchAvailability = new Map(
+      (item.branchVariationAvailabilityOverrides ?? []).map((override) => [
+        override.variationId,
+        override.isAvailable,
+      ]),
+    );
+    return (variations ?? []).flatMap((variation) => {
+      const availability = branchAvailability.get(variation.id);
+      const branchPrice = branchPrices.get(variation.id);
+      return availability === false
+        ? []
+        : [
+            {
+              ...variation,
+              price: branchPrice ?? variation.price,
+              itemPriceOverrides: branchPrice
+                ? [
+                    {
+                      menuItemId: item.id,
+                      price: branchPrice,
+                      pickupPrice: null,
+                      displayText: null,
+                    },
+                  ]
+                : variation.itemPriceOverrides,
+            },
+          ];
+    });
   }
 
   private normalizeVariations<

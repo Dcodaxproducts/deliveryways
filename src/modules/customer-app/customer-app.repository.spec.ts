@@ -421,6 +421,8 @@ describe('CustomerAppRepository', () => {
     expect(Object.keys(itemQuery.include).sort()).toEqual([
       '_count',
       'branchOverrides',
+      'branchVariationAvailabilityOverrides',
+      'branchVariationOverrides',
       'category',
       'categoryLinks',
       'menuLinks',

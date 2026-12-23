@@ -12,6 +12,7 @@ import { RealtimeAdapterReadinessService } from './realtime-adapter-readiness.se
 import { RealtimeDeliveryService } from './realtime-delivery.service';
 import { RealtimeHealthController } from './realtime-health.controller';
 import { RealtimeDeliveryAuthorizationService } from './realtime-delivery-authorization.service';
+import { RealtimeDeliveryAuthorizationRepository } from './realtime-delivery-authorization.repository';
 import { RealtimeOutboxDispatcherService } from './realtime-outbox-dispatcher.service';
 import {
   CurrentSessionModule,
@@ -41,6 +42,7 @@ import {
   providers: [
     ChatGateway,
     OrderTrackingGateway,
+    RealtimeDeliveryAuthorizationRepository,
     RealtimeDeliveryAuthorizationService,
     RealtimeOutboxDispatcherService,
     RealtimeAdapterReadinessService,

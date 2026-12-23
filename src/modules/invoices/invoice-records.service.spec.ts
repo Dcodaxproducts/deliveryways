@@ -2,7 +2,7 @@ import {
   GeneratedInvoiceEventType,
   GeneratedInvoiceStatus,
 } from '@prisma/client';
-import { InvoiceRecordsService } from './invoice-records.service';
+import { InvoiceRecordsRepository } from './invoice-records.repository';
 
 describe('InvoiceRecordsService', () => {
   it('records a resend and updates the generated invoice delivery state', async () => {
@@ -48,7 +48,7 @@ describe('InvoiceRecordsService', () => {
           callback(transactionClient),
       ),
     };
-    const service = new InvoiceRecordsService(prisma as never);
+    const service = new InvoiceRecordsRepository(prisma as never);
 
     await service.recordEmail('invoice-1', 'billing@restaurant.de', 'super-1');
 

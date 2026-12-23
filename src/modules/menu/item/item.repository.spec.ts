@@ -120,6 +120,155 @@ describe('MenuItemRepository', () => {
     expect(include.category.select).not.toHaveProperty('items');
   });
 
+  it('loads branch-effective card state in the bounded list query without per-item calls', async () => {
+    const { repository, findMany } = createRepository();
+    await repository.list('restaurant-1', {
+      branchId: 'branch-1',
+      page: 1,
+      limit: 25,
+      sortBy: 'sortOrder',
+      sortOrder: 'ASC',
+      includeInactive: true,
+    } as never);
+    const include = findMany.mock.calls[0][0].include as Record<
+      string,
+      unknown
+    >;
+    expect(include).toMatchObject({
+      branchOverrides: { where: { branchId: 'branch-1' }, take: 1 },
+      branchVariationAvailabilityOverrides: {
+        where: { branchId: 'branch-1' },
+      },
+    });
+    expect(findMany).toHaveBeenCalledTimes(1);
+  });
+
+  it('returns the exact nested branchManagement card contract and counts inactive variations unavailable', async () => {
+    const { repository, findMany } = createRepository();
+    findMany.mockResolvedValue([
+      {
+        id: 'item-1',
+        basePrice: new Prisma.Decimal('10.00'),
+        isActive: true,
+        category: {
+          variations: [
+            {
+              id: 'active',
+              isActive: true,
+              price: new Prisma.Decimal('2.00'),
+              itemPriceOverrides: [],
+              modifierPriceOverrides: [],
+            },
+            {
+              id: 'inactive',
+              isActive: false,
+              price: new Prisma.Decimal('3.00'),
+              itemPriceOverrides: [],
+              modifierPriceOverrides: [],
+            },
+          ],
+          variationLinks: [],
+          modifierLinks: [],
+        },
+        variationPriceOverrides: [],
+        variationModifierPriceOverrides: [],
+        modifierPriceOverrides: [],
+        modifierLinks: [],
+        categoryLinks: [],
+        cuisineLinks: [],
+        menuLinks: [],
+        branchOverrides: [
+          {
+            priceOverride: new Prisma.Decimal('11.50'),
+            isAvailable: false,
+          },
+        ],
+        branchVariationAvailabilityOverrides: [],
+        _count: { modifierLinks: 0, menuLinks: 0 },
+      },
+    ]);
+
+    const result = await repository.list('restaurant-1', {
+      branchId: 'branch-1',
+      includeInactive: true,
+      page: 1,
+      limit: 25,
+      sortBy: 'sortOrder',
+      sortOrder: 'ASC',
+    } as never);
+
+    expect(result.items[0].branchManagement).toEqual({
+      branchId: 'branch-1',
+      effectivePrice: new Prisma.Decimal('11.50'),
+      priceSource: 'BRANCH_OVERRIDE',
+      baseAvailability: true,
+      availabilityOverride: false,
+      effectiveAvailability: false,
+      availabilitySource: 'BRANCH_OVERRIDE',
+      variationCount: 2,
+      availableVariationCount: 1,
+      unavailableVariationCount: 1,
+    });
+  });
+
+  it.each([
+    ['master-inactive/link-active', false, true],
+    ['master-active/link-inactive', true, false],
+  ] as const)(
+    'counts %s variation unavailable',
+    async (_label, masterActive, linkActive) => {
+      const { repository, findMany } = createRepository();
+      findMany.mockResolvedValue([
+        {
+          id: 'item-1',
+          basePrice: new Prisma.Decimal(10),
+          isActive: true,
+          category: {
+            variations: [],
+            variationLinks: [
+              {
+                sortOrder: 1,
+                isDefault: true,
+                isActive: linkActive,
+                variation: {
+                  id: 'variation-1',
+                  isActive: masterActive,
+                  price: new Prisma.Decimal(2),
+                  itemPriceOverrides: [],
+                  modifierPriceOverrides: [],
+                },
+              },
+            ],
+            modifierLinks: [],
+          },
+          variationPriceOverrides: [],
+          variationModifierPriceOverrides: [],
+          modifierPriceOverrides: [],
+          modifierLinks: [],
+          categoryLinks: [],
+          cuisineLinks: [],
+          menuLinks: [],
+          branchOverrides: [],
+          branchVariationAvailabilityOverrides: [],
+          _count: { modifierLinks: 0, menuLinks: 0 },
+        },
+      ]);
+      const result = await repository.list('restaurant-1', {
+        branchId: 'branch-1',
+        includeInactive: true,
+        page: 1,
+        limit: 25,
+        sortBy: 'sortOrder',
+        sortOrder: 'ASC',
+      } as never);
+      expect(result.items[0].branchManagement).toMatchObject({
+        variationCount: 1,
+        availableVariationCount: 0,
+        unavailableVariationCount: 1,
+      });
+    },
+  );
+
   it('loads shared and item-scoped variation modifier prices separately', async () => {
     const { repository, findMany } = createRepository();
 

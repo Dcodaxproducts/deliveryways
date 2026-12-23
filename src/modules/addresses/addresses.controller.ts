@@ -12,13 +12,13 @@ import {
 import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
 import { CurrentUser } from '../../common/decorators';
 import { AuthUserContext } from '../../common/decorators';
-import { JwtAuthGuard } from '../../common/guards';
+import { JwtAuthGuard, TenantAccessGuard } from '../../common/guards';
 import { AddressesService } from './addresses.service';
 import { CreateAddressDto, ListAddressesDto, UpdateAddressDto } from './dto';
 
 @ApiTags('Addresses')
 @ApiBearerAuth()
-@UseGuards(JwtAuthGuard)
+@UseGuards(JwtAuthGuard, TenantAccessGuard)
 @Controller('addresses')
 export class AddressesController {
   constructor(private readonly addressesService: AddressesService) {}

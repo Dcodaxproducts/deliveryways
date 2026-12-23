@@ -1,6 +1,7 @@
 import { ExecutionContext, RequestMethod } from '@nestjs/common';
 import { PATH_METADATA, METHOD_METADATA } from '@nestjs/common/constants';
 import { Reflector } from '@nestjs/core';
+import { StaffAccountType } from '@prisma/client';
 import { RolesEnum } from '../enums';
 import { RolesGuard } from './roles.guard';
 
@@ -107,7 +108,9 @@ describe('RolesGuard staff role permissions', () => {
 
   const activeStaffRole = (
     permissions: Array<{ access: string; operations: string[] }>,
+    accountType: StaffAccountType = StaffAccountType.STANDARD,
   ) => ({
+    accountType,
     ownerUserId: 'owner-1',
     staffRoleId: 'role-1',
     panelType: 'SUPER_ADMIN',
@@ -414,6 +417,82 @@ describe('RolesGuard staff role permissions', () => {
         createContext({ uid: 'staff-1', role: RolesEnum.STAFF }),
       ),
     ).rejects.toThrow('Your role does not have access to this action');
+  });
+
+  it('allows POS-only staff to update assigned branch menu state', async () => {
+    const prisma: PrismaMock = {
+      staffUser: {
+        findUnique: jest
+          .fn()
+          .mockResolvedValue(
+            activeStaffRole(
+              [{ access: 'auto-printing-pos', operations: ['manage'] }],
+              StaffAccountType.POS_PRINTER,
+            ),
+          ),
+      },
+      branch: {
+        findFirst: jest.fn().mockResolvedValue({
+          id: 'branch-1',
+          tenantId: 'tenant-1',
+          restaurantId: 'restaurant-1',
+        }),
+      },
+      restaurant: {
+        findFirst: jest.fn().mockResolvedValue({
+          id: 'restaurant-1',
+          tenantId: 'tenant-1',
+        }),
+      },
+    };
+    const guard = createGuard({
+      roles: [RolesEnum.STAFF],
+      controllerPath: 'menu/branch-overrides',
+      handlerPath: 'items/:menuItemId/prices',
+      method: RequestMethod.PUT,
+      prisma,
+    });
+
+    await expect(
+      guard.canActivate(
+        createContext(
+          {
+            uid: 'staff-1',
+            role: RolesEnum.STAFF,
+            tid: 'tenant-1',
+            rid: 'restaurant-1',
+            bid: 'branch-1',
+          },
+          { body: { branchId: 'branch-1' } },
+        ),
+      ),
+    ).resolves.toBe(true);
+  });
+
+  it('does not broaden ordinary STAFF through POS-only permissions', async () => {
+    const prisma: PrismaMock = {
+      staffUser: {
+        findUnique: jest
+          .fn()
+          .mockResolvedValue(
+            activeStaffRole([
+              { access: 'auto-printing-pos', operations: ['manage'] },
+            ]),
+          ),
+      },
+    };
+    const guard = createGuard({
+      roles: [RolesEnum.STAFF],
+      controllerPath: 'menu/branch-overrides',
+      handlerPath: 'items/:menuItemId/prices',
+      method: RequestMethod.PUT,
+      prisma,
+    });
+    await expect(
+      guard.canActivate(
+        createContext({ uid: 'staff-1', role: RolesEnum.STAFF }),
+      ),
+    ).rejects.toThrow('Staff role does not allow branch menu management');
   });
 
   it('allows Customer Management staff to read customer stats', async () => {

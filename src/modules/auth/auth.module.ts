@@ -13,6 +13,7 @@ import { UsersModule } from '../users/users.module';
 import { StaffManagementModule } from '../staff-management/staff-management.module';
 import { StorageModule } from '../storage/storage.module';
 import { getRequiredJwtAccessSecret } from '../../common/auth';
+import { AuthRepository } from './auth.repository';
 
 @Module({
   imports: [
@@ -40,7 +41,7 @@ import { getRequiredJwtAccessSecret } from '../../common/auth';
     StorageModule,
   ],
   controllers: [AuthController],
-  providers: [AuthService, JwtStrategy],
+  providers: [AuthService, AuthRepository, JwtStrategy],
   exports: [AuthService],
 })
 export class AuthModule {}

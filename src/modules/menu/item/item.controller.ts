@@ -10,7 +10,11 @@ import {
   UseGuards,
 } from '@nestjs/common';
 import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
-import { CurrentUser, Roles } from '../../../common/decorators';
+import {
+  CurrentUser,
+  PosPrinterAccess,
+  Roles,
+} from '../../../common/decorators';
 import { AuthUserContext } from '../../../common/decorators';
 import { RolesEnum } from '../../../common/enums';
 import {
@@ -252,6 +256,7 @@ export class MenuItemController {
     RolesEnum.CUSTOMER,
   )
   @Get()
+  @PosPrinterAccess()
   list(@CurrentUser() user: AuthUserContext, @Query() query: ListMenuItemsDto) {
     return this.menuItemService.list(user, query);
   }

@@ -2,26 +2,15 @@ import 'reflect-metadata';
 import { BadRequestException, NotFoundException } from '@nestjs/common';
 import { UserRoleEnum } from '../../common/enums';
 import { UsersService } from '../users/users.service';
+import { DevTestingRepository } from './dev-testing.repository';
 import { DevTestingService } from './dev-testing.service';
 
 describe('DevTestingService', () => {
   let service: DevTestingService;
   let usersService: Partial<Record<keyof UsersService, jest.Mock>>;
-  let prisma: {
-    $transaction: jest.Mock;
-    user: { findMany: jest.Mock };
-    staffUser: { findMany: jest.Mock };
-    deliveryman: { findMany: jest.Mock };
-  };
-
-  type DevTestingTx = {
-    branch: { updateMany: jest.Mock };
-    inventoryMovement: { updateMany: jest.Mock };
-    notification: { deleteMany: jest.Mock };
-    chatMessage: { deleteMany: jest.Mock };
-    profile: { deleteMany: jest.Mock };
-    user: { delete: jest.Mock };
-  };
+  let devTestingRepository: Partial<
+    Record<keyof DevTestingRepository, jest.Mock>
+  >;
 
   beforeEach(() => {
     usersService = {
@@ -30,22 +19,12 @@ describe('DevTestingService', () => {
       deleteManyByIds: jest.fn(),
     };
 
-    prisma = {
-      user: { findMany: jest.fn() },
-      staffUser: { findMany: jest.fn() },
-      deliveryman: { findMany: jest.fn() },
-      $transaction: jest.fn((callback: (tx: DevTestingTx) => unknown) =>
-        Promise.resolve(
-          callback({
-            branch: { updateMany: jest.fn() },
-            inventoryMovement: { updateMany: jest.fn() },
-            notification: { deleteMany: jest.fn() },
-            chatMessage: { deleteMany: jest.fn() },
-            profile: { deleteMany: jest.fn() },
-            user: { delete: jest.fn() },
-          }),
-        ),
-      ),
+    devTestingRepository = {
+      findActivePackagePlan: jest.fn(),
+      findAccountsByEmail: jest.fn(),
+      deleteCustomerWithDependencies: jest.fn(),
+      deleteNonCustomerUser: jest.fn(),
+      getBusinessAdminDeletionBlockers: jest.fn(),
     };
 
     service = new DevTestingService(
@@ -56,7 +35,7 @@ describe('DevTestingService', () => {
       {} as never,
       {} as never,
       usersService as unknown as UsersService,
-      prisma as never,
+      devTestingRepository as unknown as DevTestingRepository,
     );
   });
 
@@ -136,7 +115,9 @@ describe('DevTestingService', () => {
       id: 'branch-admin-1',
     });
 
-    expect(prisma.$transaction).toHaveBeenCalled();
+    expect(devTestingRepository.deleteNonCustomerUser).toHaveBeenCalledWith(
+      'branch-admin-1',
+    );
     expect(result.data.deleted).toBe(true);
   });
 
@@ -151,47 +132,45 @@ describe('DevTestingService', () => {
   });
 
   it('returns all accounts linked to an email across user, staff, and deliveryman', async () => {
-    prisma.user.findMany.mockResolvedValue([
-      {
-        id: 'user-1',
-        email: 'shared@example.com',
-        role: UserRoleEnum.CUSTOMER,
-        restaurantId: 'restaurant-1',
-        isActive: true,
-        deletedAt: null,
-      },
-    ]);
-    prisma.staffUser.findMany.mockResolvedValue([
-      {
-        id: 'staff-1',
-        email: 'shared@example.com',
-        panelType: 'BRANCH_ADMIN',
-        restaurantId: 'restaurant-1',
-        branchId: 'branch-1',
-        isActive: true,
-        deletedAt: null,
-      },
-    ]);
-    prisma.deliveryman.findMany.mockResolvedValue([
-      {
-        id: 'deliveryman-1',
-        email: 'shared@example.com',
-        restaurantId: 'restaurant-1',
-        branchId: 'branch-1',
-        status: 'AVAILABLE',
-        isActive: true,
-        deletedAt: null,
-      },
-    ]);
+    devTestingRepository.findAccountsByEmail!.mockResolvedValue({
+      users: [
+        {
+          id: 'user-1',
+          email: 'shared@example.com',
+          role: UserRoleEnum.CUSTOMER,
+          restaurantId: 'restaurant-1',
+          isActive: true,
+          deletedAt: null,
+        },
+      ],
+      staffUsers: [
+        {
+          id: 'staff-1',
+          email: 'shared@example.com',
+          panelType: 'BRANCH_ADMIN',
+          restaurantId: 'restaurant-1',
+          branchId: 'branch-1',
+          isActive: true,
+          deletedAt: null,
+        },
+      ],
+      deliverymen: [
+        {
+          id: 'deliveryman-1',
+          email: 'shared@example.com',
+          restaurantId: 'restaurant-1',
+          branchId: 'branch-1',
+          status: 'AVAILABLE',
+          isActive: true,
+          deletedAt: null,
+        },
+      ],
+    });
 
     const result = await service.lookupAccountsByEmail('Shared@example.com');
 
-    expect(prisma.user.findMany).toHaveBeenCalledWith(
-      expect.objectContaining({
-        where: {
-          email: { equals: 'shared@example.com', mode: 'insensitive' },
-        },
-      }),
+    expect(devTestingRepository.findAccountsByEmail).toHaveBeenCalledWith(
+      'shared@example.com',
     );
     expect(result.data.totalAccounts).toBe(3);
     expect(result.data.accounts).toEqual([

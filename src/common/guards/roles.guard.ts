@@ -7,7 +7,7 @@ import {
 } from '@nestjs/common';
 import { METHOD_METADATA, PATH_METADATA } from '@nestjs/common/constants';
 import { Reflector } from '@nestjs/core';
-import { Prisma } from '@prisma/client';
+import { Prisma, StaffAccountType } from '@prisma/client';
 import { PrismaService } from '../../database';
 import { ROLES_KEY } from '../decorators';
 import { RolesEnum } from '../enums';
@@ -25,6 +25,7 @@ type StaffRestaurantAccess = {
 };
 
 type StaffPermissionRecord = {
+  accountType: StaffAccountType;
   ownerUserId: string;
   staffRoleId: string;
   panelType: string;
@@ -120,6 +121,7 @@ export class RolesGuard implements CanActivate {
     const staff = await this.prisma.staffUser.findUnique({
       where: { id: user.uid },
       select: {
+        accountType: true,
         ownerUserId: true,
         staffRoleId: true,
         panelType: true,
@@ -162,6 +164,7 @@ export class RolesGuard implements CanActivate {
     }
 
     const canUsePermission =
+      this.isPosPrinterBranchMenuRoute(context, staff.accountType) ||
       this.isEssentialStaffRead(context) ||
       this.hasPermission(
         staff.staffRole.permissions,
@@ -169,6 +172,11 @@ export class RolesGuard implements CanActivate {
         this.resolveRequiredOperation(context),
       );
     if (!canUsePermission) {
+      if (this.isBranchMenuManagementRoute(context)) {
+        throw new ForbiddenException(
+          'Staff role does not allow branch menu management',
+        );
+      }
       return false;
     }
 
@@ -187,6 +195,28 @@ export class RolesGuard implements CanActivate {
       normalizedPath.startsWith('admin/global-settings/') ||
       normalizedPath === 'restaurants' ||
       normalizedPath.startsWith('restaurants/')
+    );
+  }
+
+  private isPosPrinterBranchMenuRoute(
+    context: ExecutionContext,
+    accountType: StaffAccountType,
+  ): boolean {
+    if (accountType !== StaffAccountType.POS_PRINTER) {
+      return false;
+    }
+    const operation = this.resolveRequiredOperation(context);
+    return (
+      (operation === 'read' || operation === 'update') &&
+      this.isBranchMenuManagementRoute(context)
+    );
+  }
+
+  private isBranchMenuManagementRoute(context: ExecutionContext): boolean {
+    const path = this.resolveNormalizedRoutePath(context);
+    return (
+      path === 'menu/branch-overrides/items/:menuitemid/prices' ||
+      path === 'menu/items'
     );
   }
 

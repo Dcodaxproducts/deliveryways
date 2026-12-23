@@ -28,7 +28,6 @@ import {
   buildPaginationMeta,
   resolveAvailablePaymentMethods,
 } from '../../common/utils';
-import { PrismaService } from '../../database';
 import {
   AdminUpdatePaymentStatusDto,
   ConfigureGlobalPayoutProviderDto,
@@ -170,7 +169,7 @@ export class PaymentsService {
 
   constructor(
     private readonly paymentsRepository: PaymentsRepository,
-    private readonly prisma: PrismaService,
+    private readonly db: PaymentsRepository,
     private readonly notificationsService: NotificationsService,
     private readonly stripePaymentsService: StripePaymentsService,
     private readonly paypalPayoutsService: PaypalPayoutsService,
@@ -191,7 +190,7 @@ export class PaymentsService {
     subscriptionId: string,
     dto: CreateSubscriptionPaymentAttemptDto,
   ) {
-    const subscription = await this.prisma.tenantSubscription.findUnique({
+    const subscription = await this.db.tenantSubscription.findUnique({
       where: { id: subscriptionId },
       select: {
         id: true,
@@ -427,7 +426,7 @@ export class PaymentsService {
       );
     }
 
-    const subscription = await this.prisma.tenantSubscription.findUnique({
+    const subscription = await this.db.tenantSubscription.findUnique({
       where: { id: subscriptionId },
       select: {
         id: true,
@@ -489,7 +488,7 @@ export class PaymentsService {
       vatAmount: Number(amount.minus(plan.planPrice).toDecimalPlaces(2)),
     } as Prisma.InputJsonValue;
 
-    const transaction = await this.prisma.$transaction(async (tx) => {
+    const transaction = await this.db.$transaction(async (tx) => {
       const payment = await this.paymentsRepository.createUnchecked(
         {
           tenantId: subscription.tenantId,
@@ -535,7 +534,7 @@ export class PaymentsService {
     subscriptionId: string;
     reason?: string;
   }) {
-    const subscription = await this.prisma.tenantSubscription.findUnique({
+    const subscription = await this.db.tenantSubscription.findUnique({
       where: { id: input.subscriptionId },
       select: {
         id: true,
@@ -556,7 +555,7 @@ export class PaymentsService {
       );
     }
 
-    const candidateCharges = await this.prisma.paymentTransaction.findMany({
+    const candidateCharges = await this.db.paymentTransaction.findMany({
       where: {
         tenantId: subscription.tenantId,
         restaurantId: subscription.restaurantId,
@@ -573,7 +572,7 @@ export class PaymentsService {
         data.subscriptionId === subscription.id
       );
     });
-    const existingRefunds = await this.prisma.paymentTransaction.findMany({
+    const existingRefunds = await this.db.paymentTransaction.findMany({
       where: {
         tenantId: subscription.tenantId,
         restaurantId: subscription.restaurantId,
@@ -615,7 +614,7 @@ export class PaymentsService {
         )) as unknown as Record<string, unknown>;
       }
 
-      const refundTransaction = await this.prisma.$transaction(async (tx) => {
+      const refundTransaction = await this.db.$transaction(async (tx) => {
         const created = await this.paymentsRepository.create(
           {
             tenant: { connect: { id: charge.tenantId } },
@@ -662,7 +661,7 @@ export class PaymentsService {
       });
     }
 
-    await this.prisma.tenantSubscription.update({
+    await this.db.tenantSubscription.update({
       where: { id: subscription.id },
       data: {
         status: SubscriptionStatus.CANCELLED,
@@ -691,7 +690,7 @@ export class PaymentsService {
     orderId: string,
     dto: CreatePaymentAttemptDto,
   ) {
-    const order = await this.prisma.order.findUnique({
+    const order = await this.db.order.findUnique({
       where: { id: orderId },
       select: {
         id: true,
@@ -771,7 +770,7 @@ export class PaymentsService {
         ? await this.resolveGlobalPaypalCheckoutCredentials()
         : undefined;
 
-    const attempt = await this.prisma.$transaction(async (tx) => {
+    const attempt = await this.db.$transaction(async (tx) => {
       const lockedOrder =
         await this.paymentsRepository.lockOrderForPaymentAttempt(order.id, tx);
       if (!lockedOrder) {
@@ -1001,7 +1000,7 @@ export class PaymentsService {
       );
     }
 
-    const order = await this.prisma.order.findUnique({
+    const order = await this.db.order.findUnique({
       where: { id: orderId },
       select: { status: true, paymentStatus: true },
     });
@@ -1059,7 +1058,7 @@ export class PaymentsService {
     providerData: Prisma.InputJsonValue;
     note?: string;
   }) {
-    return this.prisma.$transaction(async (tx) => {
+    return this.db.$transaction(async (tx) => {
       const current = await this.paymentsRepository.lockOrderPaymentForUpdate(
         input.orderId,
         input.paymentId,
@@ -1203,7 +1202,7 @@ export class PaymentsService {
     }
     const credentials = await this.resolveGlobalPaypalCheckoutCredentials();
     const orderId = payment.order.id;
-    const decision = await this.prisma.$transaction(async (tx) => {
+    const decision = await this.db.$transaction(async (tx) => {
       const current = await this.paymentsRepository.lockOrderPaymentForUpdate(
         orderId,
         payment.id,
@@ -1311,7 +1310,7 @@ export class PaymentsService {
       );
     }
 
-    const outcome = await this.prisma.$transaction(async (tx) => {
+    const outcome = await this.db.$transaction(async (tx) => {
       const current = await this.paymentsRepository.lockOrderPaymentForUpdate(
         orderId,
         payment.id,
@@ -1499,7 +1498,7 @@ export class PaymentsService {
       idempotencyKey: this.providerRefundIdempotencyKey(input.payment.id),
       credentials: input.credentials,
     });
-    const refunded = await this.prisma.$transaction(async (tx) => {
+    const refunded = await this.db.$transaction(async (tx) => {
       const current = await this.paymentsRepository.lockOrderPaymentForUpdate(
         input.payment.orderId!,
         input.payment.id,
@@ -1636,7 +1635,7 @@ export class PaymentsService {
       : PaymentStatus.PENDING;
     const processedAt = paidViaWallet ? new Date() : null;
 
-    const data = await this.prisma.$transaction(async (tx) => {
+    const data = await this.db.$transaction(async (tx) => {
       const payment = existingPendingCharge
         ? await this.paymentsRepository.updateChargePaymentMethod(
             existingPendingCharge.id,
@@ -1910,7 +1909,7 @@ export class PaymentsService {
     branchId?: string;
   }) {
     if (context.branchId) {
-      const branch = await this.prisma.branch.findFirst({
+      const branch = await this.db.branch.findFirst({
         where: {
           id: context.branchId,
           tenantId: context.tenantId,
@@ -1945,7 +1944,7 @@ export class PaymentsService {
       return context.branchId;
     }
 
-    const branch = await this.prisma.branch.findFirst({
+    const branch = await this.db.branch.findFirst({
       where: {
         tenantId: context.tenantId,
         restaurantId: context.restaurantId,
@@ -1974,7 +1973,7 @@ export class PaymentsService {
       return overrideEmail.trim().toLowerCase();
     }
 
-    const subscription = await this.prisma.tenantSubscription.findUnique({
+    const subscription = await this.db.tenantSubscription.findUnique({
       where: { id: subscriptionId },
       select: {
         tenantId: true,
@@ -1984,7 +1983,7 @@ export class PaymentsService {
 
     if (!subscription) return null;
 
-    const owner = await this.prisma.user.findFirst({
+    const owner = await this.db.user.findFirst({
       where: {
         tenantId: subscription.tenantId,
         role: UserRoleEnum.BUSINESS_ADMIN,
@@ -2055,7 +2054,7 @@ export class PaymentsService {
     tenantId: string,
     restaurantId: string,
   ) {
-    const branch = await this.prisma.branch.findFirst({
+    const branch = await this.db.branch.findFirst({
       where: {
         tenantId,
         restaurantId,
@@ -2122,7 +2121,7 @@ export class PaymentsService {
     restaurantId: string,
     fallbackCurrency?: string,
   ) {
-    const restaurant = await this.prisma.restaurant.findUnique({
+    const restaurant = await this.db.restaurant.findUnique({
       where: { id: restaurantId },
       select: { settings: true },
     });
@@ -2282,18 +2281,18 @@ export class PaymentsService {
       customerWalletExposure,
       latestTransfer,
     ] = await Promise.all([
-      this.prisma.restaurantWalletTransaction.findMany({
+      this.db.restaurantWalletTransaction.findMany({
         where: { walletAccountId: wallet.id },
         orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
         take: 20,
       }),
       this.resolveRestaurantWalletBalanceSummary(restaurant.id, wallet.balance),
-      this.prisma.walletAccount.aggregate({
+      this.db.walletAccount.aggregate({
         where: { restaurantId: restaurant.id },
         _count: { _all: true },
         _sum: { balance: true },
       }),
-      this.prisma.automaticPayoutTransfer.findFirst({
+      this.db.automaticPayoutTransfer.findFirst({
         where: { restaurantId: restaurant.id },
         orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
         select: { state: true, provider: true, lastError: true },
@@ -2393,18 +2392,14 @@ export class PaymentsService {
       restaurantId: restaurant.id,
       ...(query.status ? { status: query.status } : {}),
     };
-    const [items, total] = await this.prisma.$transaction([
-      this.prisma.restaurantPayoutRequest.findMany({
-        where,
-        skip: (query.page - 1) * query.limit,
-        take: query.limit,
-        // Offset pagination is retained for compatibility. The unique ID
-        // tie-breaker keeps page boundaries deterministic for equal timestamps;
-        // concurrent inserts can still shift later offset pages.
-        orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
-      }),
-      this.prisma.restaurantPayoutRequest.count({ where }),
-    ]);
+    // Offset pagination is retained for compatibility. The unique ID
+    // tie-breaker keeps page boundaries deterministic for equal timestamps;
+    // concurrent inserts can still shift later offset pages.
+    const [items, total] = await this.db.listRestaurantPayoutRequests(
+      where,
+      query.page,
+      query.limit,
+    );
 
     return {
       data: items.map((item) => this.serializeRestaurantPayoutRequest(item)),
@@ -2448,7 +2443,7 @@ export class PaymentsService {
       wallet.balance,
     );
 
-    const data = await this.prisma.restaurantPayoutRequest.create({
+    const data = await this.db.restaurantPayoutRequest.create({
       data: {
         walletAccountId: wallet.id,
         tenantId: restaurant.tenantId,
@@ -2636,7 +2631,7 @@ export class PaymentsService {
           })
         : nextSettings;
 
-    await this.prisma.restaurant.update({
+    await this.db.restaurant.update({
       where: { id: restaurant.id },
       data: { settings: settingsWithStripe as Prisma.InputJsonValue },
       select: { id: true },
@@ -2737,7 +2732,7 @@ export class PaymentsService {
       });
     }
 
-    await this.prisma.restaurant.update({
+    await this.db.restaurant.update({
       where: { id: restaurant.id },
       data: { settings: nextSettings as Prisma.InputJsonValue },
       select: { id: true },
@@ -2790,7 +2785,7 @@ export class PaymentsService {
       },
     );
 
-    await this.prisma.restaurant.update({
+    await this.db.restaurant.update({
       where: { id: restaurant.id },
       data: { settings: nextSettings as Prisma.InputJsonValue },
       select: { id: true },
@@ -2854,7 +2849,7 @@ export class PaymentsService {
       });
     }
 
-    await this.prisma.restaurant.update({
+    await this.db.restaurant.update({
       where: { id: restaurant.id },
       data: { settings: nextSettings as Prisma.InputJsonValue },
       select: { id: true },
@@ -3026,7 +3021,7 @@ export class PaymentsService {
     id: string,
     dto: ReviewRestaurantPayoutRequestDto,
   ) {
-    const data = await this.prisma.restaurantPayoutRequest.update({
+    const data = await this.db.restaurantPayoutRequest.update({
       where: { id, status: RestaurantPayoutRequestStatus.REQUESTED },
       data: {
         status: RestaurantPayoutRequestStatus.APPROVED,
@@ -3047,7 +3042,7 @@ export class PaymentsService {
     id: string,
     dto: ReviewRestaurantPayoutRequestDto,
   ) {
-    const data = await this.prisma.restaurantPayoutRequest.update({
+    const data = await this.db.restaurantPayoutRequest.update({
       where: { id, status: RestaurantPayoutRequestStatus.REQUESTED },
       data: {
         status: RestaurantPayoutRequestStatus.REJECTED,
@@ -3070,7 +3065,7 @@ export class PaymentsService {
     id: string,
     dto: MarkRestaurantPayoutPaidDto,
   ) {
-    const request = await this.prisma.restaurantPayoutRequest.findUnique({
+    const request = await this.db.restaurantPayoutRequest.findUnique({
       where: { id },
       select: {
         restaurantId: true,
@@ -3447,7 +3442,7 @@ export class PaymentsService {
 
     await this.assertAdminPaymentAccess(user, payment.order.restaurantId, true);
 
-    const outcome = await this.prisma.$transaction(async (tx) => {
+    const outcome = await this.db.$transaction(async (tx) => {
       const current = await this.paymentsRepository.lockOrderPaymentForUpdate(
         orderId,
         id,
@@ -3530,7 +3525,7 @@ export class PaymentsService {
 
     await this.assertAdminPaymentAccess(user, payment.order.restaurantId, true);
 
-    const outcome = await this.prisma.$transaction(async (tx) => {
+    const outcome = await this.db.$transaction(async (tx) => {
       const current = await this.paymentsRepository.lockOrderPaymentForUpdate(
         orderId,
         id,
@@ -3633,7 +3628,7 @@ export class PaymentsService {
       );
     }
 
-    const outcome = await this.prisma.$transaction(async (tx) => {
+    const outcome = await this.db.$transaction(async (tx) => {
       const current = await this.paymentsRepository.lockOrderPaymentForUpdate(
         orderId,
         id,
@@ -3833,7 +3828,7 @@ export class PaymentsService {
       paypalRefund = { ...providerRefund, captureId };
     }
 
-    const data = await this.prisma.$transaction(async (tx) => {
+    const data = await this.db.$transaction(async (tx) => {
       const refundTransaction = await this.paymentsRepository.create(
         {
           order: { connect: { id: orderId } },
@@ -3993,7 +3988,7 @@ export class PaymentsService {
       );
     }
 
-    const data = await this.prisma.$transaction(async (tx) => {
+    const data = await this.db.$transaction(async (tx) => {
       return this.paymentsRepository.updateStatus(
         payment.id,
         {
@@ -4130,7 +4125,7 @@ export class PaymentsService {
 
       const topUpContext = this.readWalletTopUpContext(payment);
 
-      await this.prisma.$transaction(async (tx) => {
+      await this.db.$transaction(async (tx) => {
         await this.paymentsRepository.updateStatus(
           payment.id,
           {
@@ -4155,7 +4150,7 @@ export class PaymentsService {
     }
 
     const orderId = payment.orderId;
-    const decision = await this.prisma.$transaction(async (tx) => {
+    const decision = await this.db.$transaction(async (tx) => {
       const current = await this.paymentsRepository.lockOrderPaymentForUpdate(
         orderId,
         payment.id,
@@ -4262,7 +4257,7 @@ export class PaymentsService {
         credentials,
         this.providerRefundIdempotencyKey(payment.id),
       );
-      const refunded = await this.prisma.$transaction(async (tx) => {
+      const refunded = await this.db.$transaction(async (tx) => {
         const current = await this.paymentsRepository.lockOrderPaymentForUpdate(
           orderId,
           payment.id,
@@ -4413,7 +4408,7 @@ export class PaymentsService {
         return;
       }
 
-      await this.prisma.$transaction(async (tx) => {
+      await this.db.$transaction(async (tx) => {
         await this.paymentsRepository.updateStatus(
           payment.id,
           {
@@ -4458,7 +4453,7 @@ export class PaymentsService {
     actorId: string,
     cancelOrder = false,
   ) {
-    const outcome = await this.prisma.$transaction(async (tx) => {
+    const outcome = await this.db.$transaction(async (tx) => {
       const current = await this.paymentsRepository.lockOrderPaymentForUpdate(
         orderId,
         paymentId,
@@ -4630,7 +4625,7 @@ export class PaymentsService {
     const subscriptionId = this.readSubscriptionId(payment.providerData);
     const existingProviderData = this.asJsonObject(payment.providerData);
 
-    await this.prisma.$transaction(async (tx) => {
+    await this.db.$transaction(async (tx) => {
       await this.paymentsRepository.updateStatus(
         payment.id,
         {
@@ -4692,7 +4687,7 @@ export class PaymentsService {
       throw new BadRequestException('Gift card expiry must be in the future');
     }
 
-    await this.prisma.$transaction(async (tx) => {
+    await this.db.$transaction(async (tx) => {
       const giftCard = await tx.coupon.create({
         data: {
           tenantId: payment.tenantId,
@@ -4829,7 +4824,7 @@ export class PaymentsService {
   private async generateUniqueGiftCardCode(restaurantId: string) {
     for (let attempt = 0; attempt < 5; attempt += 1) {
       const code = `GIFT-${randomBytes(5).toString('hex').toUpperCase()}`;
-      const existing = await this.prisma.coupon.findUnique({
+      const existing = await this.db.coupon.findUnique({
         where: {
           restaurantId_code: {
             restaurantId,
@@ -4885,7 +4880,7 @@ export class PaymentsService {
   ) {
     await this.assertAdminPaymentAccess(user, restaurantId);
 
-    const restaurant = await this.prisma.restaurant.findFirst({
+    const restaurant = await this.db.restaurant.findFirst({
       where: {
         id: restaurantId,
         deletedAt: null,
@@ -4910,7 +4905,7 @@ export class PaymentsService {
   ) {
     await this.assertAdminPaymentAccess(user, restaurantId);
 
-    const restaurant = await this.prisma.restaurant.findFirst({
+    const restaurant = await this.db.restaurant.findFirst({
       where: {
         id: restaurantId,
         deletedAt: null,
@@ -5785,7 +5780,7 @@ export class PaymentsService {
     restaurantId: string,
     currency = 'PKR',
   ) {
-    return this.prisma.restaurantWalletAccount.upsert({
+    return this.db.restaurantWalletAccount.upsert({
       where: { restaurantId },
       create: {
         tenantId,
@@ -5934,7 +5929,7 @@ export class PaymentsService {
     paymentReference: string | null,
     note: string,
   ) {
-    return this.prisma.$transaction(async (tx) => {
+    return this.db.$transaction(async (tx) => {
       const request = await tx.restaurantPayoutRequest.findUnique({
         where: { id },
         include: { walletAccount: true },
@@ -6116,7 +6111,7 @@ export class PaymentsService {
       return;
     }
 
-    await this.prisma.$transaction(async (tx) => {
+    await this.db.$transaction(async (tx) => {
       const wallet = await tx.restaurantWalletAccount.upsert({
         where: { restaurantId: payment.restaurantId },
         create: {
@@ -6309,7 +6304,7 @@ export class PaymentsService {
       }
 
       if (restaurantId) {
-        const restaurant = await this.prisma.restaurant.findFirst({
+        const restaurant = await this.db.restaurant.findFirst({
           where: { id: restaurantId, tenantId: user.tid, deletedAt: null },
           select: { id: true },
         });

@@ -35,6 +35,58 @@ export class MenuVariationRepository {
     return tx ?? this.prisma;
   }
 
+  transaction<T>(operation: (tx: PrismaTx) => Promise<T>): Promise<T> {
+    return this.prisma.$transaction(operation);
+  }
+
+  findActiveItem(id: string) {
+    return this.prisma.menuItem.findFirst({
+      where: { id, deletedAt: null },
+      select: { id: true, restaurantId: true },
+    });
+  }
+
+  restaurantBelongsToTenant(restaurantId: string, tenantId: string) {
+    return this.prisma.restaurant.findFirst({
+      where: { id: restaurantId, tenantId, deletedAt: null },
+      select: { id: true },
+    });
+  }
+
+  findActiveRestaurant(restaurantId: string) {
+    return this.prisma.restaurant.findFirst({
+      where: { id: restaurantId, deletedAt: null },
+      select: { id: true },
+    });
+  }
+
+  countActiveModifiers(restaurantId: string, modifierIds: string[]) {
+    return this.prisma.modifier.count({
+      where: { id: { in: modifierIds }, deletedAt: null, restaurantId },
+    });
+  }
+
+  createItemPriceOverride(
+    tx: PrismaTx,
+    args: Prisma.MenuItemVariationPriceOverrideCreateArgs,
+  ) {
+    return tx.menuItemVariationPriceOverride.create(args);
+  }
+
+  deleteModifierPriceOverrides(
+    tx: PrismaTx,
+    args: Prisma.MenuVariationModifierPriceOverrideDeleteManyArgs,
+  ) {
+    return tx.menuVariationModifierPriceOverride.deleteMany(args);
+  }
+
+  createModifierPriceOverrides(
+    tx: PrismaTx,
+    args: Prisma.MenuVariationModifierPriceOverrideCreateManyArgs,
+  ) {
+    return tx.menuVariationModifierPriceOverride.createMany(args);
+  }
+
   async create(data: Prisma.MenuItemVariationCreateInput, tx?: PrismaTx) {
     return this.client(tx).menuItemVariation.create({
       data,

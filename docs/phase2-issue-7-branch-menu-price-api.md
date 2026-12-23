@@ -1,45 +1,42 @@
-# POS Phase 2 Issue 7 — branch menu price API
+# POS item and variation management API
 
-All money values in this contract are decimal strings with at most two fraction digits. JSON numbers are rejected for writes.
+Money writes remain decimal strings with at most two fraction digits. JSON numbers are rejected.
 
-## Read effective prices
+## Bounded item-management list
 
-`GET /api/v1/menu/branch-overrides/items/:menuItemId/prices`
+GET /api/v1/menu/items?branchId=<assigned-branch>&includeInactive=true&page=1&limit=...
 
-Query:
+The existing bounded paginated list now returns branchEffectivePrice/effectivePrice, priceOverride, baseAvailability, availabilityOverride, effectiveAvailability, availabilitySource, and variationStatusSummary { total, available, unavailable } on every item card. Branch-deactivated items remain present for reactivation. Branch relations are loaded as bounded Prisma includes in the list query; there is no per-card management GET.
 
-- `branchId`: required for restaurant-wide admins; inferred and enforced for branch-scoped accounts.
-- `cursor`: optional opaque variation cursor.
-- `limit`: default 50, minimum 1, maximum 100.
+## Aggregate read
 
-Response:
+GET /api/v1/menu/branch-overrides/items/:menuItemId/prices
 
-`data.menuItem` contains `basePrice`, nullable `overridePrice`, `effectivePrice`, and `priceSource`. `data.variations` contains the same price fields plus base/override update timestamps. `data.revision` is the aggregate optimistic-concurrency revision (`0` when no branch override exists). `meta.cursor` and `meta.hasMore` page the active, non-deleted variations in deterministic `sortOrder,id` order.
+Each item and variation returns basePrice, overridePrice, effectivePrice, priceSource, baseAvailability, availabilityOverride, effectiveAvailability, and availabilitySource (BASE or BRANCH_OVERRIDE), plus timestamps. Branch-inactive rows remain visible. Master-inactive items are never effectively available; master-inactive/deleted variations are excluded from the editable set. Pagination remains deterministic and bounded to 1–100.
 
-## Atomically replace prices
+## Atomic replacement
 
-`PUT /api/v1/menu/branch-overrides/items/:menuItemId/prices`
+PUT /api/v1/menu/branch-overrides/items/:menuItemId/prices
 
-Body:
+    {
+      "branchId": "branch-id",
+      "expectedRevision": 3,
+      "basePriceOverride": "10.25",
+      "itemAvailabilityOverride": false,
+      "variationOverrides": [
+        { "variationId": "v1", "priceOverride": "3.15", "availabilityOverride": true },
+        { "variationId": "v2", "priceOverride": null, "availabilityOverride": false }
+      ]
+    }
 
-```json
-{
-  "branchId": "branch-id",
-  "expectedRevision": 3,
-  "basePriceOverride": "10.25",
-  "variationOverrides": [
-    { "variationId": "variation-1", "priceOverride": "3.15" },
-    { "variationId": "variation-2", "priceOverride": null }
-  ]
-}
-```
+Availability fields are optional for backward compatibility. Omission preserves the current explicit or inherited status and never reactivates an entry. Prices retain the existing full-replacement semantics. Applicable master variation IDs are re-read and validated inside the serializable write transaction. Only currently applicable price/status rows are replaced; inactive/deleted master variation history is retained. A stale identical retry succeeds as idempotentReplay; a differing stale write returns BRANCH_MENU_PRICE_REVISION_CONFLICT.
 
-`variationOverrides` is a full replacement and must contain each currently active, non-deleted applicable variation exactly once (maximum 200). `null` removes an override and inherits the restaurant-wide base. The base override, all variation override removals/inserts, and revision increment commit in one serializable transaction.
+## Authorization
 
-A successful write returns the next `revision`. A stale write returns HTTP 409 with code `BRANCH_MENU_PRICE_REVISION_CONFLICT` and, when available, `currentRevision`. Retrying the identical completed payload with its original revision is a no-op success with `idempotentReplay: true`; a different payload with that stale revision remains a 409.
+SUPER_ADMIN, BUSINESS_ADMIN, BRANCH_ADMIN, and ordinary STAFF with existing menu-management permissions retain their prior behavior. Database-verified POS_PRINTER accounts may use only the management list and aggregate GET/PUT for their authenticated tenant, restaurant, and assigned branch. POS permissions do not grant ordinary STAFF menu access. Legacy master item/category mutation routes remain blocked for POS_PRINTER.
 
-## Scope and rollout
+Customer menus, order quotes including split sections, and integration/POS catalogs apply branch variation prices and exclude branch-inactive variations. The integration catalog resolves the same item-specific, linked-category, or category variation precedence as order/menu paths.
 
-The existing branch override roles remain supported: `SUPER_ADMIN`, `BUSINESS_ADMIN`, `BRANCH_ADMIN`, and authorized `STAFF`. Every read/write verifies tenant, restaurant, selected branch, item ownership, and staff branch access. Inactive/deleted branches and deleted items are rejected; inactive/deleted variations are not returned and cannot be written.
+## Migration
 
-Migration `20261215140000_add_branch_menu_price_overrides` must run before the API image. It is not applied by this change; see the migration README for forward, rollback, backfill, and lock analysis.
+20261223100000_add_branch_menu_availability_overrides is additive: status is stored in a separate table while the old required Decimal price table remains unchanged. Apply migration before the new API. Application rollback is safe without schema rollback because the old API ignores the status table. See the migration README for exact forward and schema rollback order. No migration is applied by this change.

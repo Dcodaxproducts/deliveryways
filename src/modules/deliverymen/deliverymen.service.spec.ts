@@ -52,6 +52,26 @@ describe('DeliverymenService', () => {
         .mockResolvedValue({ ...deliveryman, status: DeliverymanStatus.BUSY }),
       create: jest.fn().mockResolvedValue(deliveryman),
       listDeliveredOrdersForEarnings: jest.fn().mockResolvedValue([]),
+      findSignupBranch: jest.fn().mockResolvedValue({
+        id: 'branch-1',
+        tenantId: 'tenant-1',
+        restaurantId: 'restaurant-1',
+        restaurant: { id: 'restaurant-1', isActive: true, deletedAt: null },
+      }),
+      findRestaurantSettings: jest.fn().mockResolvedValue({
+        settings: { customerApp: { currency: 'PKR' } },
+      }),
+      findRestaurantInTenant: jest
+        .fn()
+        .mockResolvedValue({ id: 'restaurant-1' }),
+      findActiveBranch: jest.fn().mockResolvedValue({
+        id: 'branch-1',
+        restaurantId: 'restaurant-1',
+        tenantId: 'tenant-1',
+      }),
+      findActiveByEmail: jest.fn().mockResolvedValue(null),
+      findActiveByPhone: jest.fn().mockResolvedValue(null),
+      findDeletedForReuse: jest.fn().mockResolvedValue(null),
     };
 
     ordersService = {
@@ -81,24 +101,6 @@ describe('DeliverymenService', () => {
       repository as unknown as DeliverymenRepository,
       ordersService as unknown as OrdersService,
       addressesService as unknown as AddressesService,
-      {
-        branch: {
-          findFirst: jest.fn().mockResolvedValue({
-            id: 'branch-1',
-            restaurantId: 'restaurant-1',
-            tenantId: 'tenant-1',
-          }),
-        },
-        restaurant: {
-          findFirst: jest.fn().mockResolvedValue({ id: 'restaurant-1' }),
-          findUnique: jest.fn().mockResolvedValue({
-            settings: { customerApp: { currency: 'PKR' } },
-          }),
-        },
-        deliveryman: {
-          findFirst: jest.fn().mockResolvedValue(null),
-        },
-      } as never,
       storageService as unknown as StorageService,
     );
   });
@@ -199,12 +201,7 @@ describe('DeliverymenService', () => {
   });
 
   it('allows public deliveryman signup with branch-derived scope', async () => {
-    const prisma = (
-      service as unknown as {
-        prisma: { branch: { findFirst: jest.Mock } };
-      }
-    ).prisma;
-    prisma.branch.findFirst.mockResolvedValueOnce({
+    repository.findSignupBranch!.mockResolvedValueOnce({
       id: 'branch-1',
       tenantId: 'tenant-1',
       restaurantId: 'restaurant-1',
@@ -244,12 +241,7 @@ describe('DeliverymenService', () => {
   });
 
   it('rejects public deliveryman signup when restaurant scope mismatches branch', async () => {
-    const prisma = (
-      service as unknown as {
-        prisma: { branch: { findFirst: jest.Mock } };
-      }
-    ).prisma;
-    prisma.branch.findFirst.mockResolvedValueOnce({
+    repository.findSignupBranch!.mockResolvedValueOnce({
       id: 'branch-1',
       tenantId: 'tenant-1',
       restaurantId: 'restaurant-1',
@@ -309,12 +301,7 @@ describe('DeliverymenService', () => {
   });
 
   it('rejects duplicate deliveryman email in the same restaurant', async () => {
-    const prisma = (
-      service as unknown as {
-        prisma: { deliveryman: { findFirst: jest.Mock } };
-      }
-    ).prisma;
-    prisma.deliveryman.findFirst.mockResolvedValueOnce({ id: 'dm-2' });
+    repository.findActiveByEmail!.mockResolvedValueOnce({ id: 'dm-2' });
 
     await expect(
       service.create(adminUser, {
@@ -333,15 +320,9 @@ describe('DeliverymenService', () => {
   });
 
   it('restores a deleted deliveryman when creating with the same email', async () => {
-    const prisma = (
-      service as unknown as {
-        prisma: { deliveryman: { findFirst: jest.Mock } };
-      }
-    ).prisma;
-    prisma.deliveryman.findFirst
-      .mockResolvedValueOnce(null)
-      .mockResolvedValueOnce(null)
-      .mockResolvedValueOnce({ id: 'dm-deleted' });
+    repository.findActiveByEmail!.mockResolvedValueOnce(null);
+    repository.findActiveByPhone!.mockResolvedValueOnce(null);
+    repository.findDeletedForReuse!.mockResolvedValueOnce({ id: 'dm-deleted' });
     jest.spyOn(bcrypt, 'hash').mockResolvedValue('hashed-password' as never);
     repository.update!.mockResolvedValue({
       ...deliveryman,
@@ -377,14 +358,8 @@ describe('DeliverymenService', () => {
   });
 
   it('rejects duplicate deliveryman phone in the same branch', async () => {
-    const prisma = (
-      service as unknown as {
-        prisma: { deliveryman: { findFirst: jest.Mock } };
-      }
-    ).prisma;
-    prisma.deliveryman.findFirst
-      .mockResolvedValueOnce(null)
-      .mockResolvedValueOnce({ id: 'dm-3' });
+    repository.findActiveByEmail!.mockResolvedValueOnce(null);
+    repository.findActiveByPhone!.mockResolvedValueOnce({ id: 'dm-3' });
 
     await expect(
       service.create(adminUser, {

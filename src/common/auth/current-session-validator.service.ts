@@ -3,12 +3,12 @@ import {
   Injectable,
   UnauthorizedException,
 } from '@nestjs/common';
-import { PrismaService } from '../../database';
 import { AuthUserContext } from '../decorators';
+import { CurrentSessionRepository } from './current-session.repository';
 
 @Injectable()
 export class CurrentSessionValidator {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(private readonly repository: CurrentSessionRepository) {}
 
   async assertCurrentSession(
     user: AuthUserContext,
@@ -35,22 +35,7 @@ export class CurrentSessionValidator {
     user: AuthUserContext,
     allowSoftDeleted: boolean,
   ): Promise<void> {
-    const staff = await this.prisma.staffUser.findUnique({
-      where: { id: user.uid },
-      select: {
-        authVersion: true,
-        deletedAt: true,
-        isActive: true,
-        tenantId: true,
-        restaurantId: true,
-        branchId: true,
-        ownerUserId: true,
-        staffRoleId: true,
-        panelType: true,
-        accountType: true,
-        staffRole: { select: { isActive: true, deletedAt: true } },
-      },
-    });
+    const staff = await this.repository.findStaff(user.uid);
 
     if (
       !staff ||
@@ -85,17 +70,7 @@ export class CurrentSessionValidator {
     user: AuthUserContext,
     allowSoftDeleted: boolean,
   ): Promise<void> {
-    const deliveryman = await this.prisma.deliveryman.findUnique({
-      where: { id: user.uid },
-      select: {
-        authVersion: true,
-        deletedAt: true,
-        isActive: true,
-        tenantId: true,
-        restaurantId: true,
-        branchId: true,
-      },
-    });
+    const deliveryman = await this.repository.findDeliveryman(user.uid);
 
     if (
       !deliveryman ||
@@ -124,19 +99,7 @@ export class CurrentSessionValidator {
     user: AuthUserContext,
     allowSoftDeleted: boolean,
   ): Promise<void> {
-    const dbUser = await this.prisma.user.findUnique({
-      where: { id: user.uid },
-      select: {
-        deletedAt: true,
-        deleteAfter: true,
-        role: true,
-        tenantId: true,
-        restaurantId: true,
-        branchId: true,
-        authVersion: true,
-        isActive: true,
-      },
-    });
+    const dbUser = await this.repository.findUser(user.uid);
 
     const isBusinessAdmin =
       dbUser?.role === 'BUSINESS_ADMIN' &&
@@ -192,13 +155,10 @@ export class CurrentSessionValidator {
       dbUser.tenantId &&
       dbUser.restaurantId
     ) {
-      const branch = await this.prisma.branch.findFirst({
-        where: {
-          id: dbUser.branchId,
-          tenantId: dbUser.tenantId,
-          restaurantId: dbUser.restaurantId,
-        },
-        select: { deletedAt: true },
+      const branch = await this.repository.findScopedBranch({
+        id: dbUser.branchId,
+        tenantId: dbUser.tenantId,
+        restaurantId: dbUser.restaurantId,
       });
 
       if (branch?.deletedAt) {

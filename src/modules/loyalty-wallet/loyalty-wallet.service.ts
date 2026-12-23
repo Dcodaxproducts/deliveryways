@@ -20,7 +20,6 @@ import { AuthUserContext } from '../../common/decorators';
 import { UserRoleEnum } from '../../common/enums';
 import { QueryDto } from '../../common/dto';
 import { PrismaTx } from '../../common/types';
-import { PrismaService } from '../../database';
 import { GlobalSettingsService } from '../global-settings/global-settings.service';
 import {
   AdjustCustomerLoyaltyPointsDto,
@@ -76,7 +75,7 @@ interface OrderBenefitReservationState {
 export class LoyaltyWalletService {
   constructor(
     private readonly repository: LoyaltyWalletRepository,
-    private readonly prisma: PrismaService,
+    private readonly transactionRepository: LoyaltyWalletRepository,
     private readonly globalSettingsService?: GlobalSettingsService,
   ) {}
 
@@ -103,7 +102,7 @@ export class LoyaltyWalletService {
     const customer = await this.resolveAdminManagedCustomer(user, customerId);
     const signedPoints = dto.isCredit === false ? dto.points * -1 : dto.points;
 
-    const data = await this.prisma.$transaction(async (tx) => {
+    const data = await this.transactionRepository.$transaction(async (tx) => {
       const program = await this.ensureLoyaltyProgram(
         {
           tenantId: customer.tenantId!,
@@ -225,7 +224,7 @@ export class LoyaltyWalletService {
     const amount = new Prisma.Decimal(dto.amount).toDecimalPlaces(2);
     const signedAmount = dto.isCredit === false ? amount.negated() : amount;
 
-    const data = await this.prisma.$transaction(async (tx) => {
+    const data = await this.transactionRepository.$transaction(async (tx) => {
       const account = await this.ensureWalletAccount(
         {
           customerId: customer.id,
@@ -444,7 +443,7 @@ export class LoyaltyWalletService {
     note?: string,
     actorId?: string,
   ) {
-    return this.prisma.$transaction(async (tx) => {
+    return this.transactionRepository.$transaction(async (tx) => {
       const existing =
         await this.repository.findWalletTransactionByPaymentTransactionId(
           paymentTransactionId,
@@ -519,7 +518,7 @@ export class LoyaltyWalletService {
       throw new BadRequestException('Gift card code is required');
     }
 
-    return this.prisma.$transaction(async (tx) => {
+    return this.transactionRepository.$transaction(async (tx) => {
       const giftCard = await tx.coupon.findFirst({
         where: {
           restaurantId: context.restaurantId,
@@ -674,7 +673,7 @@ export class LoyaltyWalletService {
       throw new BadRequestException('Gift card amount must be greater than 0');
     }
 
-    return this.prisma.$transaction(async (tx) => {
+    return this.transactionRepository.$transaction(async (tx) => {
       const walletAccount = await this.ensureWalletAccount(context, tx);
       const nextBalance = walletAccount.balance.minus(amount);
 
@@ -892,7 +891,7 @@ export class LoyaltyWalletService {
       );
     }
 
-    return this.prisma.$transaction(async (tx) => {
+    return this.transactionRepository.$transaction(async (tx) => {
       const loyaltyAccount = await this.ensureLoyaltyAccount(context, tx);
       if (loyaltyAccount.availablePoints < points) {
         throw new BadRequestException('Insufficient loyalty points');
@@ -1274,7 +1273,7 @@ export class LoyaltyWalletService {
     actorId?: string,
     options: { allowUnpaid?: boolean } = {},
   ) {
-    return this.prisma.$transaction(async (tx) => {
+    return this.transactionRepository.$transaction(async (tx) => {
       const order = await this.repository.findOrderWithBenefits(orderId, tx);
       if (!order) {
         throw new NotFoundException('Order not found');
@@ -1472,7 +1471,7 @@ export class LoyaltyWalletService {
       }
     };
 
-    return tx ? restore(tx) : this.prisma.$transaction(restore);
+    return tx ? restore(tx) : this.transactionRepository.$transaction(restore);
   }
 
   private async resolveOrderBenefitReservationState(
@@ -1758,10 +1757,9 @@ export class LoyaltyWalletService {
         throw new BadRequestException('restaurantId is required');
       }
 
-      const restaurant = await this.prisma.restaurant.findFirst({
-        where: { id: requestedRestaurantId, deletedAt: null },
-        select: { id: true, tenantId: true },
-      });
+      const restaurant = await this.repository.findRestaurantContext(
+        requestedRestaurantId,
+      );
 
       if (!restaurant) {
         throw new NotFoundException('Restaurant not found');
@@ -1783,14 +1781,10 @@ export class LoyaltyWalletService {
         throw new BadRequestException('restaurantId is required');
       }
 
-      const restaurant = await this.prisma.restaurant.findFirst({
-        where: {
-          id: requestedRestaurantId,
-          tenantId: user.tid,
-          deletedAt: null,
-        },
-        select: { id: true },
-      });
+      const restaurant = await this.repository.findRestaurantContext(
+        requestedRestaurantId,
+        user.tid,
+      );
 
       if (!restaurant) {
         throw new ForbiddenException(

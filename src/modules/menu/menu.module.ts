@@ -23,6 +23,7 @@ import { RestaurantMenuRepository } from './restaurant-menu/restaurant-menu.repo
 import { StorageModule } from '../storage/storage.module';
 import { CouponsModule } from '../coupons/coupons.module';
 import { StaffMenuAccessService } from './staff-menu-access.service';
+import { StaffMenuAccessRepository } from './staff-menu-access.repository';
 import { MENU_INTEGRATION_CATALOG_PORT } from './menu-integration-catalog.port';
 import { MenuIntegrationCatalogRepository } from './menu-integration-catalog.repository';
 import { MenuIntegrationCatalogService } from './menu-integration-catalog.service';
@@ -54,6 +55,7 @@ import { MenuIntegrationCatalogService } from './menu-integration-catalog.servic
     RestaurantMenuService,
     RestaurantMenuRepository,
     StaffMenuAccessService,
+    StaffMenuAccessRepository,
     MenuIntegrationCatalogRepository,
     MenuIntegrationCatalogService,
     {

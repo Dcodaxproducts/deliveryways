@@ -4,10 +4,12 @@ import {
   Injectable,
   Logger,
   NotFoundException,
+  Optional,
   ServiceUnavailableException,
   UnauthorizedException,
 } from '@nestjs/common';
 import { JwtService } from '@nestjs/jwt';
+import { ConfigService } from '@nestjs/config';
 import {
   BillingInterval,
   PackageBillingModel,
@@ -21,7 +23,6 @@ import * as bcrypt from 'bcrypt';
 const DUMMY_PASSWORD_HASH =
   '$2b$10$7EqJtq98hPqEX7fNZaFWoO5uGQmJ9Q7KQZl0qvC3vYVdM4qfM7QeK';
 import { randomBytes, randomInt } from 'crypto';
-import { PrismaService } from '../../database';
 import { AuthUserContext } from '../../common/decorators';
 import {
   OrderTypeEnum,
@@ -64,6 +65,7 @@ import { MailerService } from '../mailer/mailer.service';
 import { resolveCustomerEmailLocale } from '../global-settings/email-templates';
 import { StaffManagementRepository } from '../staff-management/staff-management.repository';
 import { StorageService } from '../storage/storage.service';
+import { AuthRepository } from './auth.repository';
 
 type DevUserRecord = {
   id: string;
@@ -93,9 +95,10 @@ type GoogleTokenInfo = {
 @Injectable()
 export class AuthService {
   private readonly logger = new Logger(AuthService.name);
+  private readonly configService: ConfigService;
 
   constructor(
-    private readonly prisma: PrismaService,
+    private readonly authRepository: AuthRepository,
     private readonly jwtService: JwtService,
     private readonly tenantsService: TenantsService,
     private readonly restaurantsService: RestaurantsService,
@@ -104,7 +107,10 @@ export class AuthService {
     private readonly mailerService: MailerService,
     private readonly staffManagementRepository: StaffManagementRepository,
     private readonly storageService?: StorageService,
-  ) {}
+    @Optional() configService?: ConfigService,
+  ) {
+    this.configService = configService ?? new ConfigService();
+  }
 
   async checkEmailRole(dto: CheckEmailRoleDto) {
     const email = dto.email.trim().toLowerCase();
@@ -179,7 +185,7 @@ export class AuthService {
       throw new BadRequestException('User already exists');
     }
 
-    const packagePlan = await this.prisma.packagePlan.findFirst({
+    const packagePlan = await this.authRepository.packagePlan.findFirst({
       where: {
         id: dto.packagePlanId,
         isActive: true,
@@ -190,7 +196,8 @@ export class AuthService {
       throw new BadRequestException('Active package plan is required');
     }
 
-    const emailEnabled = process.env.EMAIL_ENABLED === 'true';
+    const emailEnabled =
+      this.configService.get<string>('EMAIL_ENABLED') === 'true';
     const shouldAutoVerifyUser = options.skipEmailVerification
       ? true
       : this.shouldAutoVerifyUser(emailEnabled);
@@ -204,7 +211,7 @@ export class AuthService {
       await this.ensureVerificationEmailCanBeSent(ownerEmail);
     }
 
-    const result = await this.prisma.$transaction(async (tx) => {
+    const result = await this.authRepository.$transaction(async (tx) => {
       const tenant = await this.tenantsService.create(
         {
           name: dto.tenant.name,
@@ -561,7 +568,7 @@ export class AuthService {
 
   async registerCustomer(dto: RegisterCustomerDto, locale?: string) {
     const customerLocale = resolveCustomerEmailLocale(locale, 'de');
-    const restaurant = await this.prisma.restaurant.findFirst({
+    const restaurant = await this.authRepository.restaurant.findFirst({
       where: {
         id: dto.restaurantId,
         deletedAt: null,
@@ -583,7 +590,8 @@ export class AuthService {
       throw new BadRequestException('Email already exists');
     }
 
-    const emailEnabled = process.env.EMAIL_ENABLED === 'true';
+    const emailEnabled =
+      this.configService.get<string>('EMAIL_ENABLED') === 'true';
     const shouldAutoVerifyUser = this.shouldAutoVerifyUser(emailEnabled);
     const shouldExposeDevToken = this.shouldExposeDevToken(emailEnabled);
     const verificationOtp = shouldAutoVerifyUser ? null : this.generateOtp();
@@ -591,7 +599,7 @@ export class AuthService {
       ? null
       : this.generateOtpExpiry();
 
-    const createdUser = await this.prisma.$transaction(async (tx) => {
+    const createdUser = await this.authRepository.$transaction(async (tx) => {
       return this.usersService.create(
         {
           email: dto.email,
@@ -674,7 +682,7 @@ export class AuthService {
 
   async registerGuestCustomer(dto: RegisterGuestCustomerDto, locale?: string) {
     const customerLocale = resolveCustomerEmailLocale(locale, 'de');
-    const restaurant = await this.prisma.restaurant.findFirst({
+    const restaurant = await this.authRepository.restaurant.findFirst({
       where: {
         id: dto.restaurantId,
         deletedAt: null,
@@ -694,7 +702,7 @@ export class AuthService {
       10,
     );
 
-    const createdUser = await this.prisma.$transaction(async (tx) => {
+    const createdUser = await this.authRepository.$transaction(async (tx) => {
       return this.usersService.create(
         {
           email: guestEmail,
@@ -1096,18 +1104,20 @@ export class AuthService {
     }
 
     const now = new Date();
-    const subscription = await this.prisma.tenantSubscription.findFirst({
-      where: {
-        tenantId: user.tenantId,
-        ...(user.restaurantId ? { restaurantId: user.restaurantId } : {}),
+    const subscription = await this.authRepository.tenantSubscription.findFirst(
+      {
+        where: {
+          tenantId: user.tenantId,
+          ...(user.restaurantId ? { restaurantId: user.restaurantId } : {}),
+        },
+        select: {
+          status: true,
+          paymentStatus: true,
+          endsAt: true,
+        },
+        orderBy: { createdAt: 'desc' },
       },
-      select: {
-        status: true,
-        paymentStatus: true,
-        endsAt: true,
-      },
-      orderBy: { createdAt: 'desc' },
-    });
+    );
 
     if (!subscription) {
       return;
@@ -1286,17 +1296,19 @@ export class AuthService {
     tenantId: string,
     restaurantId: string,
   ): Promise<{ tableBooking: boolean }> {
-    const subscription = await this.prisma.tenantSubscription.findFirst({
-      where: {
-        tenantId,
-        OR: [{ restaurantId }, { restaurantId: null }],
-        status: {
-          in: [SubscriptionStatus.ACTIVE, SubscriptionStatus.TRIALING],
+    const subscription = await this.authRepository.tenantSubscription.findFirst(
+      {
+        where: {
+          tenantId,
+          OR: [{ restaurantId }, { restaurantId: null }],
+          status: {
+            in: [SubscriptionStatus.ACTIVE, SubscriptionStatus.TRIALING],
+          },
         },
+        orderBy: [{ restaurantId: 'desc' }, { createdAt: 'desc' }],
+        select: { packagePlan: { select: { features: true } } },
       },
-      orderBy: [{ restaurantId: 'desc' }, { createdAt: 'desc' }],
-      select: { packagePlan: { select: { features: true } } },
-    });
+    );
     const features = subscription?.packagePlan.features;
     const featureMap =
       features && typeof features === 'object' && !Array.isArray(features)
@@ -1308,7 +1320,7 @@ export class AuthService {
   }
 
   async loginDeliveryman(dto: LoginDto) {
-    const deliveryman = await this.prisma.deliveryman.findFirst({
+    const deliveryman = await this.authRepository.deliveryman.findFirst({
       where: {
         email: dto.email.trim().toLowerCase(),
         deletedAt: null,
@@ -1334,10 +1346,11 @@ export class AuthService {
     if (deliveryman.twoFactorEnabled) {
       const otp = this.generateOtp();
       const expiresAt = this.generateOtpExpiry();
-      const emailEnabled = process.env.EMAIL_ENABLED === 'true';
+      const emailEnabled =
+        this.configService.get<string>('EMAIL_ENABLED') === 'true';
       const shouldExposeDevToken = this.shouldExposeDevToken(emailEnabled);
 
-      await this.prisma.deliveryman.update({
+      await this.authRepository.deliveryman.update({
         where: { id: deliveryman.id },
         data: {
           twoFactorOtp: otp,
@@ -1390,7 +1403,7 @@ export class AuthService {
     const payload = await this.verifyDeliverymanTwoFactorToken(
       dto.twoFactorToken,
     );
-    const deliveryman = await this.prisma.deliveryman.findUnique({
+    const deliveryman = await this.authRepository.deliveryman.findUnique({
       where: { id: payload.uid },
     });
 
@@ -1418,14 +1431,14 @@ export class AuthService {
     }
 
     if (deliveryman.twoFactorOtp !== dto.otp) {
-      await this.prisma.deliveryman.update({
+      await this.authRepository.deliveryman.update({
         where: { id: deliveryman.id },
         data: { twoFactorOtpAttempts: { increment: 1 } },
       });
       throw new BadRequestException('Invalid or expired OTP');
     }
 
-    await this.prisma.deliveryman.update({
+    await this.authRepository.deliveryman.update({
       where: { id: deliveryman.id },
       data: {
         twoFactorOtp: null,
@@ -1473,7 +1486,7 @@ export class AuthService {
     }
 
     if (user.actorType === 'DELIVERYMAN') {
-      const deliveryman = await this.prisma.deliveryman.findUnique({
+      const deliveryman = await this.authRepository.deliveryman.findUnique({
         where: { id: user.uid },
       });
 
@@ -1481,7 +1494,7 @@ export class AuthService {
         throw new NotFoundException('Deliveryman account not found');
       }
 
-      await this.prisma.deliveryman.update({
+      await this.authRepository.deliveryman.update({
         where: { id: user.uid },
         data: { refreshTokenHash: null },
       });
@@ -1537,7 +1550,9 @@ export class AuthService {
         accountType?: StaffAccountType;
         ver?: number;
       }>(dto.refreshToken, {
-        secret: process.env.JWT_REFRESH_SECRET || 'change-me-refresh',
+        secret:
+          this.configService.get<string>('JWT_REFRESH_SECRET') ||
+          'change-me-refresh',
       });
     } catch {
       throw new UnauthorizedException('Invalid refresh token');
@@ -1606,7 +1621,7 @@ export class AuthService {
     }
 
     if (payload.actorType === 'DELIVERYMAN') {
-      const deliveryman = await this.prisma.deliveryman.findUnique({
+      const deliveryman = await this.authRepository.deliveryman.findUnique({
         where: { id: payload.uid },
       });
 
@@ -1745,7 +1760,7 @@ export class AuthService {
   }
 
   async generateDevToken(dto: DevTokenDto) {
-    if (process.env.NODE_ENV === 'production') {
+    if (this.configService.get<string>('NODE_ENV') === 'production') {
       throw new ForbiddenException(
         'dev-token endpoint is disabled in production',
       );
@@ -1771,7 +1786,7 @@ export class AuthService {
   }
 
   async bootstrapDevSuperAdmin(dto: DevBootstrapSuperAdminDto) {
-    if (process.env.NODE_ENV === 'production') {
+    if (this.configService.get<string>('NODE_ENV') === 'production') {
       throw new ForbiddenException(
         'dev-bootstrap-super-admin endpoint is disabled in production',
       );
@@ -1779,10 +1794,12 @@ export class AuthService {
 
     const email =
       dto.email ??
-      process.env.DEV_SUPER_ADMIN_EMAIL ??
+      this.configService.get<string>('DEV_SUPER_ADMIN_EMAIL') ??
       'superadmin@deliveryways.dev';
     const password =
-      dto.password ?? process.env.DEV_SUPER_ADMIN_PASSWORD ?? 'Admin@123456';
+      dto.password ??
+      this.configService.get<string>('DEV_SUPER_ADMIN_PASSWORD') ??
+      'Admin@123456';
 
     const existing = await this.usersService.findByEmail(email);
     const hashedPassword = await bcrypt.hash(password, 10);
@@ -1807,7 +1824,7 @@ export class AuthService {
       };
     }
 
-    const updated = await this.prisma.user.update({
+    const updated = await this.authRepository.user.update({
       where: { id: existing.id },
       data: {
         password: hashedPassword,
@@ -1885,7 +1902,7 @@ export class AuthService {
       }
     }
 
-    const updatedUser = await this.prisma.user.update({
+    const updatedUser = await this.authRepository.user.update({
       where: { id: user.id },
       data: updateData,
       include: { profile: true },
@@ -1897,7 +1914,7 @@ export class AuthService {
       dto.phone !== undefined
     ) {
       const emailPrefix = updatedUser.email.split('@')[0] || 'user';
-      await this.prisma.profile.upsert({
+      await this.authRepository.profile.upsert({
         where: { userId: updatedUser.id },
         create: {
           userId: updatedUser.id,
@@ -2069,7 +2086,7 @@ export class AuthService {
         authVersion: { increment: 1 },
       });
       if (staff.accountType === StaffAccountType.POS_PRINTER) {
-        await this.prisma.pushDeviceToken.updateMany({
+        await this.authRepository.pushDeviceToken.updateMany({
           where: { staffUserId: staff.id, isActive: true },
           data: { isActive: false },
         });
@@ -2082,7 +2099,7 @@ export class AuthService {
     }
 
     if (user.actorType === 'DELIVERYMAN') {
-      const deliveryman = await this.prisma.deliveryman.findUnique({
+      const deliveryman = await this.authRepository.deliveryman.findUnique({
         where: { id: user.uid },
       });
       if (!deliveryman?.password || deliveryman.deletedAt) {
@@ -2098,7 +2115,7 @@ export class AuthService {
         throw new BadRequestException('Current password is invalid');
       }
 
-      await this.prisma.deliveryman.update({
+      await this.authRepository.deliveryman.update({
         where: { id: deliveryman.id },
         data: {
           password: await bcrypt.hash(dto.newPassword, 10),
@@ -2182,7 +2199,7 @@ export class AuthService {
     }
 
     if (user.actorType === 'DELIVERYMAN') {
-      const deliveryman = await this.prisma.deliveryman.findUnique({
+      const deliveryman = await this.authRepository.deliveryman.findUnique({
         where: { id: user.uid },
       });
       if (!deliveryman || deliveryman.deletedAt) {
@@ -2314,7 +2331,7 @@ export class AuthService {
     }
 
     if (user.actorType === 'DELIVERYMAN') {
-      const deliveryman = await this.prisma.deliveryman.findUnique({
+      const deliveryman = await this.authRepository.deliveryman.findUnique({
         where: { id: user.uid },
       });
 
@@ -2329,7 +2346,7 @@ export class AuthService {
       }
 
       if (dto.phone && dto.phone !== deliveryman.phone) {
-        const existingPhone = await this.prisma.deliveryman.findFirst({
+        const existingPhone = await this.authRepository.deliveryman.findFirst({
           where: {
             branchId: deliveryman.branchId,
             phone: dto.phone,
@@ -2345,7 +2362,7 @@ export class AuthService {
         }
       }
 
-      const updated = await this.prisma.deliveryman.update({
+      const updated = await this.authRepository.deliveryman.update({
         where: { id: deliveryman.id },
         data: {
           firstName: dto.firstName,
@@ -2384,7 +2401,7 @@ export class AuthService {
         dbUser.profile.metadata,
         dto.locale,
       );
-      await this.prisma.profile.update({
+      await this.authRepository.profile.update({
         where: { id: dbUser.profile.id },
         data: {
           firstName: dto.firstName,
@@ -2396,7 +2413,7 @@ export class AuthService {
         },
       });
     } else {
-      await this.prisma.profile.create({
+      await this.authRepository.profile.create({
         data: {
           userId: dbUser.id,
           firstName: dto.firstName ?? emailPrefix,
@@ -2487,7 +2504,7 @@ export class AuthService {
       dbUser.tenantId &&
       dbUser.restaurantId
     ) {
-      const branch = await this.prisma.branch.findFirst({
+      const branch = await this.authRepository.branch.findFirst({
         where: {
           id: dbUser.branchId,
           tenantId: dbUser.tenantId,
@@ -2500,7 +2517,7 @@ export class AuthService {
       });
 
       if (branch?.deletedAt) {
-        await this.prisma.branch.update({
+        await this.authRepository.branch.update({
           where: { id: branch.id },
           data: {
             deletedAt: null,
@@ -2561,8 +2578,11 @@ export class AuthService {
     const refreshToken = await this.jwtService.signAsync(
       { ...normalizedPayload, type: 'refresh' },
       {
-        expiresIn: (process.env.JWT_REFRESH_EXPIRES_IN || '30d') as never,
-        secret: process.env.JWT_REFRESH_SECRET || 'change-me-refresh',
+        expiresIn: (this.configService.get<string>('JWT_REFRESH_EXPIRES_IN') ||
+          '30d') as never,
+        secret:
+          this.configService.get<string>('JWT_REFRESH_SECRET') ||
+          'change-me-refresh',
       },
     );
 
@@ -2573,7 +2593,7 @@ export class AuthService {
         refreshTokenHash,
       });
     } else if (payload.actorType === 'DELIVERYMAN') {
-      await this.prisma.deliveryman.update({
+      await this.authRepository.deliveryman.update({
         where: { id: payload.uid },
         data: { refreshTokenHash },
       });
@@ -2707,7 +2727,7 @@ export class AuthService {
   }
 
   private assertDevUserToolsEnabled() {
-    if (process.env.NODE_ENV === 'production') {
+    if (this.configService.get<string>('NODE_ENV') === 'production') {
       throw new ForbiddenException(
         'dev-users endpoint is disabled in production',
       );
@@ -2831,7 +2851,9 @@ export class AuthService {
       throw new UnauthorizedException('Google email is not verified');
     }
 
-    const allowedAudiences = (process.env.GOOGLE_CLIENT_ID ?? '')
+    const allowedAudiences = (
+      this.configService.get<string>('GOOGLE_CLIENT_ID') ?? ''
+    )
       .split(',')
       .map((audience) => audience.trim())
       .filter(Boolean);
@@ -2863,7 +2885,7 @@ export class AuthService {
       return;
     }
 
-    const branch = await this.prisma.branch.findFirst({
+    const branch = await this.authRepository.branch.findFirst({
       where: {
         id: user.branchId,
         tenantId: user.tenantId,
@@ -2921,12 +2943,16 @@ export class AuthService {
   }
 
   private shouldAutoVerifyUser(emailEnabled: boolean): boolean {
-    const isDevMode = process.env.NODE_ENV !== 'production';
+    const isDevMode =
+      this.configService.get<string>('NODE_ENV') !== 'production';
     return !emailEnabled && !isDevMode;
   }
 
   private shouldExposeDevToken(emailEnabled: boolean): boolean {
-    return !emailEnabled && process.env.NODE_ENV !== 'production';
+    return (
+      !emailEnabled &&
+      this.configService.get<string>('NODE_ENV') !== 'production'
+    );
   }
 
   private async ensureVerificationEmailCanBeSent(email: string): Promise<void> {
@@ -2947,7 +2973,8 @@ export class AuthService {
     dto: Pick<ResendOtpDto, 'email' | 'restaurantId'>,
     requestedLocale?: string,
   ) {
-    const emailEnabled = process.env.EMAIL_ENABLED === 'true';
+    const emailEnabled =
+      this.configService.get<string>('EMAIL_ENABLED') === 'true';
     const shouldExposeDevToken = this.shouldExposeDevToken(emailEnabled);
     const user = await this.usersService.findByEmail(
       dto.email,
@@ -2991,7 +3018,8 @@ export class AuthService {
     dto: Pick<ForgotPasswordDto, 'email' | 'restaurantId'>,
     requestedLocale?: string,
   ) {
-    const emailEnabled = process.env.EMAIL_ENABLED === 'true';
+    const emailEnabled =
+      this.configService.get<string>('EMAIL_ENABLED') === 'true';
     const shouldExposeDevToken = this.shouldExposeDevToken(emailEnabled);
     const otp = this.generateOtp();
     const expiresAt = this.generateOtpExpiry();
